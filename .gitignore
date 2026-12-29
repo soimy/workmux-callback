@@ -1,0 +1,12 @@
+# Local tools, test output and private runtime state
+.local/
+.worktrees/
+.codex/
+.env
+.env.*
+*.log
+*.pid
+*.sock
+node_modules/
+coverage/
+.DS_Store

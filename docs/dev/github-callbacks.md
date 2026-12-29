@@ -1,0 +1,54 @@
+# GitHub 仓库回调设计
+
+**本方案尚未实现。** 开发进度由[实施与验收计划](github-plan.md)跟踪。当前发布的命令只处理本地 Workmux 事件。
+
+## 使用场景
+
+维护者在主对话中收取指定仓库的新 Issue、讨论区评论、代码行评论和正式审核意见。一个 Review 内的多条评论合并成一条提醒，附原始链接、涉及的文件、建议和待确认项。即使还没有对应 worktree，也要能按仓库找到主对话。首期只读取 GitHub 数据，主机无需公网地址或端口映射。
+
+## 接入方案
+
+| 方式 | 适用阶段 | 约束 |
+| --- | --- | --- |
+| 本地 `gh api` 增量读取 | 首期，小规模仓库 | 主机主动出站。目标间隔 60 秒，受分页、网络和配额影响。离线后需补拉 |
+| `gh webhook forward` → 本机回环地址 | 开发联调 | 需要 Webhook 管理权限和官方扩展。每库同时只能有一个转发，GitHub 仅支持开发测试。退出后核查临时 hook |
+| 仓库 Webhook → Cloudflare Worker → 持久队列 → 本机主动领取 | 多仓库或长期低延迟 | 需部署公网接收端及独立密钥。接收端校验签名，按仓库分区，主机通过 HTTPS 出站领取并确认 |
+
+GitHub [推荐使用 Webhook 减少轮询](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api)。首期以无需部署和只读权限为优先，严格控制请求预算。不要把[个人通知](https://docs.github.com/en/rest/activity/notifications#list-repository-notifications-for-the-authenticated-user)当作仓库全量订阅，也不要依赖可能显著延迟的 [Events API](https://docs.github.com/en/rest/activity/events)。转发器的限制见 [GitHub CLI 测试说明](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/using-the-github-cli-to-forward-webhooks-for-testing)。
+
+## 事件来源与覆盖
+
+以下 REST 路径相对 `/repos/{owner}/{repo}`。Webhook 的事件名和 action 分开校验，见 [GitHub 事件定义](https://docs.github.com/en/webhooks/webhook-events-and-payloads)。
+
+| 目标 | Webhook 事件与动作 | 增量读取 |
+| --- | --- | --- |
+| 新 Issue | `issues` / `opened` | [`GET /issues`](https://docs.github.com/en/rest/issues/issues#list-repository-issues) 使用 `state=all` 和 `since`，排除有 `pull_request` 字段的条目，按创建时间与 ID 识别新增 |
+| Issue 和 PR 普通评论 | `issue_comment` / `created` | [`GET /issues/comments`](https://docs.github.com/en/rest/issues/comments#list-issue-comments-for-a-repository) 用 `issue_url` 得到编号，关联 Issue 对象区分 PR |
+| PR 行级评论及回复 | `pull_request_review_comment` / `created` | [`GET /pulls/comments`](https://docs.github.com/en/rest/pulls/comments#list-review-comments-in-a-repository) 保存文件、行号、回复关系和 `pull_request_review_id` |
+| PR 正式评审 | `pull_request_review` / `submitted` | [`GET /pulls/{number}/reviews`](https://docs.github.com/en/rest/pulls/reviews#list-reviews-for-a-pull-request) 按 PR 分页，处理已提交的通过、要求修改及仅评论评审。跳过草稿 |
+
+独立评审可能没有行级评论。定期枚举开放 PR，并在每轮优先核对新变动及近期关闭的 PR。评审列表无仓库级 `since` 参数，必须轮转核对，即使 PR 更新时间未变化。保存每个 PR 已见评审 ID 和状态，区分新增、编辑与撤回。仅使用 REST 快照可能看不到两次读取间被删除的内容或短暂的状态变化，不能承诺完整审计。新 PR、推送更新和 CI 结果列为后续范围。
+
+## 路由、去重与恢复
+
+```text
+REST 增量读取 ──────┐
+开发用转发或托管队列 ─┴→ 规范化、按仓库去重 → 持久待办 → 按 PR 合并
+                                                 ↓
+                           主 Codex ← codex queue ← 固定的只读处理提示
+                               ↓
+                        建议、原文链接、macOS 提醒
+```
+
+- 本机显式登记 `host + repository.id → 主 checkout + 主对话 UUID`，另存可选的 `PR 编号 → worktree`。按仓库数字 ID 隔离同名分支、fork 和不同主机。未绑定或绑定失效只入待办，禁止转投当前前台会话。换绑时保留待办，需重新确认投递目标。
+- 规范化最少字段包含来源、仓库 ID、事件类型、对象 ID、Issue 或 PR 编号、作者、动作、时间、审核状态、原文链接和可选文件位置。首期用 `host + repository.id + 类型 + 对象 ID + 动作` 作为业务唯一键。编辑类事件未来加入版本。Webhook 额外按 `X-GitHub-Delivery` 去重，REST 补拉与 Webhook 共享业务键。
+- 新订阅记录首次基线时间，默认不重放历史。按来源分别记录成功水位，分页读完且事件持久化后才推进。下一次从水位前一小段重叠窗口读取，用业务键去重。同一时间戳、重启、翻页以及网络中断均不得让水位跳过未写入的内容。
+- 建议把本地订阅、水位及待办放在用户私有状态目录下的 SQLite 数据库。尽量保存 ID 和链接，需要正文时再按只读权限读取。主对话短期票据与持久待办分开，待办不能因本地 5 分钟超时而丢失。终态区分已保存、排队中、已入队、已确认和投递结果未知。结果未知时先对账再重试。
+- 同一 PR 以评审 ID 优先归并，缺失时按 PR 编号和短时间窗聚合，首期建议 30 秒。保留每条评论链接，标明是否仍针对当前提交。要求修改优先提醒，通过和普通评论可合并。作者和机器人过滤由本机配置，避免自触发。
+- 顺序请求，支持分页、条件请求和每库预算。仅对完全相同的请求复用 ETag。收到限流响应时遵守 `Retry-After` 或重置时间，服务端失败使用带抖动的指数退避。拒绝访问或凭据失效时暂停该仓库并提示维护者。
+
+## 权限与信任
+
+本地用 `gh` 的当前登录身份读取明确选择的仓库，优先最小只读权限。禁止记录授权头、访问令牌或完整私有正文。评论、标题、文件名和链接均视为不可信数据。固定指令仅携带内部事件 ID，主对话只总结并给建议。通知默认只含仓库、编号和简短结论。外部事件永远不能调用本地代选、发键、执行评论命令、创建工作树或修改 GitHub。将来若开放写操作，需单独设计授权和审计。
+
+托管端使用原始请求体[校验签名](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries)，核对仓库白名单和事件类型，持久入队后迅速响应。主机领取和确认使用独立凭据，设置领取租约、过期重投和隔离失败队列。GitHub [不会自动重投失败的 Webhook](https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries)，保留 REST 对账路径。公开服务的部署、仓库 hook 注册和密钥配置需要另行授权。

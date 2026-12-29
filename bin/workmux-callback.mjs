@@ -1,0 +1,148 @@
+#!/usr/bin/env node
+import { existsSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { parseArgs } from "node:util";
+import { agents, log, resolveSession, run, state, useRepository, uuid } from "../src/runtime.mjs";
+import { running, submit } from "../src/tickets.mjs";
+import { entry, watchAgents } from "../src/watch.mjs";
+
+const help = `workmux-callback · Workmux → Rex → Codex
+
+  doctor --session NAME|ID
+  start  --session NAME|ID [--thread UUID] [--auto-choose]
+  watch  --session NAME|ID [--thread UUID] [--auto-choose] [--dry-run]
+  advise TICKET 'ADVICE' [--choose N]
+
+Run from the primary Git checkout, or pass --repo PATH.
+--thread defaults to CODEX_THREAD_ID of the coordinating Codex conversation.
+start opens a background Rex tab. watch stays in the foreground. Stop with Ctrl+C.
+Without --auto-choose the listener cannot send keys. --dry-run never queues messages.`;
+
+async function start(session, thread, autoChoose) {
+  // Preserve CLI locations without persisting the caller's full environment in Rex.
+  const search = process.env.PATH.split(":").filter(isAbsolute);
+  const paths = new Set([dirname(process.execPath)]);
+  for (const name of ["rex", "workmux", "codex", "git"]) {
+    const dir = search.find((p) => existsSync(join(p, name)));
+    if (!dir) throw new Error("Missing executable: " + name);
+    paths.add(dir);
+  }
+  const env = ["REX_SERVER", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "CODEX_HOME"]
+    .filter((key) => process.env[key])
+    .flatMap((key) => ["--env", key]);
+  const window = JSON.parse(
+    run("rex", [
+      "--autostart=false",
+      "window",
+      "new",
+      "-s",
+      session,
+      "Workmux-Callbacks",
+      "--focus=false",
+      "--json",
+      "-c",
+      process.cwd(),
+      "--shell=none",
+      "--env",
+      "PATH=" +
+        [...search.filter((dir) => paths.has(dir)), "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(
+          ":",
+        ),
+      ...env,
+      "--",
+      process.execPath,
+      entry,
+      "watch",
+      "--session",
+      session,
+      "--thread",
+      thread,
+      ...(autoChoose ? ["--auto-choose"] : []),
+    ]),
+  );
+  const block = window.block_ids[0];
+  for (let i = 0; i < 40; i++) {
+    await delay(200);
+    const output = run("rex", [
+      "--autostart=false",
+      "capture",
+      "-s",
+      session,
+      "-b",
+      block,
+      "--trim",
+    ]);
+    if (output.includes("ready ·")) {
+      log("Workmux-Callbacks " + block + " · " + output.replace(/\s+/g, " ").slice(0, 180));
+      return;
+    }
+  }
+  throw new Error("Startup unconfirmed. Inspect the Workmux-Callbacks tab before retrying.");
+}
+
+async function main() {
+  const {
+    values: v,
+    positionals: [command, ...args],
+  } = parseArgs({
+    allowPositionals: true,
+    options: {
+      repo: { type: "string" },
+      session: { type: "string" },
+      thread: { type: "string" },
+      "dry-run": { type: "boolean" },
+      "auto-choose": { type: "boolean" },
+      choose: { type: "string" },
+      help: { type: "boolean", short: "h" },
+    },
+  });
+  if (!command || v.help) return process.stdout.write(help + "\n");
+  const permitted = {
+    doctor: ["repo", "session"],
+    watch: ["repo", "session", "thread", "dry-run", "auto-choose"],
+    start: ["repo", "session", "thread", "auto-choose"],
+    advise: ["repo", "choose"],
+  };
+  if (
+    !Object.hasOwn(permitted, command) ||
+    Object.keys(v).some((key) => !permitted[command].includes(key)) ||
+    args.length !== (command === "advise" ? 2 : 0)
+  )
+    throw new Error(help);
+  const root = useRepository(v.repo);
+  if (command === "advise") return submit(...args, v.choose);
+  const session = resolveSession(v.session);
+  const dry = v["dry-run"];
+  const autoChoose = v["auto-choose"] ?? false;
+  if (command === "doctor" || command === "start") {
+    run("codex", ["queue", "--help"]);
+    const workers = agents(session);
+    log(`${root} · ${session} · ${workers.length} scoped agents`);
+    for (const a of workers) log(`${a.worktree} · ${a.status}`);
+    if (!existsSync(state))
+      log("No Workmux state yet. Check workmux setup --hooks and start a Codex turn.");
+    if (!existsSync("/usr/bin/osascript")) log("macOS notifications unavailable.");
+    if (running()) {
+      if (command === "start")
+        throw new Error("Listener already running. Stop it with Ctrl+C before rebinding.");
+      log("Listener running.");
+    }
+    if (command === "doctor") return;
+  }
+  const thread = v.thread ?? process.env.CODEX_THREAD_ID;
+  if (!dry && !uuid.test(thread))
+    throw new Error("Pass --thread UUID or use the coordinator's CODEX_THREAD_ID.");
+  if (command === "start") return start(session, thread, autoChoose);
+  watchAgents(session, thread, { dry, autoChoose });
+}
+
+main().catch((err) => {
+  // execFileSync can include untrusted arguments and output in an error.
+  log(
+    err.cmd
+      ? `Command failed (${err.cmd.split(" ")[0]}). Check permissions, Rex session and Workmux hooks.`
+      : err.message,
+  );
+  process.exitCode = 1;
+});

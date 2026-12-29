@@ -1,0 +1,4 @@
+interface:
+  display_name: "Workmux Callback"
+  short_description: "Route Workmux events in Rex to a main Codex thread"
+  default_prompt: "Use $workmux-callback to check the active repository and start listening for its Workmux agents in Rex."

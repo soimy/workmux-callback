@@ -1,0 +1,107 @@
+import { execFileSync } from "node:child_process";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+export const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+export const log = (text) => process.stderr.write(`${new Date().toISOString()} ${text}\n`);
+export const state = join(
+  process.env.XDG_STATE_HOME || join(homedir(), ".local/state"),
+  "workmux/agents",
+);
+export const inbox = ".local/workmux-callback";
+export function run(file, args) {
+  return execFileSync(file, args, {
+    encoding: "utf8",
+    timeout: 8000,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+export function useRepository(path) {
+  if (path) process.chdir(path);
+  const root = run("git", ["rev-parse", "--show-toplevel"]).trimEnd();
+  process.chdir(root);
+  if (worktrees()[0] !== root)
+    throw new Error("Run in the primary checkout, not a linked worktree.");
+  return root;
+}
+
+function worktrees() {
+  return run("git", ["worktree", "list", "--porcelain", "-z"])
+    .split("\0")
+    .filter((line) => line.startsWith("worktree "))
+    .map((line) => line.slice(9));
+}
+
+export function resolveSession(target) {
+  if (!target) throw new Error("Pass --session NAME or --session ID.");
+  const { session_id } = JSON.parse(
+    run("rex", ["--autostart=false", "session", "inspect", target, "--json"]),
+  );
+  if (!session_id?.startsWith("session:") || !uuid.test(session_id.slice(8))) {
+    throw new Error("Rex did not return a stable session ID.");
+  }
+  return session_id;
+}
+
+export function scopedAgents(snapshot, blocks, repo, linked) {
+  if (
+    snapshot.context?.backend !== "rex" ||
+    snapshot.scope?.repository !== repo ||
+    snapshot.state_files_invalid_matching_context > 0
+  ) {
+    throw new Error("Invalid Workmux snapshot");
+  }
+  return snapshot.agents.filter(
+    (a) =>
+      a.agent_kind === "codex" &&
+      blocks.has(a.pane_id) &&
+      a.project_path === repo &&
+      /^block:[a-f0-9-]{36}$/.test(a.pane_id) &&
+      /^[\w][\w.-]{0,119}$/.test(a.worktree) &&
+      a.workdir !== repo &&
+      linked.has(a.workdir),
+  );
+}
+
+export function agents(session) {
+  const ids = run("rex", [
+    "--autostart=false",
+    "block",
+    "ls",
+    "-s",
+    session,
+    "--quiet",
+    "--short=false",
+  ]);
+  const snapshot = JSON.parse(run("workmux", ["status", "--json"]));
+  return scopedAgents(
+    snapshot,
+    new Set(ids.trim().split("\n")),
+    process.cwd(),
+    new Set(worktrees().slice(1)),
+  ).map((a) => ({
+    ...a,
+    session,
+  }));
+}
+
+export function notify(name, body) {
+  try {
+    run("/usr/bin/osascript", [
+      "-e",
+      "on run argv",
+      "-e",
+      "display notification (item 2 of argv) with title (item 1 of argv)",
+      "-e",
+      "end run",
+      "--",
+      `Workmux · ${name}`,
+      body,
+    ]);
+    return true;
+  } catch {
+    log("macOS notification failed");
+    return false;
+  }
+}

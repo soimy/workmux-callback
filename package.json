@@ -1,0 +1,20 @@
+{
+  "name": "workmux-callback",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Route Workmux events in Rex to a coordinating Codex conversation and macOS notifications.",
+  "license": "MIT",
+  "repository": "github:soimy/workmux-callback",
+  "bin": {
+    "workmux-callback": "bin/workmux-callback.mjs"
+  },
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "install:local": "node scripts/install.mjs",
+    "uninstall:local": "node scripts/install.mjs --uninstall"
+  },
+  "engines": {
+    "node": ">=22.13"
+  }
+}
