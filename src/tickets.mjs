@@ -47,15 +47,19 @@ export function running() {
   }
 }
 
-export function acquire() {
-  checkDirectory(true);
+export function checkInbox(create = false) {
+  checkDirectory(create);
   if (run("git", ["ls-files", "--", inbox]))
     throw new Error("Callback directory contains tracked files.");
   const ignore = join(inbox, ".gitignore");
-  if (!existsSync(ignore)) writeFileSync(ignore, "*\n", { flag: "wx", mode: 0o600 });
+  if (create && !existsSync(ignore)) writeFileSync(ignore, "*\n", { flag: "wx", mode: 0o600 });
   if (!lstatSync(ignore).isFile() || readFileSync(ignore, "utf8").trim() !== "*") {
     throw new Error("Expected the callback directory's .gitignore to contain only *.");
   }
+}
+
+export function acquire() {
+  checkInbox(true);
   // Serialize stale-PID removal so a contender cannot unlink a fresh listener's lock.
   const guard = lock + ".reclaim";
   writeFileSync(guard, "", { mode: 0o600, flag: "wx" });

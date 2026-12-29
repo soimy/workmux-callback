@@ -11,6 +11,7 @@
 | `src/rex.mjs` | 定向读取窗格、校验前台进程、发送一个数字键 |
 | `src/prompt.mjs` | 状态判别、题面提取、敏感信息过滤和仓库事实校验 |
 | `src/watch.mjs` | 事件合并、状态变更、主对话排队、超时和回执 |
+| `src/github-api.mjs`、`src/github.mjs` | 独立的 GitHub 只读采集、增量水位、SQLite 待办、分组和回执 |
 | `src/tickets.mjs` | 持久绑定、目录权限、单实例锁、批次领取、回复验证和短期文件 |
 | `scripts/install.mjs`、`skills/workmux-callback/` | CLI、可选 Skill 的链接安装和移除 |
 
@@ -49,7 +50,7 @@
 
 `node --test` 可离线运行，覆盖提示解析、选择门槛、仓库和会话范围、持久绑定、唤醒警告、合并领取、票据与安装。变更终端协议时，另用独立 Rex 服务、临时 HOME、临时 Git worktree、固定模型响应和模拟主队列复测。检查真正的 Codex 界面是否仍显示相同编号，分别验证启用和关闭代选两种结果。不得针对贡献者正在使用的窗格测试。
 
-外部事件需要独立的持久化与权限边界，详见 [GitHub 回调设计](github-callbacks.md)。
+GitHub 子命令按需加载 `node:sqlite`，与 Rex 监听器分进程运行。共享目标仓库、协调员校验、入队与通知适配，独立使用 `github.sqlite` 持久化，不生成单选票据。详见 [GitHub 回调设计](github-callbacks.md)。
 
 ## 2026-12-29 隔离验收
 

@@ -50,7 +50,19 @@ workmux-callback start --session '<Rex 会话 ID>'
 - 每个业务仓库绑定一个主对话和一个 Rex 会话。支持 Git 登记的仓内、仓外 worktree，无需把工具代码复制进项目。
 - 只有显式加上 `--auto-choose`，主对话才可对有明确仓库依据的原生单选题代选。详见[代选条件](docs/setup.md#代选条件)。
 - 监听器会读取目标窗格末尾，筛选后的题面可能进入主对话的模型上下文。通知可能显示在锁屏。请只在可信仓库和本机账户上启用。
-- GitHub 评论、评审和 Issue 回调目前处于[设计阶段](docs/dev/github-callbacks.md)。
+- GitHub 回调独立运行，无需 Rex 或公网入站。命令需要 GitHub CLI 的只读访问权限。
+
+## GitHub 只读回调（开发版）
+
+在业务主 checkout 中使用已登录的 `gh`。先检查当前安装的 `workmux-callback --help` 是否有 `github` 子命令。以下命令建立本地订阅并查看新增事件，不发送通知。
+
+```sh
+workmux-callback github subscribe OWNER/REPO
+workmux-callback github poll
+workmux-callback github pending
+```
+
+首次订阅从当前时间开始，覆盖新 Issue、Issue 和 PR 普通评论、行评及正式评审。要通知已绑定的协调员，另行执行 `github route` 和 `github watch --deliver`。只发送只读提醒，不向 GitHub 写入。详见[操作和限制](docs/setup.md#github-只读回调)。
 
 ## 开发
 

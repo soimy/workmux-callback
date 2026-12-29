@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
-import { agents, log, resolveSession, run, state, useRepository } from "../src/runtime.mjs";
+import { agents, entry, log, resolveSession, run, state, useRepository } from "../src/runtime.mjs";
 import {
   bind,
   collect,
@@ -12,7 +12,7 @@ import {
   running,
   submit,
 } from "../src/tickets.mjs";
-import { entry, watchAgents } from "../src/watch.mjs";
+import { watchAgents } from "../src/watch.mjs";
 
 const help = `workmux-callback · Workmux → Rex → Codex
 
@@ -23,11 +23,16 @@ const help = `workmux-callback · Workmux → Rex → Codex
   watch  --session NAME|ID [--thread UUID] [--auto-choose] [--dry-run]
   collect BATCH
   advise TICKET 'ADVICE' [--choose N]
+  github subscribe OWNER/REPO [--host HOST] [--ignore-author LOGIN] [--ignore-bots]
+  github status|pause|resume|unsubscribe|route|pending
+  github poll|watch [--deliver]
+  github read|ack|retry BATCH
 
 Run from the primary Git checkout, or pass --repo PATH.
 Only bind/rebind default to CODEX_THREAD_ID. Stop the listener before changing the binding.
 start/watch always use the saved coordinator. --thread only checks the binding.
 Live callbacks use codex queue --resume and can wake the coordinator in the background.
+GitHub polling is read-only. Sending alerts requires github route and --deliver.
 start opens a background Rex tab. watch stays in the foreground. Stop with Ctrl+C.
 Without --auto-choose the listener cannot send keys. --dry-run never queues messages.`;
 
@@ -106,10 +111,33 @@ async function main() {
       "dry-run": { type: "boolean" },
       "auto-choose": { type: "boolean" },
       choose: { type: "string" },
+      host: { type: "string" },
+      "ignore-author": { type: "string" },
+      "ignore-bots": { type: "boolean" },
+      deliver: { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
   });
   if (!command || v.help) return process.stdout.write(help + "\n");
+  if (command === "github") {
+    const [action, target] = args;
+    const options = ["repo"];
+    if (action === "subscribe") options.push("host", "ignore-author", "ignore-bots");
+    if (["poll", "watch"].includes(action)) options.push("deliver");
+    const takesTarget = ["subscribe", "read", "ack", "retry"].includes(action);
+    if (
+      (!takesTarget &&
+        !["status", "pause", "resume", "unsubscribe", "route", "pending", "poll", "watch"].includes(
+          action,
+        )) ||
+      args.length !== (takesTarget ? 2 : 1) ||
+      Object.keys(v).some((key) => !options.includes(key))
+    )
+      throw new Error(help);
+    useRepository(v.repo);
+    const { github } = await import("../src/github.mjs");
+    return github(action, target, v);
+  }
   const permitted = {
     doctor: ["repo", "session"],
     bind: ["repo", "thread"],

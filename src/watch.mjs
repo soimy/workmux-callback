@@ -3,15 +3,10 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, renameSync, rmSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { fileURLToPath } from "node:url";
-import { agents, inbox, log, notify, queue, state } from "./runtime.mjs";
+import { agents, cli, inbox, log, notify, queue, state } from "./runtime.mjs";
 import { acquire, lock, requireCoordinator, validAdvice } from "./tickets.mjs";
 import { choose, question, status } from "./rex.mjs";
 import { obviousChoice, sharedFacts, stateOf } from "./prompt.mjs";
-
-const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
-export const entry = fileURLToPath(new URL("../bin/workmux-callback.mjs", import.meta.url));
-const cli = [process.execPath, entry].map(quote).join(" ");
 
 export function watchAgents(session, thread, { dry, autoChoose }) {
   const pending = new Map();

@@ -107,6 +107,44 @@ workmux-callback start --session "$SID"
 - **没有题面**　终端尺寸、语言、版本或敏感信息过滤均可能影响提取。直接去原窗格查看。无需把原始屏幕内容复制进日志。
 - **进程异常退出**　重启会检查旧 PID。先核实进程和目录归属，再处理遗留票据，切勿按 PID 文件盲目终止程序。若提示 `listener.pid.reclaim` 已存在，先确认没有正在启动、绑定或监听的进程，再移走这个遗留的临时锁。
 
+## GitHub 只读回调
+
+使用包含 `github` 子命令的版本，在目标 Git 主 checkout 执行。只用本机已登录的 `gh` 主动发起 GET，请最小化授予仓库元数据、Issue 和 Pull Request 的读取权限。没有入站端口、Webhook 或外部部署。每个主 checkout 单独保存一份订阅，不需要本地 Workmux 监听器运行。
+
+### 先采集并检查
+
+```sh
+workmux-callback github status
+workmux-callback github subscribe OWNER/REPO
+workmux-callback github poll
+workmux-callback github pending
+```
+
+- `subscribe` 核对 `origin`、GitHub 主机、仓库全名与数字 ID，记录本机时间作为基线，不重放更早的事件。支持标准 HTTPS、`git@host:owner/repo.git` 和 SSH URL。企业主机显式加 `--host github.example.com`。SSH 别名、带凭据或自定义端口的地址不支持。
+- 可在订阅时加 `--ignore-author LOGIN` 忽略一名作者，或 `--ignore-bots` 忽略 GitHub 标注为 Bot 的账号。未指定时不过滤。只保存结构化元数据，跳过标题和正文。文件名和作者仍可能涉及隐私。
+- `poll` 执行一轮增量采集。`watch` 在前台循环采集，每轮结束后等待约 60 秒，按 Ctrl+C 退出。两者默认都不投递。同一 checkout 只能有一个采集进程，其他仓库可独立运行。跨目录可加 `--repo /path/to/primary-checkout`。
+- `status` 显示订阅、待办数、路由、投递状态和退避截止时间。`pending` 提供待办分组和正在投递的明细，适合本机核对。带评审 ID 的行评等评审分页读完后才进入待办，已识别的草稿需等正式提交。请勿把私有仓库的输出粘贴到公开位置。
+
+### 显式开启提醒
+
+先按上文登记协调员，确认其有权读写主 checkout 的 `.local/workmux-callback/`。确认允许 GitHub 回调唤醒该对话后执行以下命令。
+
+```sh
+workmux-callback github route
+workmux-callback github watch --deliver
+```
+
+`route` 固定当前已登记的协调员，不会把发起命令的其他对话设为目标。`--deliver` 只对本次运行生效，也可用于单轮 `poll`。普通事件至少合并 30 秒，通常要到下一轮才投递。要求修改的评审优先。未绑定、绑定损坏或换绑后目标不一致时继续保存待办，暂缓提醒。换绑后重新确认 `github route`，再启动采集。
+
+协调员通过 `github read <批次 UUID>` 读本地元数据，通过 `github ack <批次 UUID>` 确认领取。该回执和 Workmux 的 `collect`、`advise` 完全分开。GitHub 事件不能代选、发键、回复评论或修改仓库。只读提醒也可能唤醒原协调员的其他排队任务。
+
+### 暂停和恢复
+
+- `github pause` 阻止后续请求和新投递，正在执行的请求可能完成。`github resume` 恢复订阅资格，需重新运行 `poll` 或 `watch`。修改路由、暂停或取消订阅会让旧的前台循环退出。
+- `github unsubscribe` 停止采集并解除 GitHub 路由，保留主协调员、历史、待办和水位。重新订阅同一仓库会补拉仍可见的事件，须重新指定过滤策略并确认路由。一个 checkout 不会复用另一仓库的数据库。
+- `queued` 仅代表入队，`unconfirmed` 表示唤醒未确认，`unknown` 表示可能已经投递。崩溃遗留的 `sending` 在下一次采集启动时转为 `unknown`。每个订阅只允许一个未确认批次，避免重复唤醒。先对照 `github pending` 和原协调员，已收到则在原目标确认。只有人工确认需要重发时才用 `github retry <批次 UUID>` 将该批次放回待办，下次启用投递时可能再次提醒。旧目标无法接收且决定改投时，先确认新路由，再手动释放旧批次。
+- 遇到限流时查看 `retryAfter`。访问被拒绝、origin 不符或仓库 ID 改变时自动暂停订阅，`watch` 以非零状态退出。检查 `gh` 登录身份、权限和 `origin`，切勿把令牌写入命令输出或提交到项目。长分页、网络故障或 API 快照之间的删除可能导致延迟或漏报。
+
 ## 更新或卸载
 
 先停止监听，再回到工具克隆目录。升级可执行 `git pull --ff-only` 和 `node --test`。从每次启动指定目标的旧版升级时，先检查原协调员积压的消息，再在目标主 checkout 执行一次 `bind` 并启动监听。旧提示可能仍由 Codex 交付，已经关闭或过期的票据直接跳过。升级不会接管旧进程、清空队列或继承代选权限。卸载命令只移除指向当前克隆的链接，保留项目和本机的 Workmux hooks。

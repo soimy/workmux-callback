@@ -1,6 +1,11 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
+export const entry = fileURLToPath(new URL("../bin/workmux-callback.mjs", import.meta.url));
+export const cli = [process.execPath, entry].map(quote).join(" ");
 
 export const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 export const log = (text) => process.stderr.write(`${new Date().toISOString()} ${text}\n`);
