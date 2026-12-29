@@ -3,19 +3,31 @@ import { existsSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
-import { agents, log, resolveSession, run, state, useRepository, uuid } from "../src/runtime.mjs";
-import { running, submit } from "../src/tickets.mjs";
+import { agents, log, resolveSession, run, state, useRepository } from "../src/runtime.mjs";
+import {
+  bind,
+  collect,
+  coordinator,
+  requireCoordinator,
+  running,
+  submit,
+} from "../src/tickets.mjs";
 import { entry, watchAgents } from "../src/watch.mjs";
 
 const help = `workmux-callback · Workmux → Rex → Codex
 
   doctor --session NAME|ID
+  bind   [--thread UUID]
+  rebind [--thread UUID]
   start  --session NAME|ID [--thread UUID] [--auto-choose]
   watch  --session NAME|ID [--thread UUID] [--auto-choose] [--dry-run]
+  collect BATCH
   advise TICKET 'ADVICE' [--choose N]
 
 Run from the primary Git checkout, or pass --repo PATH.
---thread defaults to CODEX_THREAD_ID of the coordinating Codex conversation.
+Only bind/rebind default to CODEX_THREAD_ID. Stop the listener before changing the binding.
+start/watch always use the saved coordinator. --thread only checks the binding.
+Live callbacks use codex queue --resume and can wake the coordinator in the background.
 start opens a background Rex tab. watch stays in the foreground. Stop with Ctrl+C.
 Without --auto-choose the listener cannot send keys. --dry-run never queues messages.`;
 
@@ -100,23 +112,43 @@ async function main() {
   if (!command || v.help) return process.stdout.write(help + "\n");
   const permitted = {
     doctor: ["repo", "session"],
+    bind: ["repo", "thread"],
+    rebind: ["repo", "thread"],
     watch: ["repo", "session", "thread", "dry-run", "auto-choose"],
     start: ["repo", "session", "thread", "auto-choose"],
+    collect: ["repo"],
     advise: ["repo", "choose"],
   };
   if (
     !Object.hasOwn(permitted, command) ||
     Object.keys(v).some((key) => !permitted[command].includes(key)) ||
-    args.length !== (command === "advise" ? 2 : 0)
+    args.length !== (command === "advise" ? 2 : command === "collect" ? 1 : 0)
   )
     throw new Error(help);
   const root = useRepository(v.repo);
+  if (command === "bind" || command === "rebind") {
+    bind(v.thread ?? process.env.CODEX_THREAD_ID, command === "rebind");
+    return log("Coordinator bound for this checkout.");
+  }
+  if (command === "collect") {
+    const events = await collect(args[0]);
+    return process.stdout.write(JSON.stringify(events) + "\n");
+  }
   if (command === "advise") return submit(...args, v.choose);
   const session = resolveSession(v.session);
   const dry = v["dry-run"];
   const autoChoose = v["auto-choose"] ?? false;
+  if (!dry && !run("codex", ["queue", "--help"]).includes("--resume"))
+    throw new Error("Upgrade Codex CLI to a version supporting codex queue --resume.");
   if (command === "doctor" || command === "start") {
-    run("codex", ["queue", "--help"]);
+    const saved = coordinator();
+    log(
+      !saved
+        ? "No coordinator bound."
+        : saved === process.env.CODEX_THREAD_ID
+          ? "Coordinator bound to this conversation."
+          : "Coordinator bound.",
+    );
     const workers = agents(session);
     log(`${root} · ${session} · ${workers.length} scoped agents`);
     for (const a of workers) log(`${a.worktree} · ${a.status}`);
@@ -130,9 +162,7 @@ async function main() {
     }
     if (command === "doctor") return;
   }
-  const thread = v.thread ?? process.env.CODEX_THREAD_ID;
-  if (!dry && !uuid.test(thread))
-    throw new Error("Pass --thread UUID or use the coordinator's CODEX_THREAD_ID.");
+  const thread = dry ? undefined : requireCoordinator(v.thread);
   if (command === "start") return start(session, thread, autoChoose);
   watchAgents(session, thread, { dry, autoChoose });
 }

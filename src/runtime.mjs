@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -15,6 +15,21 @@ export function run(file, args) {
     timeout: 8000,
     stdio: ["ignore", "pipe", "pipe"],
   });
+}
+
+export function queue(thread, message) {
+  const result = spawnSync(
+    "codex",
+    ["queue", "--thread", thread, "--resume", "--message", message],
+    {
+      encoding: "utf8",
+      timeout: 8000,
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  if (result.error || result.status !== 0) return "failed";
+  // Codex can accept the message and report a failed resume only on stderr.
+  return /could not resume|failed to resume/i.test(result.stderr) ? "unconfirmed" : "queued";
 }
 
 export function useRepository(path) {

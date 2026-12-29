@@ -12,6 +12,8 @@ workmux --version
 codex queue --help
 ```
 
+确认帮助中包含 `--resume`。后台唤醒需要运行中的本机 Codex 守护进程，监听器与协调员要使用相同的 `CODEX_HOME`。建议使用专门的协调对话，唤醒可能连同其原有排队消息一起处理。
+
 按 [Workmux 状态跟踪说明](https://workmux.dev/guide/status-tracking/) 检查 Codex 的 hooks。仅当缺失时运行 `workmux setup --hooks`，交互选择 Codex 并检查变更。按本机 Codex 的提示审阅 hooks。已运行的子对话可能需要重新启动或提交下一轮才能注册。
 
 ```sh
@@ -28,7 +30,7 @@ export PATH="$HOME/.local/bin:$PATH"
 | --- | --- |
 | `~/.local/bin/workmux-callback` | 指向克隆目录中 CLI 入口的符号链接 |
 | `$CODEX_HOME/skills/workmux-callback` | 传入 `--skill` 时链接 Skill，默认位于 `~/.codex/skills/` |
-| 业务仓库中的 `.local/workmux-callback/` | 监听时创建，保存 PID 和短期票据，目录内的 `.gitignore` 屏蔽本地文件 |
+| 业务仓库中的 `.local/workmux-callback/` | 绑定时创建，保存协调员、监听 PID 和短期票据，目录内的 `.gitignore` 屏蔽本地文件 |
 
 安装器可以重复运行，遇到其他文件或不同目标的链接会退出。也可以完全跳过安装，从业务仓库直接运行 `node ~/Repo/workmux-callback/bin/workmux-callback.mjs --help`。
 
@@ -48,9 +50,9 @@ panes:
     percentage: 25
 ```
 
-## 每次绑定
+## 登记协调员和启动监听
 
-在主仓库目录中设置目标会话，先做只读检查。
+在主 checkout 选择子任务所在的 Rex 会话。只读诊断和预览都不需要先绑定。
 
 ```sh
 SID='替换为 session: 开头的完整 ID'
@@ -58,19 +60,26 @@ workmux-callback doctor --session "$SID"
 workmux-callback watch --session "$SID" --dry-run
 ```
 
-`doctor` 列出符合条件的工作树及其状态，同时检查 CLI 能力和进程锁。`--dry-run` 只观察状态变化，跳过题面读取、入队、发键和通知。按 `Ctrl+C` 退出预览。跨目录运行时可给任意子命令加入 `--repo /path/to/primary-checkout`。
+`doctor` 检查 CLI 能力、工作树、进程锁和本地绑定。预览只观察状态变化，跳过读题、入队、唤醒、发键和通知。按 `Ctrl+C` 退出预览。跨目录运行时可给任意子命令加入 `--repo /path/to/primary-checkout`。
 
-有两种常用的启动方法。
-
-- **主 Codex 内**，让 Skill 执行 `workmux-callback start --session "$SID"`。命令读取此对话工具环境中的 `CODEX_THREAD_ID`，不依靠 Rex 当前焦点。
-- **普通终端内**，从主 Codex 的会话信息取得 UUID 并显式指定。下面的命令不会更改当前焦点。
+每个主 checkout 登记一次。在指定的主 Codex 对话内执行 `workmux-callback bind`，或在普通终端明确指定主对话 UUID。
 
 ```sh
-MAIN='替换为主 Codex 对话 UUID'
-workmux-callback start --session "$SID" --thread "$MAIN"
+workmux-callback bind --thread '<主 Codex UUID>'
+workmux-callback start --session "$SID"
 ```
 
-看到 `ready` 后核对监听数量。也可把 `start` 换成 `watch` 在前台运行。每个主 checkout 同时允许一个监听器。已有的完成状态不会重放。正在运行的监听器会发现后续新增的已注册工作树。要换绑对话、切换策略或更新工具，在对应的 `Workmux-Callbacks` 标签中按 `Ctrl+C` 再启动。关闭主对话不会自动把消息转到其他对话。
+只有 `bind` 和 `rebind` 在省略 `--thread` 时使用发起命令的 `CODEX_THREAD_ID`。请核实 UUID 属于这个主 checkout，登记只检查格式和本地绑定，无法确认该对话可用。`start` 与前台 `watch` 使用保存的目标，即使从其他对话启动也不改绑。可追加 `--thread` 核对已登记的 UUID，不一致时拒绝启动。缺失绑定时先执行 `bind`。
+
+看到 `ready` 后核对监听数量。每个主 checkout 同时允许一个监听器。已有的完成状态不会重放，新增工作树会自动发现。使用 `/resume` 打开其他对话后，可以继续在同一窗格工作。监听器只向已登记的协调员排队并尝试后台唤醒，切换前台不会修改绑定。
+
+停止时在对应的 `Workmux-Callbacks` 标签中按 `Ctrl+C`。重启只需执行 `start`。要更换协调员，先停止监听，在新主对话执行 `workmux-callback rebind` 或在终端执行 `workmux-callback rebind --thread '<新主 Codex UUID>'`，再启动。监听中拒绝换绑。更换目标不会迁移原会话的消息。
+
+## 合并和过期
+
+协调员收到的消息只包含固定说明和领取批次号。它在主 checkout 调用 `workmux-callback collect <批次 UUID>` 一次，取得仍有效的事件。领取之前的新事件合并到当前批次，同一窗格的状态改变会撤销前一条。已领取、已关闭或无有效事件的批次返回空数组，跳过即可。请勿从其他对话代领或翻查旧文件。
+
+每条事件按自身到达时间计算。45 秒未领取完成状态或未回复问题会提醒用户，60 秒后不再代选，5 分钟后跳过。正常停止会撤销剩余事件。合并发生在本地，工具不改写 Codex 中已排队的消息。
 
 ## 代选条件
 
@@ -92,14 +101,15 @@ workmux-callback start --session "$SID" --thread "$MAIN"
 | 一轮正常结束 | 主对话收到完成状态，测试通过与否需另行核验 |
 
 - **0 scoped agents**　检查是否在主 checkout，Workmux 使用的后端是否为 Rex，目标窗格是否属于指定会话，子 Codex 是否至少开始过一轮。先确认 `git worktree list` 中有对应目录。
-- **有入队记录但主对话没有响应**　确认 UUID、Codex 所用的本地服务和主对话加载状态。`queued` 只代表 CLI 接受投递。需要处理的票据等待约 45 秒后会发通用提醒，5 分钟后过期。投递失败时直接提醒查看 Rex。
+- **已入队但没有响应**　`queued` 只代表 CLI 接受消息。`unconfirmed` 表示入队后报告唤醒失败，`failed` 表示投递未确认。后两种情况会发本地提醒，不向其他对话转发。核对本机守护进程、协调员和 `CODEX_HOME`，到 Rex 处理紧急事项，勿重复投递或发键。
+- **绑定无效**　核对主目录、`CODEX_HOME`、状态文件权限和 Git 跟踪状态。若搬迁仓库或本机配置，停止监听，妥善移走旧的 `coordinator.json` 后重新登记。
 - **无横幅**　检查 macOS 通知权限、专注模式、锁屏预览。日志中的 `submitted` 只说明系统接受了命令。
 - **没有题面**　终端尺寸、语言、版本或敏感信息过滤均可能影响提取。直接去原窗格查看。无需把原始屏幕内容复制进日志。
-- **进程异常退出**　重启会检查旧 PID。先核实进程和目录归属，再处理遗留票据，切勿按 PID 文件盲目终止程序。
+- **进程异常退出**　重启会检查旧 PID。先核实进程和目录归属，再处理遗留票据，切勿按 PID 文件盲目终止程序。若提示 `listener.pid.reclaim` 已存在，先确认没有正在启动、绑定或监听的进程，再移走这个遗留的临时锁。
 
 ## 更新或卸载
 
-先停止监听，再回到工具克隆目录。升级可执行 `git pull --ff-only` 和 `node --test`，重新启动监听。卸载命令只移除指向当前克隆的链接，保留项目和本机的 Workmux hooks。
+先停止监听，再回到工具克隆目录。升级可执行 `git pull --ff-only` 和 `node --test`。从每次启动指定目标的旧版升级时，先检查原协调员积压的消息，再在目标主 checkout 执行一次 `bind` 并启动监听。旧提示可能仍由 Codex 交付，已经关闭或过期的票据直接跳过。升级不会接管旧进程、清空队列或继承代选权限。卸载命令只移除指向当前克隆的链接，保留项目和本机的 Workmux hooks。
 
 ```sh
 cd ~/Repo/workmux-callback

@@ -15,7 +15,7 @@ Rex 窗格事件 ───────┘       ↑                        │
 
 ## 安装
 
-适用于 macOS、Git、Node.js 22.13+、[Rex](https://www.superlogical.com/rex)、[Workmux](https://workmux.dev/) 和支持 `codex queue` 的 [Codex CLI](https://developers.openai.com/codex/cli/)。只使用 Node 标准库。
+适用于 macOS、Git、Node.js 22.13+、[Rex](https://www.superlogical.com/rex)、[Workmux](https://workmux.dev/) 和支持 `codex queue --resume` 的 [Codex CLI](https://developers.openai.com/codex/cli/)。只使用 Node 标准库。
 
 ```sh
 git clone https://github.com/soimy/workmux-callback.git
@@ -30,17 +30,20 @@ export PATH="$HOME/.local/bin:$PATH"
 
 在业务仓库的主 checkout 打开 Codex。安装了 Skill 的新对话可以直接提出请求。
 
-> 使用 $workmux-callback 检查本仓库的 Rex 会话，把子任务回调绑定到当前对话，只发提醒。
+> 使用 $workmux-callback 检查本仓库的 Rex 会话。首次接入时把当前对话登记为协调员，启动监听，只发提醒。
 
 也可以从 Rex 终端手动启动。将两个占位符分别替换为子任务所在的 Rex 会话 ID 和主 Codex 对话 UUID。
 
 ```sh
 rex session ls --json
 workmux-callback doctor --session '<Rex 会话 ID>'
-workmux-callback start --session '<Rex 会话 ID>' --thread '<主 Codex UUID>'
+workmux-callback bind --thread '<主 Codex UUID>'  # 每个主 checkout 首次执行一次
+workmux-callback start --session '<Rex 会话 ID>'
 ```
 
-`start` 会打开不抢焦点的 `Workmux-Callbacks` 标签。让一个子 Codex 只回复“是否需要补充集成测试？”即可试收回调。在监听标签中按 `Ctrl+C` 停止。
+在主 Codex 对话内用 `workmux-callback bind` 即可登记。以后从任意对话启动监听都沿用原协调员。`/resume` 切走后，新事件会尝试在后台唤醒它，待领取的回调合并处理。后台唤醒需要运行中的本机 Codex 守护进程，可能同时处理该对话原有的排队消息。旧版用户请先看[升级说明](docs/setup.md#更新或卸载)。
+
+`start` 会打开不抢焦点的 `Workmux-Callbacks` 标签。让一个子 Codex 只回复“是否需要补充集成测试？”即可试收回调。在监听标签中按 `Ctrl+C` 停止。要换绑，停止后在新主对话执行 `workmux-callback rebind`，再启动。
 
 ## 使用边界
 

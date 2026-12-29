@@ -1,17 +1,32 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { inbox, log, run, uuid } from "./runtime.mjs";
 import { sensitive } from "./prompt.mjs";
 
 export const lock = join(inbox, "listener.pid");
+const binding = join(inbox, "coordinator.json");
+const codexHome = resolve(process.env.CODEX_HOME || join(homedir(), ".codex"));
 
 // Keep the coordinator's reply path writable in a workspace-only Codex sandbox.
 function checkDirectory(create) {
   for (const dir of [".local", inbox]) {
     if (create && !existsSync(dir)) mkdirSync(dir, { mode: 0o700 });
     const stat = lstatSync(dir);
-    if (!stat.isDirectory() || (dir === inbox && stat.mode & 0o077)) {
+    if (
+      !stat.isDirectory() ||
+      (dir === inbox && (stat.uid !== process.getuid() || stat.mode & 0o077))
+    ) {
       throw new Error("Expected a private callback directory without symlinks.");
     }
   }
@@ -41,9 +56,77 @@ export function acquire() {
   if (!lstatSync(ignore).isFile() || readFileSync(ignore, "utf8").trim() !== "*") {
     throw new Error("Expected the callback directory's .gitignore to contain only *.");
   }
-  if (running()) throw new Error("Listener already running. Stop it with Ctrl+C before rebinding.");
-  if (existsSync(lock)) rmSync(lock);
-  writeFileSync(lock, String(process.pid), { mode: 0o600, flag: "wx" });
+  // Serialize stale-PID removal so a contender cannot unlink a fresh listener's lock.
+  const guard = lock + ".reclaim";
+  writeFileSync(guard, "", { mode: 0o600, flag: "wx" });
+  try {
+    if (running())
+      throw new Error("Listener already running. Stop it with Ctrl+C before rebinding.");
+    rmSync(lock, { force: true });
+    writeFileSync(lock, String(process.pid), { mode: 0o600, flag: "wx" });
+  } finally {
+    rmSync(guard, { force: true });
+  }
+}
+
+export function coordinator() {
+  const stat = lstatSync(binding, { throwIfNoEntry: false });
+  if (!stat) return;
+  checkDirectory(false);
+  if (
+    !stat.isFile() ||
+    stat.mode & 0o077 ||
+    stat.uid !== process.getuid() ||
+    run("git", ["ls-files", "--", inbox])
+  )
+    throw new Error("Expected a private, untracked coordinator binding.");
+  let saved;
+  try {
+    saved = JSON.parse(readFileSync(binding, "utf8"));
+  } catch {
+    throw new Error("Invalid coordinator binding.");
+  }
+  if (
+    typeof saved?.thread !== "string" ||
+    !uuid.test(saved.thread) ||
+    saved.repo !== process.cwd() ||
+    saved.codexHome !== codexHome
+  )
+    throw new Error("Invalid coordinator binding or different checkout/CODEX_HOME.");
+  return saved.thread;
+}
+
+export function requireCoordinator(expected) {
+  const thread = coordinator();
+  if (!thread) throw new Error("No coordinator. Run bind from the main Codex conversation first.");
+  if (expected !== undefined && expected.toLowerCase() !== thread)
+    throw new Error("Wrong coordinator. Stop the listener and use rebind to change it.");
+  return thread;
+}
+
+export function bind(thread, replace) {
+  if (!uuid.test(thread)) throw new Error("Pass --thread UUID or bind inside the coordinator.");
+  thread = thread.toLowerCase();
+  acquire();
+  try {
+    const previous = coordinator();
+    if (previous === thread) return;
+    if (previous && !replace)
+      throw new Error("Coordinator already bound. Use rebind to change it.");
+    if (!previous && replace) throw new Error("No coordinator. Use bind first.");
+    const temp = join(inbox, randomUUID() + ".tmp");
+    writeFileSync(temp, JSON.stringify({ repo: process.cwd(), codexHome, thread }), {
+      flag: "wx",
+      mode: 0o600,
+    });
+    try {
+      renameSync(temp, binding);
+    } finally {
+      rmSync(temp, { force: true });
+    }
+  } finally {
+    rmSync(lock, { force: true });
+  }
 }
 
 export function validAdvice(advice) {
@@ -66,7 +149,8 @@ export async function submit(id, advice, choice) {
   const ticket = JSON.parse(readFileSync(file, "utf8"));
   if (
     !uuid.test(ticket.thread) ||
-    ticket.thread !== process.env.CODEX_THREAD_ID ||
+    ticket.thread !== process.env.CODEX_THREAD_ID?.toLowerCase() ||
+    ticket.kind === "done" ||
     !Number.isFinite(ticket.expires) ||
     Date.now() >= ticket.expires
   ) {
@@ -83,13 +167,38 @@ export async function submit(id, advice, choice) {
     mode: 0o600,
     flag: "wx",
   });
+  log(await receipt(id));
+}
+
+export async function collect(id) {
+  if (!uuid.test(id) || !process.env.CODEX_THREAD_ID)
+    throw new Error("Expected a batch and coordinator.");
+  const thread = requireCoordinator(process.env.CODEX_THREAD_ID);
+  const wake = join(inbox, id + ".wake");
+  if (
+    !lstatSync(lock, { throwIfNoEntry: false })?.isFile() ||
+    !lstatSync(wake, { throwIfNoEntry: false })?.isFile() ||
+    readFileSync(wake, "utf8") !== `${readFileSync(lock, "utf8")} ${thread}`
+  )
+    return [];
+  const request = join(inbox, id + ".request");
+  writeFileSync(request, "", { mode: 0o600, flag: "wx" });
+  try {
+    const items = JSON.parse(await receipt(id));
+    return items.filter((item) => item.expires > Date.now());
+  } finally {
+    rmSync(request, { force: true });
+  }
+}
+
+async function receipt(id) {
   const ack = join(inbox, id + ".ack");
   for (let i = 0; i < 80; i++) {
     await delay(100);
-    if (existsSync(ack)) {
-      log(readFileSync(ack, "utf8"));
+    if (lstatSync(ack, { throwIfNoEntry: false })?.isFile()) {
+      const result = readFileSync(ack, "utf8");
       rmSync(ack, { force: true });
-      return;
+      return result;
     }
   }
   throw new Error("Delivery unconfirmed or question closed. Do not retry a keypress.");
