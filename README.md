@@ -72,6 +72,8 @@ workmux-callback worker dispatch review-dst --agent dst --read-only --session "$
 
 派发前需要正式监听器。agy 通过 Workmux 上报工作与结束，dst 通过 Rex 上报完成、提问和审批等状态。二者都不读屏、不代选。后台的 dst 使用 DSH 原生 headless，独立于 dsh-tui 配置。
 
+一次性 Worker 只容许已配对且成功的 DSH 只读工具结果截断观测正文。调用参数、错误或结束状态不明时任务受阻。agy 仅在本机证实缺少文件且同轮改读成功时允许一次纠错。详见[事件核对](docs/setup.md#一次性-worker-事件核对)。
+
 绑定的 Codex 还可以指定一个已有文件和一项已有 Node 测试。agy 或 dst 只提出替换内容，本地程序在专用工作树应用并测试。请先阅读[授权范围与限制](docs/setup.md#多引擎接入与限制)。
 
 ```sh

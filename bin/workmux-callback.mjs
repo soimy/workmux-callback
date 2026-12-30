@@ -63,6 +63,7 @@ start/watch always use the saved coordinator. --thread only checks the binding.
 Codex uses queue --resume. agy/dst require explicit, idle IDs and only return advice.
 Use --include to monitor additional agents. Auto-choice and GitHub require Codex.
 agy/dst Workers require --read-only or a Codex coordinator and an explicit edit/test pair.
+Only a verified DSH tool result may have a truncated body. agy allows one verified local miss followed by a fresh read.
 With a headless coordinator pass --thread ID to local worker commands at a maintainer terminal.
 Worker dispatch requires the bound coordinator and live watch. Reuse the same task ID to inspect.
 Only running or pending-review confirms receipt. Verify separately after independent checks.

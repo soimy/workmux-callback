@@ -67,6 +67,11 @@ test("installation and removal only affect the requested symlinks", (t) => {
   assert.equal(readFileSync(bin, "utf8"), "existing user file");
 });
 
+test("headless help distinguishes DSH result truncation and agy missing files", (t) => {
+  const { run } = project(t);
+  assert.match(run(cli, "--help"), /verified DSH tool result.*truncated body.*agy allows one verified local miss followed by a fresh read/);
+});
+
 test("Git discovery handles spaces and refuses linked coordinators", (t) => {
   const { git, evaluate, home, cwd, run } = project(t);
   const sibling = join(home, "external");
@@ -1088,25 +1093,33 @@ function fakeAgent({ home, env }, agent) {
     if (agy) {
       send({event:"init",conversation_id:id,init:{cwd,permission_mode:fault==="unsafe"?"always-proceed":"request-review"}});
       const step = data=>send({event:"step_update",step_update:{conversation_id:id,state:"DONE",...data}});
-      step({step_type:"user_input"});
+      step({step_type:"user_input",step_index:0});
       if (process.env.HOLD) {
         for(let i=0; i<150 && !fs.existsSync(process.env.HOME+"/release"); i++)
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,50);
       }
       if (fault==="tool") step({step_type:"tool",tool_name:"run_command",step_index:1});
-      if (fault==="read-error") step({step_type:"tool",tool_name:"view_file",step_index:1,tool_info:{error:"PRIVATE"}});
+      if (resume < 0) {
+        const read = {step_type:"tool",tool_name:"view_file",step_index:1};
+        step({...read,state:"ACTIVE"});
+        step({...read,tool_info:{name:"view_file",...(fault==="read-error"?{error:{type:"UNKNOWN",message:"PRIVATE"}}:{output:"PRIVATE"})}});
+      }
       send({event:"result",result:{conversation_id:id,status:"SUCCESS",response:answer}});
     } else {
       send({type:"session",sessionId:id,cwd:fault==="cwd"?"/":cwd});
       if (fault==="no-start") process.exit(0);
-      send({type:"status",phase:"turn_start"});
+      send({type:"status",phase:"turn_start",turn:1});
+      send({type:"status",phase:"step_start",turn:1,step:1});
       if (resume < 0 || fault==="tool") {
-        send({type:"tool_call",tool:fault==="bash"?"bash":"read",callId:"one"});
+        send({type:"tool_call",tool:fault==="bash"?"bash":"read",callId:"one",input:{file_path:"guide"}});
         if (fault!=="missing") send({type:"tool_result",status:"completed",callId:"one",
-          truncated:fault==="truncated",error:fault==="read-error"?"PRIVATE":null,result:"PRIVATE [exit code: 1]"});
+          ...(fault==="read-error"?{error:"PRIVATE"}:{}),truncated:true,
+          result:fault==="truncated"?"PRIVATE":"PRIVATE [exit code: 1]".padEnd(8192,"x")});
       }
-      if (fault==="mismatch") send({type:"tool_result",status:"completed",callId:"PRIVATE"});
+      if (fault==="mismatch") send({type:"tool_result",status:"completed",callId:"PRIVATE",result:"PRIVATE"});
       if (fault==="error") send({type:"error",message:"PRIVATE"});
+      send({type:"status",phase:"step_end",turn:1,step:1});
+      send({type:"status",phase:"turn_end",turn:1,reason:{kind:"completed"}});
       if (fault!=="no-final") send({type:"final",sessionId:id,reason:{kind:"completed"},text:answer});
     }
     if (fault==="exit") process.exitCode = 1;
@@ -1141,6 +1154,7 @@ for (const agent of ["agy", "dst"]) {
       assert.equal(f.cmd("review", "--request", task.attempt).state, "pending-review");
       const file = join(f.inbox, "draft-docs.runner");
       const original = readFileSync(file);
+      assert.doesNotMatch(original.toString(), /PRIVATE|step_update|tool_info|callId/);
       writeFileSync(file, JSON.stringify({ ...JSON.parse(original), pid: 0 }));
       assert.throws(() => f.cmd("review"), /changed Worker/);
       assert.throws(() => f.cmd("verify", "--checks", "Checked guide"), /evidence/);
