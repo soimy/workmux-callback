@@ -618,7 +618,18 @@ function workerProject(t) {
       const f=config();
       if(name==="agy" && args.includes("--help"))return "--conversation --input-format --settings --sandbox";
       if(name==="/usr/bin/osascript"){log("notifications",args.at(-1));return "";}
-      if(name==="git")return exec(name,args,opts);
+      if(name==="git"){
+        const result=exec(name,args,opts);
+        if (f.lateEdit && args.includes("cat-file") && args.at(-1).endsWith(":value.mjs") &&
+            fs.readdirSync(args[1]).some(n=>n.startsWith("value.mjs.")))
+          fs.writeFileSync(join(args[1],"value.mjs"),"human work");
+        if (f.lateKeep && args.includes("--check")) {
+          const file=join(root,".local/workmux-callback/draft-docs");
+          const {attempt}=JSON.parse(fs.readFileSync(file+".worker"));
+          fs.writeFileSync(file+".intent", json({attempt,state:"retained",reason:"takeover"}), {mode:0o600,flag:"wx"});
+        }
+        return result;
+      }
       if(name==="codex" && args[1]==="--help")return "queue --resume";
       if(name==="workmux" && args[0]==="add"){
         const branch=args.at(-1), path=join(home,branch);
@@ -662,7 +673,7 @@ function workerProject(t) {
         if(!args.includes(f.pane))throw Error("wrong pane");
         if(args.includes("inspect"))return json({block:{window_id:f.wrongWindow?"window:"+f.thread:f.window}});
         if(f.headless && args.includes("process"))
-          return json({foreground:{pid:+fs.readFileSync(join(home,"pid")),name:"node",cwd:workdir}});
+          return json({foreground:{pid:+fs.readFileSync(join(home,"pid")),name:"node",cwd:root}});
         if(args.includes("program_status"))return json({records:[{app:"codex",state:f.question?"blocked":f.status,kind:"question",owner:{pid:23},updated_at:new Date(t.started).toISOString()}]});
         if(args.includes("process")){
           if(f.takeFocus)focused=true;
@@ -684,6 +695,12 @@ function workerProject(t) {
     };
     cp.spawnSync=(name,args)=>{if(name!=="codex")throw Error(name); log("queue",args);return {status:0,stderr:""}};
     cp.spawn=(name,args,opts)=>{
+      if (name==="/usr/bin/sandbox-exec") {
+        log("tests",{args,cwd:opts.cwd,env:opts.env,timeout:opts.timeout});
+        if (process.env.NATIVE_SANDBOX) return spawn(name,args,opts);
+        // Nested macOS sandboxes are unavailable in some test hosts.
+        return spawn(process.execPath,args.slice(args.indexOf(process.execPath)+1),opts);
+      }
       if(name==="agy"||name==="dsh")return spawn(name,args,opts);
       if(name!=="rex"||!args.includes("do"))throw Error("unexpected spawn");
       const stdout=new PassThrough();
@@ -1047,13 +1064,17 @@ function fakeAgent({ home, env }, agent) {
           !JSON.parse(args[args.indexOf("--settings")+1]).permissions.deny.includes("command(*)")) process.exit(5);
     } else if (!args.includes("headless") || !args.includes("never") || !args.includes("read-only") ||
         !args.some(a=>a.endsWith("dsh-read-only.json"))) process.exit(6);
-    fs.appendFileSync(process.env.HOME+"/runs", JSON.stringify({args,prompt})+"\\n");
+    fs.appendFileSync(process.env.HOME+"/runs", JSON.stringify({args,prompt,cwd})+"\\n");
     const send = row=>console.log(JSON.stringify(row));
-    const answer = resume >= 0 ? "请回到终端核对。" : JSON.stringify({result:"Review",tests:"Read guide",passed:true});
+    const answer = resume >= 0 ? "请回到终端核对。" : process.env.PROPOSAL || JSON.stringify({result:"Review",tests:"Read guide",passed:true});
     if (agy) {
       send({event:"init",conversation_id:id,init:{cwd,permission_mode:fault==="unsafe"?"always-proceed":"request-review"}});
       const step = data=>send({event:"step_update",step_update:{conversation_id:id,state:"DONE",...data}});
       step({step_type:"user_input"});
+      if (process.env.HOLD) {
+        for(let i=0; i<150 && !fs.existsSync(process.env.HOME+"/release"); i++)
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,50);
+      }
       if (fault==="tool") step({step_type:"tool",tool_name:"run_command",step_index:1});
       send({event:"result",result:{conversation_id:id,status:"SUCCESS",response:answer}});
     } else {
@@ -1204,6 +1225,11 @@ test("a terminal can dispatch a read-only dst Worker under an agy advisor withou
   f.run(cli, "rebind", "--agent", "agy", "--thread", id);
   await f.start();
   assert.throws(() => f.dispatch("--thread", id), /read-only/);
+  assert.throws(
+    () =>
+      f.dispatch("--thread", id, "--agent", "dst", "--edit", "a", "--test-file", "test/a.test.mjs"),
+    /read-only/,
+  );
   assert.throws(() => f.dispatch("--read-only", "--thread", randomUUID()), /terminal/);
   const result = f.dispatch("--read-only", "--agent", "dst", "--thread", id);
   assert.equal(result.agent, "dst");
@@ -1350,3 +1376,190 @@ for (const [reason, patch] of [
     assert.equal(f.status().state, "completed");
     assert.equal(f.lines("closes").length, 0);
   });
+
+const editArgs = ["--edit", "value.mjs", "--test-file", "test/value.test.mjs"];
+
+async function developmentProject(t, agent, after = "42") {
+  const f = workerProject(t);
+  f.update({ headless: true, missing: true });
+  fakeAgent(f, agent);
+  f.env.PROPOSAL = JSON.stringify({
+    result: "Fix the value",
+    passed: true,
+    before: "41",
+    after,
+    tests: "untrusted success",
+    checked: true,
+  });
+  if (process.env.NATIVE_SANDBOX) f.env.NATIVE_SANDBOX = "1";
+  mkdirSync(join(f.cwd, "test"));
+  writeFileSync(join(f.cwd, "value.mjs"), "export default 41;\n");
+  writeFileSync(
+    join(f.cwd, "test/value.test.mjs"),
+    `
+    import assert from "node:assert/strict";
+    import {test} from "node:test";
+    import {writeFileSync} from "node:fs";
+    import value from "../value.mjs";
+    test("checks the changed file", ()=>{
+      assert.equal(value,42);
+      assert.equal(process.env.HOME,undefined);
+      assert.equal(process.env.PROPOSAL,undefined);
+      assert.throws(()=>writeFileSync("bad","1"));
+    });
+  `,
+  );
+  f.git("add", "value.mjs", "test/value.test.mjs");
+  f.git("commit", "-qm", "fixture");
+  f.develop = () => f.dispatch("--agent", agent, ...editArgs);
+  await f.start();
+  return f;
+}
+
+for (const agent of ["agy", "dst"]) {
+  test(
+    agent + " development binds one edit and a real Node test to the delivered commit",
+    async (t) => {
+      const f = await developmentProject(t, agent, "42");
+      f.terminal("enable", "--auto-review");
+      const task = f.develop();
+      const { path } = task.workspace;
+      assert.notEqual(path, f.cwd);
+      await until(() => f.progress().report && f.lines("queue").length);
+      assert.equal(f.develop().state, "pending-review");
+      assert.throws(
+        () => f.dispatch("--agent", agent, ...editArgs.slice(0, -1), "test/x.test.mjs"),
+        /different parameters/,
+      );
+      const review = f.cmd("review", "--request", task.attempt);
+      assert.equal(review.reason, "needs-authorized-commit");
+      assert.equal(review.report.checked, true);
+      assert.equal(review.report.tests, "node --test test/value.test.mjs (exit 0)");
+      assert.equal(review.dirty, true);
+      assert.equal(f.lines("runs")[0].cwd, path);
+      assert.equal(f.lines("runs").length, 1);
+      assert.equal(f.lines("adds").length, 1);
+      assert.equal(f.lines("tests").length, 1);
+      const testRun = f.lines("tests")[0];
+      assert.deepEqual(testRun.env, {});
+      assert.equal(testRun.cwd, path);
+      assert.equal(testRun.args.at(-1), task.testFile);
+      assert.equal(testRun.timeout, 30000);
+      assert.equal(readFileSync(join(f.cwd, task.edit), "utf8"), "export default 41;\n");
+      assert.equal(readFileSync(join(path, task.edit), "utf8"), "export default 42;\n");
+      const git = (...args) => f.git("-C", path, ...args).trim();
+      const verify = () =>
+        f.cmd(
+          "verify",
+          "--checks",
+          "Rechecked independently",
+          "--commit",
+          git("rev-parse", "HEAD"),
+        );
+      assert.throws(verify, /new commit/);
+      writeFileSync(join(path, task.edit), "export default 43;\n");
+      git("commit", "-qam", "wrong");
+      assert.throws(verify, /tested edit/);
+      writeFileSync(join(path, task.edit), "export default 42;\n");
+      git("commit", "-qam", "tested");
+      const file = join(f.inbox, "draft-docs.runner");
+      const record = JSON.parse(readFileSync(file));
+      writeFileSync(file, JSON.stringify({ ...record, check: { ...record.check, exit: 1 } }));
+      assert.throws(verify, /evidence/);
+      writeFileSync(file, JSON.stringify(record));
+      assert.equal(f.cmd("review", "--commit", git("rev-parse", "HEAD")).dirty, false);
+      assert.equal(verify().state, "completed");
+      assert.equal(f.lines("queue").length, 1);
+      assert.equal(f.lines("closes").length, 0);
+    },
+  );
+}
+
+test("development refuses implicit, conflicting, unsafe or linked paths", async (t) => {
+  const f = await developmentProject(t, "dst");
+  for (const args of [[], ["--agent", "agy", "--read-only"], ["--agent", "codex"]])
+    assert.throws(() => f.dispatch(...args, ...editArgs), /development Worker/);
+  for (const file of [
+    "../file",
+    "/tmp/file",
+    ".git/config",
+    "a//b",
+    "test/value.test.mjs",
+    "-p",
+    "a/../b",
+  ])
+    assert.throws(
+      () => f.dispatch("--agent", "dst", "--edit=" + file, ...editArgs.slice(2)),
+      /distinct/,
+    );
+  assert.throws(() => f.dispatch("--agent", "dst", "--edit", "foo"), /distinct/);
+  assert.equal(f.lines("adds").length, 0);
+  symlinkSync("value.mjs", join(f.cwd, "link.mjs"));
+  f.git("add", "link.mjs");
+  f.git("commit", "-qm", "linked");
+  assert.throws(
+    () => f.dispatch("--agent", "dst", "--edit", "link.mjs", ...editArgs.slice(2)),
+    /workspace/,
+  );
+  assert.equal(f.lines("launches").length, 0);
+});
+
+test("development refuses a failed test despite a model success claim and preserves changes", async (t) => {
+  const f = await developmentProject(t, "dst", "43");
+  // A fast failure can reach the listener before dispatch returns.
+  const dispatch = spawnSync(
+    process.execPath,
+    [cli, "worker", "dispatch", "draft-docs", ...f.args, "--agent", "dst", ...editArgs],
+    f.options,
+  );
+  const { state, workspace } = JSON.parse(dispatch.stdout);
+  assert.ok(state === "running" || state === "blocked");
+  assert.equal(dispatch.status, state === "blocked" ? 1 : 0);
+  await until(() => f.progress().report);
+  const result = f.status();
+  assert.equal(result.state, "blocked");
+  assert.equal(result.report.checked, false);
+  assert.match(result.report.tests, /exit 1/);
+  assert.equal(readFileSync(join(workspace.path, "value.mjs"), "utf8"), "export default 43;\n");
+  assert.throws(() => f.cmd("verify", "--checks", "Manual"), /evidence/);
+});
+
+for (const action of ["cancel", "keep", "dirty", "late edit", "ambiguous"]) {
+  test("development leaves the worktree alone after " + action, async (t) => {
+    const f = await developmentProject(t, "agy");
+    f.env.HOLD = "1";
+    if (action === "late edit") f.update({ lateEdit: true });
+    if (action === "ambiguous")
+      f.env.PROPOSAL = JSON.stringify({
+        result: "Bad edit",
+        passed: true,
+        before: "e",
+        after: "E",
+      });
+    const { workspace } = f.develop();
+    const file = join(workspace.path, "value.mjs");
+    if (action === "cancel") f.cmd("cancel");
+    if (action === "keep") f.terminal("keep", "draft-docs");
+    if (action === "dirty") writeFileSync(file, "human work");
+    writeFileSync(join(f.home, "release"), "");
+    await until(() => JSON.parse(readFileSync(join(f.inbox, "draft-docs.runner"))).failed);
+    assert.equal(
+      readFileSync(file, "utf8"),
+      action === "dirty" || action === "late edit" ? "human work" : "export default 41;\n",
+    );
+    assert.equal(f.lines("tests").length, 0);
+    assert.throws(() => f.cmd("verify", "--checks", "Manual"), /evidence/);
+  });
+}
+
+test("development rechecks takeover during commit verification", async (t) => {
+  const f = await developmentProject(t, "dst");
+  const { workspace } = f.develop();
+  await until(() => f.progress().report);
+  f.git("-C", workspace.path, "commit", "-qam", "tested");
+  const sha = f.git("-C", workspace.path, "rev-parse", "HEAD").trim();
+  f.update({ lateKeep: true });
+  assert.throws(() => f.cmd("verify", "--checks", "Reviewed", "--commit", sha), /taken over/);
+  assert.equal(f.status().state, "pending-review");
+  assert.equal(f.status().resource.reason, "takeover");
+});

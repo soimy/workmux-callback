@@ -4,7 +4,8 @@ import { runnerPresent, status } from "./rex.mjs";
 import { stateOf } from "./prompt.mjs";
 import { bindingID, read, save, worker, workerDecision, workerPolicy } from "./worker-state.mjs";
 import { cleanup, takenOver } from "./worker-cleanup.mjs";
-import { outcome, receipt, registration, runnerRecord, parseReport } from "./worker-receipt.mjs";
+import { digest } from "./local-policy.mjs";
+import { outcome, receipt, registration, runnerRecord, runnerReport } from "./worker-receipt.mjs";
 import { worktree } from "./workspace.mjs";
 
 export function managedWorkers() {
@@ -33,7 +34,10 @@ function inspect(t, agent, progress) {
     if (runner.failed) return { stage: "failed" };
     if (!runner.id) return { stage: "receipt" };
     progress.accepted = { id: runner.id, pid: runner.pid };
-    if (runner.report) return completed(parseReport(JSON.stringify(runner.report)));
+    if (runner.report) {
+      if (t.edit) progress.proof = digest(runner);
+      return completed(runnerReport(t, runner));
+    }
     if (!runnerPresent(t, runner.pid)) return { stage: "disconnected" };
     return { state: "running", stage: "working" };
   }

@@ -19,7 +19,11 @@ export function validSession(agent, id) {
 }
 
 // Both transports start a single read-only turn. Never fall back to the latest session.
-export async function headless(agent, prompt, { resume, accepted, signal } = {}) {
+export async function headless(
+  agent,
+  prompt,
+  { resume, accepted, signal, cwd = process.cwd() } = {},
+) {
   if (!["agy", "dst"].includes(agent) || (resume !== undefined && !validSession(agent, resume)))
     throw new Error("Invalid headless target.");
   const agy = agent === "agy";
@@ -69,6 +73,7 @@ export async function headless(agent, prompt, { resume, accepted, signal } = {})
     if (/^(REX_|CODEX_|GIT_|WORKMUX_|GH_|GITHUB_)/.test(key)) delete env[key];
   const child = spawn(program(agent), args, {
     env,
+    cwd,
     signal,
     killSignal: "SIGKILL",
     stdio: ["pipe", "pipe", "ignore"],
@@ -95,9 +100,9 @@ export async function headless(agent, prompt, { resume, accepted, signal } = {})
         (resume && id !== resume) ||
         (agy
           ? row.event !== "init" ||
-            row.init?.cwd !== process.cwd() ||
+            row.init?.cwd !== cwd ||
             row.init.permission_mode !== "request-review"
-          : row.type !== "session" || row.cwd !== process.cwd())
+          : row.type !== "session" || row.cwd !== cwd)
       )
         throw new Error();
       session = id;

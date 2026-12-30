@@ -95,12 +95,26 @@ workmux-callback watch --session "$SID" --include agy,dst --dry-run
 workmux-callback start --session "$SID" --include agy,dst
 ```
 
-**派发只读任务**。在原 Codex 协调员执行下面任意一条。派发不依赖 `--include`。新引擎只接受本地主目录的只读分析，禁止提交、开发和 GitHub 任务。事件流无法证明命令执行成功，因此只信任原生文件读取和搜索工具。后台标签只显示简短状态，使用 `worker status` 查询，不保证出现在 Workmux Dashboard。
+**派发只读任务**。在原 Codex 协调员执行下面任意一条。派发不依赖 `--include`。加 `--read-only` 在本地主目录分析，不创建开发工作树。事件流无法证明命令执行成功，因此只信任原生文件读取和搜索工具。后台标签只显示简短状态，使用 `worker status` 查询，不保证出现在 Workmux Dashboard。
 
 ```sh
 workmux-callback worker dispatch audit-agy --agent agy --read-only --session "$SID" --brief '检查文档中的参数名'
 workmux-callback worker dispatch audit-dst --agent dst --read-only --session "$SID" --brief '检查文档中的参数名'
 ```
+
+**派发受限开发任务**。仅限绑定的 Codex 协调员和获准交给对应服务的可信本地项目。必须同时指定一个可改文件和一个独立测试文件，不能同时使用 `--read-only`。下例也可选 `--agent dst`。
+
+```sh
+workmux-callback worker dispatch fix-value --agent agy --session "$SID" \
+  --edit src/value.mjs --test-file test/value.test.mjs --brief '修正边界值'
+workmux-callback worker status fix-value
+workmux-callback worker review fix-value
+```
+
+- 从主目录已提交的 HEAD 创建独立的 `wm-fix-value`。两个文件必须已经跟踪，均为非可执行、无链接的 UTF-8 普通文件，最大 256 KiB。使用简单相对路径，目录和文件名由英文字母、数字、下划线开头，可含点和连字符。测试路径为 `test/**/*.test.mjs`（也可直接放在 `test/` 下）。
+- 引擎只读和搜索，提交一处原文唯一匹配的替换建议。本地执行器核对内容后写入，无法确认则停止。它在空环境变量、30 秒超时下调用 macOS `/usr/bin/sandbox-exec` 和当前 Node 的 `--test`，仅运行指定文件。禁止写文件、联网和创建子进程，Node 文件读取权限限定在工作树。只支持无需安装依赖、无需外部服务的测试。沙箱不可用或命令失败时保留工作树，禁止降级运行。这些限制不能保证恶意项目或测试代码安全。
+- 退出码 0 只进入 `pending-review`。独立查看完整差异、测试代码、历史和覆盖范围，复跑获准的检查。取得提交授权并提交后按[开发复核流程](#派发与复核-worker)指定 `--commit`，仅接受干净工作树中与测试内容一致的交付。更改交付需重新验证，不能复用旧成功回执。
+- 同一 ID 只查询原轮次。取消、接管或失败时保留已产生的文件，正在进行的操作可能已经生效，人工核对后再处理。一次性进程退出后不主动关窗。新引擎不接收 GitHub 任务，不自动提交或推送。
 
 **使用只读建议协调员**。先选定与主 checkout 对应的专用空闲会话。agy 使用小写 UUID，dst 使用 DSH 可恢复的 `session-UUID`。不支持按最近会话、短 ID、当前窗格或任意 TUI 历史推断。先停止监听，首次使用 `bind`，已有绑定且明确要更换才用 `rebind`。下面以 agy 协调员和 dst Worker 为例。
 

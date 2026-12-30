@@ -2,17 +2,31 @@
 
 先读 [开发计划](multi-agent-plan.md) 和 [架构](architecture.md)。每轮先通过独立子代理审核，再同步这两份多引擎文档，执行验证、提交、推送并核对远端。不要自动合并或部署。
 
+## 当前接手点
+
+- [PR-A #7](https://github.com/soimy/workmux-callback/pull/7) 位于 `.worktrees/development-workers` 的 `feat/development-workers`，目标为 [#4](https://github.com/soimy/workmux-callback/pull/4) 的 `feat/multi-agent`。初版 `745150e` 已同步 #4 的 `7993ce6`，包含主干 `71f9223`。独立子代理双向核对了两个分支的补丁，本轮审核通过。合并后 `node --test` 99 项全部通过。隔离 Rex 与真实 Workmux 两条开发任务均再次验收通过。
+- 可用 `gh pr view feat/development-workers` 核对当前 PR 和基线。优先处理 #4，合并后核对 #7 的目标和差异，避免重复引入 #4。保留并行变更。下一项是获准环境的真实模型验收，之后再推进 PR-B。
+
 ## #4 首轮记录
 
 - PR #4 位于 `feat/multi-agent`，原始实现 `d54251f` 已整合主干 `577b1bf`。2026-12-30 独立子代理审核通过，`node --test` 83 项通过。两种 Worker 均补测篡改回执时拒绝复核与验收，自动和手动回收均保留一次性进程的窗格（`headless-runner`），避免关闭被复用的窗格。
-- 接下来从 #4 开 `feat/development-workers`，PR-A 先以 #4 为基线，在绑定 Codex 明确授权下限制编辑和执行本地测试。关注测试退出状态、被测内容与实际提交的一致性，保留失败现场。#4 合并后重新核对基线。
 - 原始 #4 有 70 项离线测试，隔离 Rex 与合成进程已覆盖接收、待复核、确认、焦点及去重。真实 DSH 验证过配置与错误会话拒绝，真实 agy 验证过认证失败。尚无登录模型、活动 TUI 并发或真实通知验收。
 - 交互 dst 使用 dsh-tui 的 OSC 7501。后台 dst 直接走 DSH headless，因 dst 0.22.2 的自动化命令不接受 DSH 0.4.0-rc.2。agy 使用 stream-json。保持固定参数数组和标准输入，严禁执行模型返回的命令或从 `completed` 推断 shell 成功。
+
+## PR-A 验收记录
+
+- 已实现本地 Codex 协调员指定 agy、dst Worker 的单文件开发。两个路径必须是已跟踪的普通文本文件。模型只能提出一处原文替换。运行时使用专用工作树和明确指定的 Node 测试。操作示例和约束见[接入指南](../setup.md#多引擎接入与限制)。
+- 初审指出慢速 Git 检查可能遮蔽用户保存或接管。已用回归测试复现并修正。目标替换前重新读原文，完成记录写入前复核绑定与接管。独立子代理复审通过。最后一次比较与文件替换是两次系统调用，人工修改前先 `worker keep` 并确认执行器已退出。取消或接管不会回滚已写入内容。
+- 失败结果可能在派发返回之前到达。若命令退出 1 并返回 `blocked`，先检查返回的任务状态。晚到时会先返回 `running` 和退出码 0，随后进入 `blocked`。已修正测试中要求先返回运行中的假设，独立增量复审通过，失败用例连续复测三次通过。
+- Node 26.13.1 下 `node --test` 93 项全部通过。常规测试在临时 HOME 和 Git 仓库运行，使用替身模拟 Rex、Workmux、引擎和队列。常规测试用真实 Node 执行合成测试，跳过嵌套的系统沙箱。另以 `NATIVE_SANDBOX=1 node --test --test-name-pattern='development binds|development refuses a failed|development rechecks' test/cli.test.mjs` 在支持沙箱的 macOS 终端验证 4 项，覆盖两引擎成功、失败退出和验收中接管。
+- 隔离实测使用临时 HOME、临时 Git 主目录、独立 Rex 服务、真实 Workmux 和系统沙箱，模型和 Codex 队列为替身。两个引擎各一次 `running → pending-review → completed`。独立复跑合成测试、临时提交后核验通过。重复查询没有重复投递，共两条回调。原活动标签及主目录文件不变。测试监听器和服务已停止。
+- 下一步先用获准的已登录模型核对真实文件读取、结构化替换质量、测试失败和回调可见性。尚未覆盖真人通知、活动 TUI 并发及真实模型的代码质量。完整协调员与多模型交叉审核按计划另开 PR。
 
 ## 复核入口
 
 - `bin/workmux-callback.mjs` 解析和限定参数。`src/workers.mjs` 负责任务、复核和交付，`src/worker-state.mjs` 保存本地状态，`src/worker-watch.mjs` 对账并通知。
 - `src/headless-worker.mjs` 校验独立 Rex 进程，`src/headless.mjs` 读取引擎事件，`src/worker-receipt.mjs` 复核证据。重点检查绑定、轮次、目录、窗格、进程及报告是否一致。
+- `src/development.mjs` 负责路径、原文、沙箱测试和内容摘要。检查真实退出码与 `.runner` 记录、`.progress` 摘要及独立核验的提交是否一致。不要根据模型自报完成验收。受阻时先查 `worker status`、工作树和进程，勿重发同一任务或直接清理。
 - 使用 `git worktree list`、`git status -sb`、`git log -1 --oneline` 核对当前分支。测试只指向临时 HOME 与临时 Git 仓库，Rex 使用独立服务及明确会话与窗格。不要读取真实票据或改动全局 hooks。
 
 ## 最新主干兼容

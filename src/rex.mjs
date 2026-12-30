@@ -21,7 +21,7 @@ export function runnerPresent(task, pid) {
     info.block.window_id === task.window &&
     fg?.pid === pid &&
     fg.name === "node" &&
-    fg.cwd === task.workspace.path
+    fg.cwd === process.cwd()
   );
 }
 
