@@ -1,19 +1,27 @@
-import { agents, run } from "./runtime.mjs";
+import { agents, block, run } from "./runtime.mjs";
 import { canChoose, readQuestion, sharedFacts } from "./prompt.mjs";
 
-function block(agent, method, args = {}) {
-  return JSON.parse(
-    run("rex", [
-      "--autostart=false",
-      "block",
-      "call",
-      "-s",
-      agent.session,
-      "-b",
-      agent.pane_id,
-      method,
-      JSON.stringify(args),
-    ]),
+export function runnerPresent(task, pid) {
+  const target = { session: task.session, pane_id: task.pane };
+  const ids = run("rex", [
+    "--autostart=false",
+    "block",
+    "ls",
+    "-s",
+    task.session,
+    "--quiet",
+    "--short=false",
+  ]);
+  if (!ids.trim().split("\n").includes(task.pane)) return false;
+  const info = JSON.parse(
+    run("rex", ["--autostart=false", "block", "inspect", "-s", task.session, task.pane, "--json"]),
+  );
+  const fg = block(target, "process").foreground;
+  return (
+    info.block.window_id === task.window &&
+    fg?.pid === pid &&
+    fg.name === "node" &&
+    fg.cwd === task.workspace.path
   );
 }
 
@@ -47,7 +55,11 @@ export function question(agent, kind) {
 }
 
 export function choose(event, choice) {
-  if (event.kind !== "question" || Number(choice) !== event.allowedChoice) {
+  if (
+    event.agent.agent_kind !== "codex" ||
+    event.kind !== "question" ||
+    Number(choice) !== event.allowedChoice
+  ) {
     return false;
   }
   const a = agents(event.agent.session).find((x) => x.pane_id === event.agent.pane_id);

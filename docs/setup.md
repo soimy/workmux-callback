@@ -75,6 +75,48 @@ workmux-callback start --session "$SID"
 
 停止时在对应的 `Workmux-Callbacks` 标签中按 `Ctrl+C`。重启只需执行 `start`。要更换协调员，先停止监听，在新主对话执行 `workmux-callback rebind` 或在终端执行 `workmux-callback rebind --thread '<新主 Codex UUID>'`，再启动。监听中拒绝换绑。更换目标不会迁移原会话的消息。
 
+## 多引擎接入与限制
+
+这是可选功能。先在可信主 checkout 核对本地 CLI、登录、全局插件和 hooks。新引擎可能读取仓库文件，将输入和会话历史交给不同模型服务。只在允许相应服务处理这些内容的仓库使用。命令行策略无法隔离恶意插件、被改写的本地配置或同一用户的其他进程。
+
+| 目标 | 需要什么 | 范围 |
+| --- | --- | --- |
+| 交互 agy | Workmux 的 Antigravity hooks、Rex 前台 agy | 工作、结束，无原生等待事件 |
+| 交互 dst | dsh-tui 在 Rex 中发送 OSC 7501，前台 PID 与事件所有者一致 | 结束、错误、问题、审批、认证，仅状态 |
+| 后台 agy | 支持 stream-json 输入输出、会话设置和沙箱的 agy | 限制写文件、命令、网络工具和 MCP |
+| 后台 dst | 支持 headless、权限预设、审批策略及 patch 的 dsh | 使用原生 DSH，限制为只读，拒绝审批 |
+
+**监听交互窗格**。默认只监听 Codex。在 `doctor`、`watch` 或 `start` 增加 `--include agy`、`--include dst` 或 `--include agy,dst`。先预览，确认目标 Rex 会话和 Git 登记的 linked worktree。dst 没有 Workmux 状态记录时会在指定会话查询窗格进程和程序状态，使用目录末级名称标识工作树。只接受字母、数字、下划线开头的简单名称，名称还可含点和连字符。新引擎不读取题面，收到提醒后到对应窗格处理。监听选项不跨重启。
+
+```sh
+workmux-callback doctor --session "$SID" --include agy,dst
+workmux-callback watch --session "$SID" --include agy,dst --dry-run
+# 停止预览，确认没有其他正式监听器后再启动
+workmux-callback start --session "$SID" --include agy,dst
+```
+
+**派发只读任务**。在原 Codex 协调员执行下面任意一条。派发不依赖 `--include`。新引擎只接受本地主目录的只读分析，禁止提交、开发和 GitHub 任务。事件流无法证明命令执行成功，因此只信任原生文件读取和搜索工具。后台标签只显示简短状态，使用 `worker status` 查询，不保证出现在 Workmux Dashboard。
+
+```sh
+workmux-callback worker dispatch audit-agy --agent agy --read-only --session "$SID" --brief '检查文档中的参数名'
+workmux-callback worker dispatch audit-dst --agent dst --read-only --session "$SID" --brief '检查文档中的参数名'
+```
+
+**使用只读建议协调员**。先选定与主 checkout 对应的专用空闲会话。agy 使用小写 UUID，dst 使用 DSH 可恢复的 `session-UUID`。不支持按最近会话、短 ID、当前窗格或任意 TUI 历史推断。先停止监听，首次使用 `bind`，已有绑定且明确要更换才用 `rebind`。下面以 agy 协调员和 dst Worker 为例。
+
+```sh
+workmux-callback bind --agent agy --thread "$ID"
+workmux-callback start --session "$SID" --include agy,dst
+workmux-callback worker dispatch docs --thread "$ID" --agent dst --read-only --session "$SID" --brief '查阅项目入口'
+workmux-callback worker status docs --thread "$ID"
+# 维护者独立核对报告与依据后
+workmux-callback worker verify docs --thread "$ID" --checks '已逐项核实入口与参数'
+```
+
+绑定 dst 时改用 `bind --agent dst --thread "$ID"`。上述 Worker 操作及 `worker cancel` 均要求在 Codex 外的本地交互终端明确传入该 ID。检查权限依赖本机账户和终端环境，不用于隔离同一用户的恶意进程。协调员串行恢复指定会话，接收普通状态和经筛选的 Codex 题面，或 Worker 状态摘要，只返回通知建议。禁止代选、工具调用和 GitHub 路由。不向活动 TUI 插入消息，不使用 Codex 的 `collect`、`advise`。请勿同时在前台使用绑定的会话。
+
+**排障**。使用 `agy --help` 和 `dsh --profile headless --help` 检查接口。本机验证的 dst 0.22.2 的 `dst run` 会拒绝 DSH 0.4.0-rc.2，因此后台直接调用 `dsh`。DSH headless 的登录条件与 TUI 不同，确保 Rex 启动环境已经安全提供所需认证，禁止将密钥写入任务、参数或仓库。若出现 `blocked`、`failed` 或未确认通知，检查后台可执行路径、凭据、工作目录、会话占用和版本。勿自动重发。恢复 Codex 时停止监听并使用 `rebind --agent codex --thread "$CODEX_ID"`。
+
 ## 派发与复核 Worker
 
 先用本版本启动正式监听，确认 Workmux 的 Codex hooks 已由你审核。派发必须从绑定协调员执行，使用同一个主目录、`CODEX_HOME`、Workmux 状态目录和 Rex 服务。只使用可信主干、Git 配置、工具路径及 Codex 配置。GitHub 采集和通知仍可独立运行，后台 Worker 需要 Rex。
@@ -121,7 +163,7 @@ workmux-callback worker disable
 
 ## 合并和过期
 
-普通子任务出现权限等待时，监听器先观察 10 秒，再核对同一会话、窗格、工作目录、前台 Codex 进程和等待状态。持续等待只投递一次。观察期间恢复工作、窗格消失或进程无法核实时取消本次候选。新进程需重新计时。观察中的等待不会并入待领批次，提问、登录、错误和本轮结束照常处理。预览采用相同的观察期。独立 Worker 沿用自己的状态通知。
+普通子任务出现权限等待时，监听器先观察 10 秒，再核对同一会话、窗格、工作目录、前台进程和等待状态。dst 按 dsh-tui 登记的进程所有者复核，只通知状态，不读题面。持续等待只投递一次。观察期间恢复工作、窗格消失或进程无法核实时取消本次候选。新进程需重新计时。观察中的等待不会并入待领批次，提问、登录、错误和本轮结束照常处理。预览采用相同的观察期。独立 Worker 沿用自己的状态通知。
 
 协调员收到的消息只包含固定说明和领取批次号。它在主 checkout 调用 `workmux-callback collect <批次 UUID>` 一次，取得仍有效的事件。领取之前的新事件合并到当前批次，同一窗格的状态改变会撤销前一条。已领取、已关闭或无有效事件的批次返回空数组，跳过即可。请勿从其他对话代领或翻查旧文件。
 

@@ -71,6 +71,7 @@ export function configureWorker(action, options) {
   if (action !== "policy") operator();
   if (action === "disable") writePolicy(".workers");
   if (action === "enable") {
+    if (!uuid.test(requireCoordinator())) throw new Error("Automation requires a Codex coordinator.");
     const review = !!options["auto-review"];
     const cleanup = !!options["auto-cleanup"];
     const delay = options.delay ?? "60";

@@ -7,6 +7,12 @@ description: Connect a main Codex conversation to Workmux agents in Rex on macOS
 
 在要协调的 Git 主工作区运行 `workmux-callback`，找不到命令时检查 `~/.local/bin/workmux-callback`。不要在工具源码目录代替目标仓库启动。
 
+## 可选的 agy 和 dst
+
+- 默认仍选 Codex。仅当用户明确指定服务且允许相应数据流向时才追加 `--include agy,dst`（可单选）监听交互状态，或用 `worker dispatch NAME --agent agy|dst --read-only --session "$SID" --brief TEXT` 交办本地分析。先检查已安装版本的帮助。两项选择互相独立。
+- 新引擎不代选、不抓取窗格题面。dst 后台调用原生 DSH headless。只读任务不运行 shell，只核对文件与搜索证据。失败保留现场，不另换引擎重试。GitHub 任务与开发继续使用 Codex。
+- 经用户明确指定，`bind`、`rebind` 支持 `--agent agy --thread UUID` 或 `--agent dst --thread session-UUID`，仅限专用、空闲、目录匹配的会话。这时只做建议通知，维护者在本地交互终端用 `--thread` 管理只读 Worker。不要代替维护者操作、模拟终端或绕过身份检查，禁止代选、投递 GitHub 或唤醒当前前台对话。
+
 ## 协调员与 Worker
 
 - 用户明确要求使用 Workmux 执行文档、代码、测试或审核时，默认交给独立 Worker。讨论、查询和轻量诊断留在主对话。协调员确定授权、范围、目标和验收条件，独立复核，按授权处理提交与对外操作。Worker 分析、编写、测试并返回证据。

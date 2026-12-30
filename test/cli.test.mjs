@@ -231,7 +231,7 @@ function simulatedTools({ home, env }) {
     const root = process.cwd();
     const json = JSON.stringify;
     const state = () => JSON.parse(readFileSync("fixture"));
-    const original = cp.execFileSync;
+    const original = cp.execFileSync, spawn = cp.spawn;
     Date.now = () => state().time;
     cp.execFileSync = (name, args) => {
       if (name === "git") {
@@ -239,6 +239,8 @@ function simulatedTools({ home, env }) {
         return original(name, args, {encoding:"utf8"});
       }
       if (name === "codex" && args.includes("--help")) return state().old ? "queue" : "queue --resume";
+      if (["agy","dsh"].includes(name) && args.includes("--help"))
+        return "--conversation --input-format --settings --sandbox --session-id --permission-mode --approval-policy --json";
       if (name === "rex" && args.includes("inspect")) return json({session_id:SID});
       if (name === "rex" && args.includes("ls")) return state().gone ? PANE2 : PANE+"\\n"+PANE2;
       if (name === "rex" && args.includes("window")) {
@@ -246,6 +248,15 @@ function simulatedTools({ home, env }) {
         return json({block_ids:[PANE]});
       }
       if (name === "rex" && args.includes("capture")) return "ready · simulated";
+      if (name === "rex" && state().mixed) {
+        if (!args.includes(SID) || (!args.includes(PANE) && !args.includes(PANE2))) throw Error("scope");
+        if (args.includes("program_status") && args.includes(PANE2))
+          return json({records:[{app:"dsh-tui",state:state().status[1],kind:state().dstKind || "question",
+            msg:"private raw pane",owner:{pid:state().wrongOwner?9:8}}]});
+        if (args.includes("process")) return json({foreground: args.includes(PANE) ?
+          {name:"agy",pid:7,cwd:root+"/one"}:{name:"node",pid:8,cwd:root+"/two"}});
+        throw Error("no screen reads or keys");
+      }
       if (name === "rex" && args.includes("call")) {
         const one = args.includes(PANE);
         const f = state();
@@ -264,8 +275,8 @@ function simulatedTools({ home, env }) {
         const snapshot = state();
         queueMicrotask(() => writeFileSync("observed", String(snapshot.step)));
         return json({context:{backend:"rex"},scope:{repository:root},
-          agents:["one","two"].map((worktree,i)=>({worktree,workdir:root+"/"+worktree,
-            agent_kind:"codex",project_path:root,pane_id:[PANE,PANE2][i],status:snapshot.status[i]}))});
+          agents:(snapshot.mixed?["one"]:["one","two"]).map((worktree,i)=>({worktree,workdir:root+"/"+worktree,
+            agent_kind:snapshot.mixed?"agy":"codex",project_path:root,pane_id:[PANE,PANE2][i],status:snapshot.status[i]}))});
       }
       if (name === "/usr/bin/osascript") {
         appendFileSync("notifications",args.at(-1)+"\\n");
@@ -279,7 +290,8 @@ function simulatedTools({ home, env }) {
       return {status:state().fail ? 1 : 0, stderr:state().warn ?
         "Warning: message was queued, but could not resume thread PRIVATE" : ""};
     };
-    cp.spawn = (name,args) => {
+    cp.spawn = (name,args,options) => {
+      if (name === "agy" || name === "dsh") return spawn(name,args,options);
       if (name !== "rex" || !args.includes("do")) throw Error("unexpected listener");
       const stdout = new PassThrough();
       setInterval(()=>{ if (!state().quiet) stdout.write(PANE+"\\n"); },80);
@@ -326,16 +338,42 @@ function callbackProject(t) {
     watcher.stderr.on("data", (data) => {
       logs += data;
     });
-    await until(() => logs.includes("ready ·"), () => logs);
+    await until(
+      () => logs.includes("ready ·"),
+      () => logs,
+    );
     return stop;
   };
   const observe = async (...args) => {
     update(...args);
-    await until(() => read("observed") === String(step), () => logs);
+    await until(
+      () => read("observed") === String(step),
+      () => logs,
+    );
   };
   const collect = (id) => JSON.parse(run(cli, "collect", id));
   return { ...fixture, watch, read, update, observe, queued, batch, collect, logs: () => logs };
 }
+
+test("dst requires a sustained permission from the same process without screen reads", async (t) => {
+  const { run, env, watch, observe, queued, collect, batch, update, logs } = callbackProject(t);
+  const flags = { mixed: true, dstKind: "permission" };
+  update(["working", "working"], 0, flags);
+  run(cli, "bind");
+  await watch("watch", "--session", env.SID, "--include", "agy,dst");
+  await observe(["working", "blocked"], 0, flags);
+  await observe(["working", "blocked"], 10000, { ...flags, wrongOwner: true });
+  await observe(["working", "blocked"], 0, flags);
+  await observe(["working", "blocked"], 9999, flags);
+  assert.equal(queued().length, 0);
+  await observe(["working", "blocked"], 1, flags);
+  assert.equal(queued().length, 1);
+  const [item] = collect(batch(0));
+  assert.equal(item.kind, "permission");
+  assert.equal(item.agent, "dst");
+  assert.ok(!item.question && !item.allowedChoice);
+  assert.doesNotMatch(logs(), /prompt unavailable|private raw pane/);
+});
 
 test("short permission waits never wake the coordinator or join an open batch", async (t) => {
   const { run, env, watch, observe, queued, collect, batch, logs } = callbackProject(t);
@@ -352,9 +390,15 @@ test("short permission waits never wake the coordinator or join an open batch", 
   assert.match(logs(), /permission cancelled before queue/);
   await observe(["working", "done"]);
   await observe(["waiting", "done"]);
-  assert.deepEqual(collect(batch(0)).map((i) => i.kind), ["done"]);
+  assert.deepEqual(
+    collect(batch(0)).map((i) => i.kind),
+    ["done"],
+  );
   await observe(["done", "done"], 5000);
-  assert.deepEqual(collect(batch(1)).map((i) => i.kind), ["done"]);
+  assert.deepEqual(
+    collect(batch(1)).map((i) => i.kind),
+    ["done"],
+  );
   assert.equal(queued().length, 2);
 });
 
@@ -366,7 +410,10 @@ test("only a verified process can finish its permission wait, independently per 
   await observe(["waiting", "waiting"], 9999);
   assert.equal(queued().length, 0);
   await observe(["waiting", "waiting"], 1, { pid: 23 });
-  assert.deepEqual(collect(batch(0)).map((i) => i.worktree), ["two"]);
+  assert.deepEqual(
+    collect(batch(0)).map((i) => i.worktree),
+    ["two"],
+  );
   await observe(["waiting", "waiting"], 10000, { pid: 23, foreground: 24 });
   assert.equal(queued().length, 1);
   await observe(["waiting", "waiting"], 0, { pid: 24 });
@@ -432,7 +479,10 @@ test("questions, auth and errors replace a permission candidate without delay", 
     const count = queued().length;
     await observe(["waiting", "working"], 500, { kind });
     assert.equal(queued().length, count + 1);
-    assert.deepEqual(collect(batch(count)).map((i) => i.kind), [kind]);
+    assert.deepEqual(
+      collect(batch(count)).map((i) => i.kind),
+      [kind],
+    );
   }
 });
 
@@ -552,10 +602,10 @@ function workerProject(t) {
     import {PassThrough} from "node:stream";
     import {join} from "node:path";
     const home=process.env.HOME, root=process.cwd();
-    const exec=cp.execFileSync, json=JSON.stringify;
+    const exec=cp.execFileSync, spawn=cp.spawn, json=JSON.stringify;
     const log=(file,data)=>fs.appendFileSync(join(home,file),json(data)+"\\n");
     const config=()=>JSON.parse(fs.readFileSync(join(home,"config.json")));
-    if(process.env.TERMINAL) Object.defineProperty(process.stdin,"isTTY",{value:true});
+    if(process.env.TERMINAL || config().terminal) Object.defineProperty(process.stdin,"isTTY",{value:true});
     const closed=()=>fs.existsSync(join(home,"closed"));
     let focused=false;
     const kill=process.kill;
@@ -566,6 +616,8 @@ function workerProject(t) {
     };
     cp.execFileSync=(name,args,opts)=>{
       const f=config();
+      if(name==="agy" && args.includes("--help"))return "--conversation --input-format --settings --sandbox";
+      if(name==="/usr/bin/osascript"){log("notifications",args.at(-1));return "";}
       if(name==="git")return exec(name,args,opts);
       if(name==="codex" && args[1]==="--help")return "queue --resume";
       if(name==="workmux" && args[0]==="add"){
@@ -597,12 +649,20 @@ function workerProject(t) {
         if(args.includes("window")){
           log("launches",args);
           if(f.failure)throw Error("no window");
+          if (f.headless) {
+            const [node,...command] = args.slice(args.indexOf("--")+1);
+            const child=spawn(node,command,{stdio:"ignore"});
+            fs.writeFileSync(join(home,"pid"), String(child.pid));
+            child.unref();
+          }
           return json({window_id:f.window,block_ids:[f.pane]});
         }
         if(!args.includes(f.sid))throw Error("wrong session");
         if(args.includes("ls"))return f.moved||closed()?"":f.pane;
         if(!args.includes(f.pane))throw Error("wrong pane");
         if(args.includes("inspect"))return json({block:{window_id:f.wrongWindow?"window:"+f.thread:f.window}});
+        if(f.headless && args.includes("process"))
+          return json({foreground:{pid:+fs.readFileSync(join(home,"pid")),name:"node",cwd:workdir}});
         if(args.includes("program_status"))return json({records:[{app:"codex",state:f.question?"blocked":f.status,kind:"question",owner:{pid:23},updated_at:new Date(t.started).toISOString()}]});
         if(args.includes("process")){
           if(f.takeFocus)focused=true;
@@ -623,7 +683,8 @@ function workerProject(t) {
       throw Error("unexpected program or pane operation "+name);
     };
     cp.spawnSync=(name,args)=>{if(name!=="codex")throw Error(name); log("queue",args);return {status:0,stderr:""}};
-    cp.spawn=(name,args)=>{
+    cp.spawn=(name,args,opts)=>{
+      if(name==="agy"||name==="dsh")return spawn(name,args,opts);
       if(name!=="rex"||!args.includes("do"))throw Error("unexpected spawn");
       const stdout=new PassThrough();
       setInterval(()=>stdout.write("wake\\n"),70);
@@ -643,7 +704,7 @@ function workerProject(t) {
   const start = async () => {
     const watcher = spawn(
       process.execPath,
-      [cli, "watch", "--session", config.sid, "--auto-choose"],
+      [cli, "watch", "--session", config.sid, ...(config.terminal ? [] : ["--auto-choose"])],
       options,
     );
     const exit = once(watcher, "exit");
@@ -966,6 +1027,195 @@ test("Worker with lost Rex receipt recovers by label only after matching the exa
   assert.equal(task.state, "pending-review");
   assert.equal(f.lines("launches").length, 1);
   assert.equal(f.lines("queue").length, 1);
+});
+
+function fakeAgent({ home, env }, agent) {
+  const file = join(home, agent === "agy" ? "agy" : "dsh");
+  env.PATH = home + ":" + env.PATH;
+  writeFileSync(
+    file,
+    `#!/usr/bin/env node
+    const fs = require("node:fs");
+    const args = process.argv.slice(2), agy = process.argv[1].endsWith("agy");
+    const resume = args.indexOf(agy ? "--conversation" : "--session-id");
+    const cwd = process.cwd(), fault = process.env.FAULT;
+    const id = resume < 0 || fault === "wrong" ? (agy ? "" : "session-") + require("node:crypto").randomUUID() : args[resume+1];
+    const prompt = fs.readFileSync(0,"utf8");
+    if (process.env.CODEX_THREAD_ID || process.env.REX_BLOCK || !prompt || args.includes(prompt)) process.exit(4);
+    if (agy) {
+      if (!JSON.parse(prompt).message.content || !args.includes("--sandbox") ||
+          !JSON.parse(args[args.indexOf("--settings")+1]).permissions.deny.includes("command(*)")) process.exit(5);
+    } else if (!args.includes("headless") || !args.includes("never") || !args.includes("read-only") ||
+        !args.some(a=>a.endsWith("dsh-read-only.json"))) process.exit(6);
+    fs.appendFileSync(process.env.HOME+"/runs", JSON.stringify({args,prompt})+"\\n");
+    const send = row=>console.log(JSON.stringify(row));
+    const answer = resume >= 0 ? "请回到终端核对。" : JSON.stringify({result:"Review",tests:"Read guide",passed:true});
+    if (agy) {
+      send({event:"init",conversation_id:id,init:{cwd,permission_mode:fault==="unsafe"?"always-proceed":"request-review"}});
+      const step = data=>send({event:"step_update",step_update:{conversation_id:id,state:"DONE",...data}});
+      step({step_type:"user_input"});
+      if (fault==="tool") step({step_type:"tool",tool_name:"run_command",step_index:1});
+      send({event:"result",result:{conversation_id:id,status:"SUCCESS",response:answer}});
+    } else {
+      send({type:"session",sessionId:id,cwd:fault==="cwd"?"/":cwd});
+      send({type:"status",phase:"turn_start"});
+      if (resume < 0 || fault==="tool") {
+        send({type:"tool_call",tool:fault==="bash"?"bash":"read",callId:"one"});
+        if (fault!=="missing") send({type:"tool_result",status:"completed",callId:"one",result:"[exit code: 1]"});
+      }
+      send({type:"final",sessionId:id,reason:{kind:"completed"},text:answer});
+    }
+    if (fault==="exit") process.exitCode = 1;
+  `,
+    { mode: 0o700 },
+  );
+}
+
+for (const agent of ["agy", "dst"]) {
+  test(
+    agent + " read-only Worker requires a fresh one-shot receipt, never relaunches",
+    async (t) => {
+      const f = workerProject(t);
+      f.update({ headless: true, missing: true });
+      fakeAgent(f, agent);
+      f.terminal("enable", "--auto-review", "--auto-cleanup");
+      await f.start();
+      assert.throws(() => f.dispatch("--agent", agent), /read-only/);
+      assert.throws(() => f.dispatch("--agent", "shell"), /Expected codex/);
+      assert.equal(f.lines("launches").length, 0);
+      const dispatch = () => f.dispatch("--read-only", "--agent", agent);
+      const task = dispatch();
+      assert.equal(task.agent, agent);
+      assert.ok(["running", "pending-review"].includes(task.state));
+      await until(() => f.progress().report && f.lines("queue").length);
+      assert.equal(dispatch().state, "pending-review");
+      assert.throws(() => f.dispatch("--read-only"), /different parameters/);
+      assert.equal(f.lines("launches").length, 1);
+      assert.equal(f.lines("runs").length, 1);
+      assert.equal(f.lines("adds").length, 0);
+      assert.equal(f.lines("queue").length, 1);
+      assert.equal(f.cmd("review", "--request", task.attempt).state, "pending-review");
+      const file = join(f.inbox, "draft-docs.runner");
+      const original = readFileSync(file);
+      writeFileSync(file, JSON.stringify({ ...JSON.parse(original), pid: 0 }));
+      assert.throws(() => f.cmd("review"), /changed Worker/);
+      assert.throws(() => f.cmd("verify", "--checks", "Checked guide"), /evidence/);
+      writeFileSync(file, original);
+      assert.equal(f.cmd("verify", "--checks", "Checked guide").state, "completed");
+      assert.equal(f.terminal("cleanup", "draft-docs").resource.reason, "headless-runner");
+      assert.equal(f.lines("closes").length, 0);
+    },
+  );
+
+  test(agent + " binding is explicit, scoped, separate from Codex and advice-only", async (t) => {
+    const f = project(t);
+    const { run, env, cwd, home, options } = f;
+    simulatedTools(f);
+    fakeAgent(f, agent);
+    const thread = (agent === "agy" ? "" : "session-") + randomUUID();
+    const update = (status, wrongOwner = false) => {
+      writeFileSync(
+        join(cwd, "next"),
+        JSON.stringify({ time: Date.now(), mixed: true, status, wrongOwner }),
+      );
+      renameSync(join(cwd, "next"), join(cwd, "fixture"));
+    };
+    update(["working", "working"]);
+    assert.throws(() => run(cli, "bind", "--agent", agent), /UUID/);
+    run(cli, "bind", "--agent", agent, "--thread", thread);
+    assert.throws(
+      () => run(cli, "bind", "--thread", thread.replace("session-", "")),
+      /already bound/,
+    );
+    const args = [cli, "watch", "--session", env.SID, "--thread", thread, "--include", "agy,dst"];
+    assert.throws(() => run(...args, "--auto-choose"), /Auto-choice/);
+    assert.throws(() => run(cli, "worker", "status", "test", "--thread", thread), /terminal/);
+    const doctor = (...extra) =>
+      spawnSync(process.execPath, [cli, "doctor", "--session", env.SID, ...extra], options).stderr;
+    assert.match(doctor(), /0 scoped agents/);
+    assert.match(doctor("--include", "agy,dst"), /2 scoped agents/);
+    update(["working", "working"], true);
+    assert.match(doctor("--include", "dst"), /0 scoped agents/);
+    update(["working", "working"]);
+    const child = spawn(process.execPath, args, options);
+    const exit = once(child, "exit");
+    t.after(async () => {
+      child.kill();
+      await exit;
+    });
+    let logs = "";
+    child.stderr.on("data", (d) => {
+      logs += d;
+    });
+    await until(
+      () => logs.includes("ready ·"),
+      () => logs,
+    );
+    update(["done", "blocked"]);
+    const notices = join(cwd, "notifications");
+    await until(
+      () => existsSync(notices) && readFileSync(notices, "utf8").trim().split("\n").length === 2,
+      () => logs,
+    );
+    const calls = readFileSync(join(home, "runs"), "utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(calls.length, 2);
+    assert.ok(
+      calls.every((c) => c.args.includes(thread) && !c.prompt.includes("private raw pane")),
+    );
+    assert.match(calls[0].prompt, /done/);
+    assert.match(calls[1].prompt, /question/);
+    assert.ok(!existsSync(join(cwd, "queued")));
+    assert.doesNotMatch(logs, /private raw pane/);
+  });
+}
+
+test("headless rejects missing results, shell calls, wrong identity, unsafe mode and nonzero exit", (t) => {
+  const f = project(t);
+  const url = new URL("../src/headless.mjs", import.meta.url).href;
+  for (const agent of ["agy", "dst"]) {
+    fakeAgent(f, agent);
+    const resume = (agent === "agy" ? "" : "session-") + randomUUID();
+    for (const fault of [
+      "wrong",
+      "exit",
+      "tool",
+      ...(agent === "agy" ? ["unsafe"] : ["missing", "bash", "cwd"]),
+    ]) {
+      f.env.FAULT = fault;
+      const opts = ["wrong", "tool"].includes(fault) ? JSON.stringify({ resume }) : "{}";
+      assert.throws(
+        () =>
+          f.evaluate(
+            `import { headless } from "${url}"; await headless("${agent}", "test", ${opts});`,
+          ),
+        /Headless turn unconfirmed/,
+      );
+    }
+  }
+});
+
+test("a terminal can dispatch a read-only dst Worker under an agy advisor without exposing its report", async (t) => {
+  const f = workerProject(t);
+  f.update({ headless: true, missing: true, terminal: true });
+  fakeAgent(f, "agy");
+  fakeAgent(f, "dst");
+  const id = randomUUID();
+  delete f.env.CODEX_THREAD_ID;
+  f.run(cli, "rebind", "--agent", "agy", "--thread", id);
+  await f.start();
+  assert.throws(() => f.dispatch("--thread", id), /read-only/);
+  assert.throws(() => f.dispatch("--read-only", "--thread", randomUUID()), /terminal/);
+  const result = f.dispatch("--read-only", "--agent", "dst", "--thread", id);
+  assert.equal(result.agent, "dst");
+  await until(() => f.lines("notifications").length === 1);
+  assert.equal(f.lines("runs").length, 2);
+  const call = f.lines("runs")[1];
+  assert.ok(call.args.includes(id));
+  assert.match(call.prompt, /pending-review/);
+  assert.doesNotMatch(call.prompt, /Read guide|touch injected/);
+  assert.deepEqual(f.lines("notifications"), ["请回到终端核对。"]);
+  assert.equal(f.lines("queue").length, 0);
+  assert.equal(f.cmd("verify", "--thread", id, "--checks", "Reviewed").state, "completed");
 });
 
 async function finishedWorker(t, ...flags) {

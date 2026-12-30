@@ -1,10 +1,10 @@
 import { readdirSync } from "node:fs";
 import { cli, inbox, log, notify, queue, run, uuid } from "./runtime.mjs";
-import { status } from "./rex.mjs";
+import { runnerPresent, status } from "./rex.mjs";
 import { stateOf } from "./prompt.mjs";
 import { bindingID, read, save, worker, workerDecision, workerPolicy } from "./worker-state.mjs";
 import { cleanup, takenOver } from "./worker-cleanup.mjs";
-import { outcome, receipt, registration } from "./worker-receipt.mjs";
+import { outcome, receipt, registration, runnerRecord, parseReport } from "./worker-receipt.mjs";
 import { worktree } from "./workspace.mjs";
 
 export function managedWorkers() {
@@ -27,11 +27,22 @@ function completed(report) {
 }
 
 function inspect(t, agent, progress) {
+  if (t.agent && t.agent !== "codex") {
+    const runner = runnerRecord(t, progress.accepted);
+    if (!runner) return { stage: "registration" };
+    if (runner.failed) return { stage: "failed" };
+    if (!runner.id) return { stage: "receipt" };
+    progress.accepted = { id: runner.id, pid: runner.pid };
+    if (runner.report) return completed(parseReport(JSON.stringify(runner.report)));
+    if (!runnerPresent(t, runner.pid)) return { stage: "disconnected" };
+    return { state: "running", stage: "working" };
+  }
   if (progress.accepted) {
     const report = outcome(t, progress.accepted);
     if (report) return completed(report);
   }
-  if (!agent) return { stage: progress.accepted ? "disconnected" : "registration" };
+  if (!agent || agent.agent_kind !== "codex")
+    return { stage: progress.accepted ? "disconnected" : "registration" };
   if (
     agent.workdir !== t.workspace.path ||
     (t.workspace.name &&
@@ -71,7 +82,7 @@ function inspect(t, agent, progress) {
 }
 
 // Only the locked listener writes progress, including during baseline and recovery.
-export function observeWorker(t, agent, thread, session) {
+export function observeWorker(t, agent, thread, session, advisor) {
   if (t.session !== session || t.thread !== thread || t.binding !== bindingID()) return;
   const decision = workerDecision(t);
   if (decision) {
@@ -94,18 +105,32 @@ export function observeWorker(t, agent, thread, session) {
   const settling = ["result", "inspection"].includes(p.stage) && now - p.since < 3000;
   const stamp = next.stamp ?? true;
   p.notified ??= {};
-  const alert = p.accepted && p.stage !== "working" && !settling && p.notified[p.stage] !== stamp;
+  const alert =
+    (p.accepted || p.stage === "failed") &&
+    p.stage !== "working" &&
+    !settling &&
+    p.notified[p.stage] !== stamp;
   if (read(t.id + ".decision")) return;
   // Persist before queueing. An interruption here is uncertain, never an automatic retry.
   if (alert) {
     p.notified[p.stage] = stamp;
-    if (p.state === "pending-review" && workerPolicy(t)?.review && !takenOver(t))
+    if (!advisor && p.state === "pending-review" && workerPolicy(t)?.review && !takenOver(t))
       p.reviewRequested = true;
     p.delivery = "sending";
   }
   save(key, p);
   if (!alert) return;
   const label = p.state === "pending-review" ? "本轮结束，待复核" : "需要人工检查";
+  if (advisor) {
+    advisor(
+      "Worker",
+      { worker: t.id, agent: t.agent ?? "codex", state: p.state, stage: p.stage },
+      () => !read(t.id + ".decision") && read(key)?.stage === p.stage,
+    );
+    p.delivery = "scheduled";
+    save(key, p);
+    return;
+  }
   p.delivery = queue(
     thread,
     p.reviewRequested

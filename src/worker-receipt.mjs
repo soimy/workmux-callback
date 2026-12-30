@@ -12,6 +12,8 @@ import { pathToFileURL } from "node:url";
 import { join } from "node:path";
 import { codexHome } from "./tickets.mjs";
 import { state, uuid } from "./runtime.mjs";
+import { read } from "./worker-state.mjs";
+import { validSession } from "./headless.mjs";
 import { sensitive } from "./prompt.mjs";
 
 export const hash = (text) => createHash("sha256").update(text).digest("hex");
@@ -135,16 +137,20 @@ function verifiedReport(task, accepted, file) {
   const events = items.filter((r) => r.type === "event_msg" && r.payload.turn_id === accepted.turn);
   const end = events.find((r) => r.payload.type === "task_complete")?.payload;
   if (!end || items.at(-1)?.payload !== end) return;
+  const last = events.findLast(
+    (r) => r.payload.type === "item_completed" && r.payload.item?.type === "CommandExecution",
+  )?.payload.item;
+  const checked =
+    last &&
+    last.cwd === pathToFileURL(task.workspace.path).href &&
+    last.status === "completed" &&
+    last.exit_code === 0;
+  return parseReport(end.last_agent_message, checked);
+}
+
+export function parseReport(message, checked) {
   try {
-    const last = events.findLast(
-      (r) => r.payload.type === "item_completed" && r.payload.item?.type === "CommandExecution",
-    )?.payload.item;
-    const checked =
-      last &&
-      last.cwd === pathToFileURL(task.workspace.path).href &&
-      last.status === "completed" &&
-      last.exit_code === 0;
-    const { result, tests, passed } = JSON.parse(end.last_agent_message);
+    const { result, tests, passed } = JSON.parse(message);
     if (
       [result, tests].every(
         (v) => typeof v === "string" && v.trim() && v.length <= 1200 && !sensitive.test(v),
@@ -158,18 +164,41 @@ function verifiedReport(task, accepted, file) {
   return { passed: false };
 }
 
+export function runnerRecord(t, accepted) {
+  const r = read(t.id + ".runner");
+  if (
+    r &&
+    t.pane &&
+    t.window &&
+    t.sandbox === "read-only" &&
+    t.workspace.path === process.cwd() &&
+    r.attempt === t.attempt &&
+    r.agent === t.agent &&
+    r.promptHash === t.promptHash &&
+    r.pane === t.pane &&
+    r.window === t.window &&
+    Number.isSafeInteger(r.pid) &&
+    r.pid > 0 &&
+    (!r.id || validSession(t.agent, r.id)) &&
+    (!accepted || (r.id === accepted.id && r.pid === accepted.pid))
+  )
+    return r;
+}
+
 export function evidence(t, p) {
   const a = p?.accepted;
-  if (
-    p?.attempt !== t.attempt ||
-    p.state !== "pending-review" ||
-    !p.report?.passed ||
-    !uuid.test(a?.id) ||
-    !uuid.test(a.turn)
-  )
+  if (p?.attempt !== t.attempt || p.state !== "pending-review" || p.report?.passed !== true || !a)
     return false;
-  const file = rollout(t, a.id);
-  const report = file && verifiedReport(t, a, file);
+  let report;
+  if (t.agent && t.agent !== "codex") {
+    const r = runnerRecord(t, a);
+    if (!r?.id || r.failed || !r.report) return false;
+    report = parseReport(JSON.stringify(r.report));
+  } else {
+    if (!uuid.test(a.id) || !uuid.test(a.turn)) return false;
+    const file = rollout(t, a.id);
+    report = file && verifiedReport(t, a, file);
+  }
   return (
     report?.passed &&
     report.result === p.report.result &&

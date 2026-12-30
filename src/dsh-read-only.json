@@ -1,0 +1,18 @@
+[
+  { "id": "approval", "config": { "policy": "never" } },
+  { "id": "permission", "config": { "defaultPreset": "read-only", "presets": { "read-only": { "sandbox": "read-only", "approval": "never" } } } },
+  { "id": "tool-fs", "config": { "write": false, "edit": false, "applyPatch": false, "readImage": false } },
+  { "id": "tool-plugin-manager", "disabled": true },
+  { "id": "tool-bash", "disabled": true },
+  { "id": "tool-pwsh", "disabled": true },
+  { "id": "tool-jobs", "disabled": true },
+  { "id": "tool-skill", "disabled": true },
+  { "id": "tool-agent-team", "disabled": true },
+  { "id": "tool-subagent-control", "disabled": true },
+  { "id": "tool-subagent", "disabled": true },
+  { "id": "tool-subagent-fork", "disabled": true },
+  { "id": "tool-todo", "disabled": true },
+  { "id": "tool-goal", "disabled": true },
+  { "id": "tool-web", "disabled": true },
+  { "id": "mcp-resources", "disabled": true }
+]

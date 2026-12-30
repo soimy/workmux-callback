@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
@@ -24,6 +24,7 @@ export function run(file, args) {
 }
 
 export function queue(thread, message) {
+  if (!uuid.test(thread)) return "failed";
   const result = spawnSync(
     "codex",
     ["queue", "--thread", thread, "--resume", "--message", message],
@@ -65,7 +66,7 @@ export function resolveSession(target) {
   return session_id;
 }
 
-export function scopedAgents(snapshot, blocks, repo, linked, readers = new Set()) {
+export function scopedAgents(snapshot, blocks, repo, linked, readers = new Set(), include = []) {
   if (
     snapshot.context?.backend !== "rex" ||
     snapshot.scope?.repository !== repo ||
@@ -75,18 +76,35 @@ export function scopedAgents(snapshot, blocks, repo, linked, readers = new Set()
   }
   return snapshot.agents.filter(
     (a) =>
-      a.agent_kind === "codex" &&
+      (a.agent_kind === "codex" ||
+        (include.includes("agy") && ["agy", "antigravity"].includes(a.agent_kind))) &&
       blocks.has(a.pane_id) &&
       a.project_path === repo &&
       /^block:[a-f0-9-]{36}$/.test(a.pane_id) &&
       /^[\w][\w.-]{0,119}$/.test(a.worktree) &&
       (a.workdir === repo
-        ? readers.has(a.pane_id) || readers.has(a.window_name)
+        ? a.agent_kind === "codex" && (readers.has(a.pane_id) || readers.has(a.window_name))
         : linked.has(a.workdir)),
   );
 }
 
-export function agents(session, readers) {
+export function block(agent, method, args = {}) {
+  return JSON.parse(
+    run("rex", [
+      "--autostart=false",
+      "block",
+      "call",
+      "-s",
+      agent.session,
+      "-b",
+      agent.pane_id,
+      method,
+      JSON.stringify(args),
+    ]),
+  );
+}
+
+export function agents(session, readers, include = []) {
   const ids = run("rex", [
     "--autostart=false",
     "block",
@@ -97,16 +115,61 @@ export function agents(session, readers) {
     "--short=false",
   ]);
   const snapshot = JSON.parse(run("workmux", ["status", "--json"]));
-  return scopedAgents(
-    snapshot,
-    new Set(ids.trim().split("\n")),
-    process.cwd(),
-    new Set(worktrees().slice(1)),
-    readers,
-  ).map((a) => ({
-    ...a,
-    session,
-  }));
+  const blocks = new Set(
+    ids
+      .trim()
+      .split("\n")
+      .filter((id) => id.startsWith("block:") && uuid.test(id.slice(6))),
+  );
+  const repo = process.cwd();
+  const linked = new Set(worktrees().slice(1));
+  const scoped = scopedAgents(snapshot, blocks, repo, linked, readers, include);
+  const result = scoped.filter((agent) => {
+    if (agent.agent_kind === "codex") return true;
+    try {
+      const fg = block({ ...agent, session }, "process").foreground;
+      return (
+        fg?.name === "agy" && fg.cwd === agent.workdir && Number.isSafeInteger(fg.pid) && fg.pid > 0
+      );
+    } catch {
+      return false;
+    }
+  });
+  // dst has no Workmux hook. Require a linked checkout and a matching Rex status owner.
+  if (include.includes("dst")) {
+    for (const pane_id of blocks) {
+      if (scoped.some((a) => a.pane_id === pane_id)) continue;
+      const target = { session, pane_id };
+      try {
+        const fg = block(target, "process").foreground;
+        if (
+          !fg ||
+          !linked.has(fg.cwd) ||
+          !Number.isSafeInteger(fg.pid) ||
+          fg.pid < 1 ||
+          !["node", "dsh", "dst", "dsh-tui"].includes(fg.name)
+        )
+          continue;
+        const worktree = basename(fg.cwd);
+        if (!/^[\w][\w.-]{0,119}$/.test(worktree)) continue;
+        const record = block(target, "program_status").records.find(
+          (r) => !r.id && r.app === "dsh-tui" && r.owner?.pid === fg.pid,
+        );
+        if (record && ["working", "blocked", "error", "idle", "done"].includes(record.state))
+          result.push({
+            ...target,
+            agent_kind: "dst",
+            workdir: fg.cwd,
+            worktree,
+            status: record.state,
+            record,
+          });
+      } catch {
+        // The pane disappeared or its program cannot be verified.
+      }
+    }
+  }
+  return result.map((a) => ({ ...a, session }));
 }
 
 export function notify(name, body) {
@@ -129,16 +192,16 @@ export function notify(name, body) {
   }
 }
 
-export function background(session, label, cwd, command) {
+export function background(session, label, cwd, command, engine = "codex") {
   // Preserve CLI locations without persisting the caller's full environment in Rex.
   const search = process.env.PATH.split(":").filter(isAbsolute);
   const paths = new Set([dirname(process.execPath)]);
-  for (const name of ["rex", "workmux", "codex", "git"]) {
+  for (const name of ["rex", "workmux", engine, "git"]) {
     const dir = search.find((p) => existsSync(join(p, name)));
     if (!dir) throw new Error("Missing executable: " + name);
     paths.add(dir);
   }
-  const env = ["REX_SERVER", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "CODEX_HOME"]
+  const env = ["REX_SERVER", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "CODEX_HOME", "DSH_HOME"]
     .filter((key) => process.env[key])
     .flatMap((key) => ["--env", key]);
   return JSON.parse(
