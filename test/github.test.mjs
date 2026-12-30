@@ -102,7 +102,203 @@ function issue(id, number = 7) {
   };
 }
 
-test("explicit GitHub subscription isolates repositories, ignores historical edits, bots and PRs", (t) => {
+function pull(number, sha = head, created = 1) {
+  return {
+    ...issue(100 + number, number),
+    created_at: iso(created),
+    head: { sha, ref: "PRIVATE" },
+    html_url: "https://untrusted.invalid/PRIVATE",
+    diff_url: "PRIVATE",
+  };
+}
+
+test("new PR and repeated head transitions survive duplicate pages, retries, restarts and ack", (t) => {
+  const { gh, run, env, calls, fixture: f, path } = project(t);
+  run("bind");
+  gh("subscribe", f.slug);
+  f.time += 10000;
+  const historical = pull(6, head, -10);
+  const pr = pull(7);
+  f.pages["/issues:1"] = { data: [{ ...issue(8), pull_request: {}, state: "open" }] };
+  f.pages["/pulls/open:1"] = { data: [historical, pr], next: true };
+  f.pages["/pulls/open:2"] = { data: [pr] };
+  assert.equal(gh("poll").pending, 1);
+  f.time += 60000;
+  assert.equal(gh("poll", "--deliver").pending, 1);
+  assert.equal(calls("codex").length, 0);
+  gh("route");
+  const take = () => {
+    const { id } = gh("poll", "--deliver").outstanding;
+    const items = gh("read", id).flatMap((group) => group.items);
+    assert.equal(items.length, 1);
+    assert.equal(items[0].number, 7);
+    assert.equal(items[0].url, "https://github.com/example/tool/pull/7");
+    gh("ack", id);
+    return items[0];
+  };
+  const opened = take();
+  assert.equal(opened.kind, "pr-opened");
+  assert.equal(opened.author, "author");
+  assert.equal(opened.head, head);
+  pr.updated_at = iso(65);
+  pr.labels = [{ name: "PRIVATE" }];
+  assert.equal(gh("poll", "--deliver").pending, 0);
+
+  const next = "b".repeat(40);
+  for (const [before, after] of [[head, next], [next, head], [head, next]]) {
+    f.time += 60000;
+    pr.head.sha = after;
+    f.pages["/pulls/open:2"] = { status: 503 };
+    assert.throws(() => gh("poll", "--deliver"), /deferred/);
+    assert.equal(gh("status").pending, 1);
+    f.time += 80000;
+    f.pages["/pulls/open:2"] = { data: [pull(7, before)] };
+    const update = take();
+    assert.equal(update.kind, "pr-head");
+    assert.equal(update.before, before);
+    assert.equal(update.head, after);
+    assert.equal(update.author, undefined);
+    f.pages["/pulls/open:2"] = { data: [pr] };
+    assert.equal(gh("poll", "--deliver").pending, 0);
+  }
+  assert.equal(calls("codex").length, 4);
+  for (const call of calls("codex")) {
+    assert.equal(call[3], env.CODEX_THREAD_ID);
+    assert.match(call.at(-1), /初审.*复审/);
+  }
+  assert.ok(calls("gh").every((args) => args[4] === "--method" && args[5] === "GET"));
+  assert.doesNotMatch(JSON.stringify([...calls("codex"), ...calls("notify")]), /PRIVATE|aaaaaaa/);
+  assert.ok(!readFileSync(path).includes("PRIVATE"));
+});
+
+test("head changes ignore PR authors while comments and reviews respect author filters", (t) => {
+  const { gh, run, fixture: f } = project(t);
+  run("bind");
+  gh("subscribe", f.slug, "--ignore-author", "me", "--ignore-bots");
+  gh("route");
+  f.time += 10000;
+  const users = [{ login: "Me" }, { login: "ci[bot]", type: "Bot" }, { login: "other" }];
+  const pr = { ...pull(7), user: users[0] };
+  f.pages["/pulls/open:1"] = { data: [pr, { ...pull(8), user: users[1] }] };
+  assert.equal(gh("poll").pending, 0);
+  f.time += 60000;
+  pr.head.sha = "b".repeat(40);
+  const api = "https://api.github.com/repos/" + f.slug;
+  f.pages["/issues/comments:1"] = {
+    data: users.map((user, i) => ({
+      ...issue(i + 1),
+      user,
+      issue_url: api + "/issues/7",
+      html_url: `https://github.com/${f.slug}/pull/7#issuecomment-${i + 1}`,
+    })),
+  };
+  f.pages["/pulls/comments:1"] = {
+    data: [{ ...issue(5), pull_request_url: api + "/pulls/7", pull_request_review_id: 44 }],
+  };
+  f.pages["/pulls/7/reviews:1"] = {
+    data: [{ ...issue(44), state: "APPROVED", submitted_at: iso(60), commit_id: head }],
+  };
+  assert.equal(gh("poll", "--deliver").pending, 4);
+  f.time += 60000;
+  const batch = gh("poll", "--deliver").outstanding;
+  const items = gh("read", batch.id).flatMap((group) => group.items);
+  assert.deepEqual(items.map((i) => i.kind).sort(), ["line", "pr-comment", "pr-head", "review"]);
+  assert.equal(items.find((i) => i.kind === "pr-comment").author, "other");
+  assert.equal(items.find((i) => i.kind === "review").current, false);
+  gh("ack", batch.id);
+  assert.equal(gh("poll", "--deliver").pending, 0);
+});
+
+test("upgrading adds a PR baseline without losing previous heads, route, pending or confirmed work", (t) => {
+  const { gh, run, fixture: f, path } = project(t);
+  run("bind");
+  const { baseline } = gh("subscribe", f.slug);
+  gh("route");
+  f.time += 10000;
+  f.pages["/issues:1"] = { data: [issue(1, 11)] };
+  gh("poll");
+  f.time += 60000;
+  const batch = gh("poll", "--deliver").outstanding;
+  gh("ack", batch.id);
+  f.pages["/issues:1"].data.push(issue(2, 12));
+  assert.equal(gh("poll").pending, 1);
+
+  const db = new DatabaseSync(path);
+  db.exec(`UPDATE settings SET value=json_remove(value,'$.pullBaseline') WHERE key='subscription'`);
+  const insert = db.prepare("INSERT INTO pulls(number,head,active,scan) VALUES(?,?,1,?)");
+  insert.run(7, head, start);
+  insert.run(8, null, start);
+  insert.run(9, "a".repeat(41), start);
+  db.close();
+
+  f.time += 60000;
+  const prs = [7, 8, 9, 10].map((n) => pull(n));
+  f.pages["/pulls/open:1"] = { data: prs };
+  const upgraded = gh("poll");
+  assert.equal(upgraded.baseline, baseline);
+  assert.equal(upgraded.routed, true);
+  assert.equal(upgraded.pending, 1);
+  assert.throws(() => gh("read", batch.id), /closed/);
+  f.time += 60000;
+  prs[0].head.sha = "b".repeat(40);
+  prs.push(pull(13, head, 150));
+  gh("poll");
+  assert.deepEqual(
+    gh("pending").groups.flatMap((g) => g.items.map((i) => [i.number, i.kind])),
+    [[12, "issue"], [7, "pr-head"], [13, "pr-opened"]],
+  );
+});
+
+test("only adjacent valid heads count, with a fresh baseline after an observed closure", (t) => {
+  const { gh, fixture: f } = project(t);
+  gh("subscribe", f.slug);
+  const pr = pull(7, null);
+  f.pages["/pulls/open:1"] = { data: [pr] };
+  const next = "b".repeat(40);
+  for (const sha of [null, head, [next], "c".repeat(41), "0".repeat(40), null, next]) {
+    f.time += 10000;
+    pr.head.sha = sha;
+    assert.equal(gh("poll").pending, sha === next ? 1 : 0);
+  }
+  const [event] = gh("pending").groups[0].items;
+  assert.equal(event.before, head);
+  assert.equal(event.head, next);
+  f.time += 10000;
+  f.pages["/pulls/open:1"].data = [];
+  f.pages["/pulls/closed:1"] = { data: [pull(7, head)] };
+  assert.equal(gh("poll").pending, 1);
+  f.time += 10000;
+  f.pages["/issues:1"] = { data: [{ ...issue(8), pull_request: {}, state: "open" }] };
+  f.pages["/pulls/open:1"].data = [pull(7, null)];
+  f.pages["/pulls/closed:1"].data = [];
+  assert.equal(gh("poll").pending, 1);
+  f.time += 10000;
+  f.pages["/pulls/open:1"].data = [pr];
+  assert.equal(gh("poll").pending, 1);
+});
+
+test("a PR moving to an already scanned page retains its last open head", (t) => {
+  const { gh, fixture: f } = project(t);
+  gh("subscribe", f.slug);
+  const pr = pull(7, head, -10);
+  const other = pull(8, head, -10);
+  f.pages["/pulls/open:1"] = { data: [other], next: true };
+  f.pages["/pulls/open:2"] = { data: [pr] };
+  assert.equal(gh("poll").pending, 0);
+  f.time += 60000;
+  f.pages["/pulls/open:2"].data = [other];
+  assert.equal(gh("poll").pending, 0);
+  f.time += 60000;
+  pr.head.sha = "b".repeat(40);
+  f.pages["/pulls/open:1"].data = [pr];
+  assert.equal(gh("poll").pending, 1);
+  const [event] = gh("pending").groups[0].items;
+  assert.equal(event.number, 7);
+  assert.equal(event.before, head);
+  assert.equal(event.head, pr.head.sha);
+});
+
+test("explicit GitHub subscription isolates repositories, ignores historical edits, bots and PRs in issues", (t) => {
   const a = project(t),
     b = project(t, "example/other", 18);
   assert.throws(() => a.gh("subscribe", "example/other"), /origin/);

@@ -62,7 +62,9 @@ workmux-callback github poll
 workmux-callback github pending
 ```
 
-首次订阅从当前时间开始，覆盖新 Issue、Issue 和 PR 普通评论、行评及正式评审。要通知已绑定的协调员，另行执行 `github route` 和 `github watch --deliver`。只发送只读提醒，不向 GitHub 写入。详见[操作和限制](docs/setup.md#github-只读回调)。
+首次订阅从当前时间开始。新 PR 提醒初审，附编号、作者、链接和 head SHA。已知开放 PR 的 head 变化时提醒复审，列出观测到的旧 SHA → 新 SHA。两种提醒都无需评论。另支持新 Issue、Issue 和 PR 普通评论、行评及正式评审。
+
+要通知已绑定的协调员，另行执行 `github route` 和 `github watch --deliver`。回调只读，不向 GitHub 写入。详见[操作和限制](docs/setup.md#github-只读回调)。
 
 ## 开发
 

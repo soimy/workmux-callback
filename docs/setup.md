@@ -121,9 +121,22 @@ workmux-callback github pending
 ```
 
 - `subscribe` 核对 `origin`、GitHub 主机、仓库全名与数字 ID，记录本机时间作为基线，不重放更早的事件。支持标准 HTTPS、`git@host:owner/repo.git` 和 SSH URL。企业主机显式加 `--host github.example.com`。SSH 别名、带凭据或自定义端口的地址不支持。
-- 可在订阅时加 `--ignore-author LOGIN` 忽略一名作者，或 `--ignore-bots` 忽略 GitHub 标注为 Bot 的账号。未指定时不过滤。只保存结构化元数据，跳过标题和正文。文件名和作者仍可能涉及隐私。
+- 可在订阅时加 `--ignore-author LOGIN` 忽略一名作者，或 `--ignore-bots` 忽略 GitHub 标注为 Bot 的账号。过滤适用于新 Issue、新 PR、评论和评审。提交变化不按 PR 作者过滤，因为无法据此判断推送者。只保存结构化元数据，跳过标题、正文、提交消息和 diff。文件名和作者仍可能涉及隐私。
 - `poll` 执行一轮增量采集。`watch` 在前台循环采集，每轮结束后等待约 60 秒，按 Ctrl+C 退出。两者默认都不投递。同一 checkout 只能有一个采集进程，其他仓库可独立运行。跨目录可加 `--repo /path/to/primary-checkout`。
 - `status` 显示订阅、待办数、路由、投递状态和退避截止时间。`pending` 提供待办分组和正在投递的明细，适合本机核对。带评审 ID 的行评等评审分页读完后才进入待办，已识别的草稿需等正式提交。请勿把私有仓库的输出粘贴到公开位置。
+
+### 核对 PR 提醒
+
+两种提醒都无需作者留言。可从 `github pending` 或已投递批次的 `github read` 中查看。
+
+| 事件 | 触发条件 | 摘要 |
+| --- | --- | --- |
+| `pr-opened` 初审 | 基线后创建，首次在开放 PR 列表中看到且有有效 head | PR 编号、作者、链接和当时的 `head` SHA |
+| `pr-head` 复审 | 已知开放 PR 相邻两次有效 head 不同 | PR 编号、链接和 `before` → `head`，不推断推送者 |
+
+首次订阅时已有的 PR 静默建立基线。旧版订阅升级后，首次启动新版 `poll` 或 `watch` 时单独记录新建 PR 的起算时间，沿用原有 head、绑定、路由、待办和确认记录，无需重新订阅。已有 PR 缺少有效 head 时，第一次取得有效值只作比较基线。
+
+普通推送、rebase 和强推都按 SHA 比较。两轮之间多次推送只报告起止 SHA，回到原值时无法察觉。只改标题、标签、评论或评审状态不会触发复审。评论和评审仍可独立出现。
 
 ### 显式开启提醒
 

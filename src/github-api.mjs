@@ -111,23 +111,28 @@ function objectNumber(url, kind, config) {
 export function eventFor(config, source, row, pr) {
   if (source === "issue" && row.pull_request) return;
   const at = timestamp(source === "review" ? row.submitted_at : row.created_at);
-  if (at <= config.baseline) return;
+  const opened = source === "pr-opened";
+  if (at <= (opened ? config.pullBaseline : config.baseline)) return;
   const author = row.user?.login;
   if (
     (config.ignoreBots && row.user?.type === "Bot") ||
     (config.ignoreAuthor && author?.toLowerCase() === config.ignoreAuthor)
   )
     return;
-  const id = positive(row.id);
+  const id = positive(opened ? row.number : row.id);
   const base = `https://${config.host}/${config.slug}`;
   const event = {
     id,
     at,
     kind: source,
-    action: source === "review" ? "submitted" : source === "issue" ? "opened" : "created",
+    action: source === "review" ? "submitted" : source === "issue" || opened ? "opened" : "created",
     author: typeof author === "string" && /^[a-z0-9-]+(\[bot\])?$/i.test(author) ? author : null,
   };
-  if (source === "issue") {
+  if (opened) {
+    event.number = id;
+    event.head = row.head.sha;
+    event.url = `${base}/pull/${id}`;
+  } else if (source === "issue") {
     event.number = positive(row.number);
     event.url = `${base}/issues/${event.number}`;
   } else if (source === "comment") {

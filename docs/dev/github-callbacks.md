@@ -12,11 +12,19 @@
 - `github route` 记录本机确认的协调员，`--deliver` 是每次发起轮询时的独立授权。每次投递前核对订阅版本与绑定。先持久预留批次，再向绑定 UUID 执行 `codex queue --resume`。主会话未加载时尝试唤醒，失败或未确认时阻止后续批次，不盲目重发。消息只含固定处理说明、可信 CLI 路径和随机批次号。通知只含仓库、编号、组数和投递状态。
 - `github read` 和 `github ack` 核对调用线程、绑定和批次目标。重启把未决的发送标为未知，人工决定是否用 `github retry` 释放。已确认且批次建立超过 30 天后，在成功轮询时移除事件明细，保留去重键与批次状态。未确认待办不使用本地票据的五分钟超时。
 
+### PR 初审和复审
+
+复用开放 PR 列表，沿用普通事件的分组、投递和确认流程。`/issues` 中的 PR 和提前到达的评论只标记评审检查需求，不覆盖 PR 快照。同一轮开放列表按 PR 编号采用首次出现的记录，`pulls.scan` 随页保存，重启续页时仍能识别重复记录。翻页期间排序变化可能使某个 PR 暂时缺席，此时 `pulls.active` 置为 `NULL`，保留上次开放时的 head。只有明确读到关闭快照才中断比较。
+
+- **初审**　首次取得开放 PR 快照时，若有有效 head 且 `created_at` 晚于 `subscription.pullBaseline`，按本机作者和机器人过滤规则生成 `pr-opened`。用仓库内 PR 编号去重，附作者、链接和 head。新订阅的起算时间与原基线相同。旧订阅在新版首次取得采集锁时补记起算时间，保留其他来源的基线、水位、已知 head、路由、待办和批次。
+- **复审**　仅比较已知开放 PR 的相邻有效 head。缺失或无效的 SHA 不覆盖有效值，首次有效值只建立比较基线。关闭期间和重新开放的首个快照不触发复审。变化时记录 `pr-head`、PR 编号、链接、本机观测时间和 `before` → `head`，不附推送者，也不按创建者过滤。每次变化有独立 UUID，事件、head 和续页位置在同一事务提交。A → B → B → A 产生两条记录，再次 A → B 也保留。
+- **快照限制**　只观察到两次读取的端点，轮询间隔内推送后恢复原 SHA 会漏报。没有额外的 commit、diff 或 CI 请求。标题、正文和提交消息不进入待办或摘要。
+
 ## 设计范围与候选方案
 
 ## 使用场景
 
-维护者在主对话中收取指定仓库的新 Issue、讨论区评论、代码行评论和正式审核意见。一个 Review 内的多条评论合并成一条提醒，附原始链接、涉及的文件、建议和待确认项。即使还没有对应 worktree，也要能按仓库找到主对话。首期只读取 GitHub 数据，主机无需公网地址或端口映射。
+维护者在主对话中收取指定仓库的新 Issue、PR 初审和复审提醒、讨论区评论、代码行评论和正式审核意见。一个 Review 内的多条评论合并成一条提醒，附原始链接、涉及的文件、建议和待确认项。即使还没有对应 worktree，也要能按仓库找到主对话。首期只读取 GitHub 数据，主机无需公网地址或端口映射。
 
 ## 接入方案
 
@@ -35,11 +43,12 @@ GitHub [推荐使用 Webhook 减少轮询](https://docs.github.com/en/rest/using
 | 目标 | Webhook 事件与动作 | 增量读取 |
 | --- | --- | --- |
 | 新 Issue | `issues` / `opened` | [`GET /issues`](https://docs.github.com/en/rest/issues/issues#list-repository-issues) 使用 `state=all` 和 `since`，排除有 `pull_request` 字段的条目，按创建时间与 ID 识别新增 |
+| 新 PR 和 head 变化 | `pull_request` / `opened`、`synchronize` | `GET /pulls?state=open` 以创建时间、PR 编号及相邻有效 head 识别 |
 | Issue 和 PR 普通评论 | `issue_comment` / `created` | [`GET /issues/comments`](https://docs.github.com/en/rest/issues/comments#list-issue-comments-for-a-repository) 用 `issue_url` 得到编号，关联 Issue 对象区分 PR |
 | PR 行级评论及回复 | `pull_request_review_comment` / `created` | [`GET /pulls/comments`](https://docs.github.com/en/rest/pulls/comments#list-review-comments-in-a-repository) 保存文件、行号、回复关系和 `pull_request_review_id` |
 | PR 正式评审 | `pull_request_review` / `submitted` | [`GET /pulls/{number}/reviews`](https://docs.github.com/en/rest/pulls/reviews#list-reviews-for-a-pull-request) 按 PR 分页，处理已提交的通过、要求修改及仅评论评审。跳过草稿 |
 
-独立评审可能没有行级评论。定期枚举开放 PR，并在每轮优先核对新变动及近期关闭的 PR。评审列表无仓库级 `since` 参数，必须轮转核对，即使 PR 更新时间未变化。保存每个 PR 已见评审 ID 和状态，区分新增、编辑与撤回。仅使用 REST 快照可能看不到两次读取间被删除的内容或短暂的状态变化，不能承诺完整审计。新 PR、推送更新和 CI 结果列为后续范围。
+独立评审可能没有行级评论。定期枚举开放 PR，并在每轮优先核对新变动及近期关闭的 PR。评审列表无仓库级 `since` 参数，必须轮转核对，即使 PR 更新时间未变化。保存每个 PR 已见评审 ID 和状态，区分新增、编辑与撤回。仅使用 REST 快照可能看不到两次读取间被删除的内容或短暂的状态变化，不能承诺完整审计。CI 结果列为后续范围。
 
 ## 路由、去重与恢复
 
