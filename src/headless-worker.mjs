@@ -3,7 +3,7 @@ import { headless } from "./headless.mjs";
 import { runnerPresent } from "./rex.mjs";
 import { log, useRepository } from "./runtime.mjs";
 import { checkInbox, requireCoordinator } from "./tickets.mjs";
-import { bindingID, read, save, worker } from "./workers.mjs";
+import { bindingID, read, save, worker } from "./worker-state.mjs";
 import { hash, parseReport } from "./worker-receipt.mjs";
 
 // Rex returns the window identity to dispatch, not to the child. Wait for its reservation.

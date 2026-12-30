@@ -1,42 +1,13 @@
-import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { randomUUID } from "node:crypto";
+import { lstatSync } from "node:fs";
 import { join } from "node:path";
+import { digest, loadPolicy, operator, writePolicy } from "./local-policy.mjs";
 import { identity, positive, viewer } from "./github-api.mjs";
 import { active, atomic, load, subscription } from "./github-store.mjs";
 import { inbox, uuid } from "./runtime.mjs";
 import { requireCoordinator } from "./tickets.mjs";
 
-export const digest = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-const dir = join(homedir(), ".workmux-callback");
-const file = () => join(dir, digest(process.cwd()) + ".json");
-
-export function operator() {
-  if (!process.stdin.isTTY || process.env.CODEX_THREAD_ID)
-    throw new Error("Requires a local maintainer terminal outside Codex.");
-}
-
-function privatePath(path, directory = false) {
-  if (dir === process.cwd() || dir.startsWith(process.cwd() + "/"))
-    throw new Error("Policy storage must be outside the checkout.");
-  const stat = lstatSync(path, { throwIfNoEntry: false });
-  if (!stat) return false;
-  if (
-    stat.uid !== process.getuid() ||
-    stat.mode & 0o077 ||
-    !(directory ? stat.isDirectory() : stat.isFile() && stat.nlink === 1)
-  )
-    throw new Error("Expected private, owner-only GitHub policy storage.");
-  return true;
-}
-
-function write(config) {
-  if (!privatePath(dir, true)) mkdirSync(dir, { mode: 0o700 });
-  privatePath(file());
-  const temp = join(dir, randomUUID());
-  writeFileSync(temp, JSON.stringify(config), { mode: 0o600, flag: "wx" });
-  renameSync(temp, file());
-}
+export { digest, operator };
 
 function scope(sub) {
   if (!sub.thread || sub.status !== "active") throw new Error("Active GitHub route required.");
@@ -91,9 +62,8 @@ function validate(p) {
 // An invalid or absent policy must leave the original notification path usable.
 export function policy(sub) {
   try {
-    if (!privatePath(dir, true) || !privatePath(file())) return;
-    const p = JSON.parse(readFileSync(file(), "utf8"));
-    if (p.scope === scope(sub)) return validate(p);
+    const p = loadPolicy("");
+    if (p && p.scope === scope(sub)) return validate(p);
   } catch {
     return;
   }
@@ -140,14 +110,14 @@ export function verify(db, sub, p, knownRepo) {
 export function grant(p, task) {
   operator();
   p.approvals[task.number] = task.plan.hash;
-  write(p);
+  writePolicy("", p);
 }
 
 export function configure(db, action, options) {
   if (action !== "preview") operator();
   if (action === "disable")
     return atomic(db, () => {
-      if (privatePath(dir, true) && privatePath(file())) rmSync(file());
+      writePolicy("");
       return { enabled: false };
     });
   const sub = subscription(db);
@@ -170,7 +140,7 @@ export function configure(db, action, options) {
   if (action === "enable")
     atomic(db, () => {
       if (!active(db, sub) || p.scope !== scope(sub)) throw new Error("GitHub route changed.");
-      write(p);
+      writePolicy("", p);
     });
   return {
     enabled: action === "enable",

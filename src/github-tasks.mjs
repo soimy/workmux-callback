@@ -1,4 +1,12 @@
-import { cancelWorker, launch, reserve, verifyWorker, worker, workerDecision } from "./workers.mjs";
+import {
+  cancelWorker,
+  launch,
+  requireReview,
+  reserve,
+  reviewWorker,
+  verifyWorker,
+} from "./workers.mjs";
+import { worker, workerDecision } from "./worker-state.mjs";
 import { randomUUID } from "node:crypto";
 import { get, positive, timestamp, validHead, verifyIssue } from "./github-api.mjs";
 import {
@@ -338,8 +346,14 @@ export function taskCommand(db, sub, action, id, options) {
         throw new Error("Wrong or expired Issue plan.");
     } else if (action === "take") requireState(t, "queued", "unconfirmed");
     else requireState(t, "claimed");
+    if (action === "review") {
+      if (!assigned(t)) throw new Error("Missing Worker reservation.");
+      requireReview(id, options.request);
+    }
     const { repo } = verify(db, sub, p);
     const row = refresh(db, sub, p, t);
+    // Review is read-only. Roll back any supersession and leave scheduling to the poller.
+    if (!row && action === "review") throw new Error("GitHub target changed before review.");
     if (!row) return;
     const latest = authorize(db, sub, t);
     if (action === "approve") {
@@ -371,6 +385,14 @@ export function taskCommand(db, sub, action, id, options) {
       const { attempt, sandbox } = reservation.task;
       store(db, { ...t, worker: { id, attempt, sandbox } });
       return reservation;
+    }
+    if (action === "review") {
+      return reviewWorker(id, options, {
+        repository: sub.slug,
+        number: t.number,
+        head: t.head,
+        revision: t.revision,
+      });
     }
     const task = assigned(t);
     if (action === "verify") {

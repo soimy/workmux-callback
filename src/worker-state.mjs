@@ -1,0 +1,100 @@
+import { randomUUID } from "node:crypto";
+import { linkSync, rmSync, lstatSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { inbox, uuid } from "./runtime.mjs";
+import { requireCoordinator } from "./tickets.mjs";
+import { loadPolicy, operator, writePolicy } from "./local-policy.mjs";
+
+export const local = /^[a-z][a-z0-9-]{0,27}$/;
+const file = (key) => join(inbox, key);
+export function read(key) {
+  const stat = lstatSync(file(key), { throwIfNoEntry: false });
+  if (!stat) return;
+  if (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1 || stat.mode & 0o077)
+    throw new Error("Unsafe Worker state.");
+  return JSON.parse(readFileSync(file(key), "utf8"));
+}
+
+export function save(key, value, exclusive = false) {
+  const path = file(randomUUID() + ".tmp");
+  writeFileSync(path, JSON.stringify(value), { flag: "wx", mode: 0o600 });
+  if (!exclusive) return renameSync(path, file(key));
+  try {
+    linkSync(path, file(key));
+  } finally {
+    rmSync(path);
+  }
+}
+
+export function bindingID() {
+  const stat = lstatSync(file("coordinator.json"), { bigint: true });
+  return stat.ino + "-" + stat.birthtimeNs;
+}
+
+export function worker(id) {
+  if (!local.test(id) && !uuid.test(id)) throw new Error("Invalid Worker task ID.");
+  const task = read(id + ".worker");
+  if (task && (task.id !== id || !uuid.test(task.attempt)))
+    throw new Error("Invalid Worker reservation.");
+  return task;
+}
+
+export function workerDecision(t) {
+  const decision = read(t.id + ".decision");
+  if (decision && decision.attempt !== t.attempt) throw new Error("Mismatched Worker decision.");
+  return decision;
+}
+
+// Replacing a policy never enrolls earlier attempts, even after a disable/enable cycle.
+export function workerPolicy(task) {
+  try {
+    const p = loadPolicy(".workers");
+    if (
+      p &&
+      uuid.test(p.id) &&
+      (!task || task.policy === p.id) &&
+      p.binding === bindingID() &&
+      p.thread === requireCoordinator(task?.thread) &&
+      typeof p.review === "boolean" &&
+      typeof p.cleanup === "boolean" &&
+      Number.isInteger(p.delay) &&
+      p.delay >= 1 &&
+      p.delay <= 86400
+    )
+      return p;
+  } catch {
+    // An unavailable or invalid policy leaves only the original notification route.
+  }
+}
+
+export function configureWorker(action, options) {
+  if (action !== "policy") operator();
+  if (action === "disable") writePolicy(".workers");
+  if (action === "enable") {
+    if (!uuid.test(requireCoordinator())) throw new Error("Automation requires a Codex coordinator.");
+    const review = !!options["auto-review"];
+    const cleanup = !!options["auto-cleanup"];
+    const delay = options.delay ?? "60";
+    if (
+      (!review && !cleanup) ||
+      (!cleanup && options.delay !== undefined) ||
+      !/^[1-9]\d{0,4}$/.test(delay) ||
+      Number(delay) > 86400
+    )
+      throw new Error(
+        "Select --auto-review or --auto-cleanup with an optional delay of 1–86400 seconds.",
+      );
+    writePolicy(".workers", {
+      id: randomUUID(),
+      thread: requireCoordinator(),
+      binding: bindingID(),
+      review,
+      cleanup,
+      delay: Number(delay),
+    });
+  }
+  const p = workerPolicy();
+  return p
+    ? { enabled: true, review: p.review, cleanup: p.cleanup, delay: p.delay }
+    : { enabled: false };
+}

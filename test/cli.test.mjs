@@ -449,7 +449,15 @@ function workerProject(t) {
     const exec=cp.execFileSync, spawn=cp.spawn, json=JSON.stringify;
     const log=(file,data)=>fs.appendFileSync(join(home,file),json(data)+"\\n");
     const config=()=>JSON.parse(fs.readFileSync(join(home,"config.json")));
-    if(config().terminal) Object.defineProperty(process.stdin,"isTTY",{value:true});
+    if(process.env.TERMINAL || config().terminal) Object.defineProperty(process.stdin,"isTTY",{value:true});
+    const closed=()=>fs.existsSync(join(home,"closed"));
+    let focused=false;
+    const kill=process.kill;
+    process.kill=(pid,signal)=>{
+      if(pid!==23 || signal!==0) return kill(pid,signal);
+      if(closed()||config().exited) throw Object.assign(Error("gone"),{code:"ESRCH"});
+      return true;
+    };
     cp.execFileSync=(name,args,opts)=>{
       const f=config();
       if(name==="agy" && args.includes("--help"))return "--conversation --input-format --settings --sandbox";
@@ -469,10 +477,19 @@ function workerProject(t) {
       if(name==="workmux" && args[0]==="status"){
         const a={project_path:root, agent_kind:"codex",pane_id:f.pane, workdir,worktree:t?.workspace?.name||"main",
           branch:t?.workspace?.name||"main",status:f.status,window_name:t?.label};
-        return json({context:{backend:"rex"},scope:{repository:root},agents:(!t?.pane&&!f.recovered)||f.missing?[]:[a]});
+        const agents=(!t?.pane&&!f.recovered)||f.missing||closed()?[]:[a];
+        if(f.sibling) agents.push({...a,pane_id:f.sibling,window_name:"other"});
+        return json({context:{backend:"rex",instance:f.instance||"fixture"},scope:{repository:root},agents});
       }
       if(name==="rex"){
-        if(args.includes("session"))return json({session_id:args.includes("other")?"session:"+f.thread:f.sid});
+        if(args.includes("session")){
+          if(f.offline)throw Error("offline");
+          const blocks=f.moved||closed()?[]:[{block_id:f.pane}];
+          if(f.sibling)blocks.push({block_id:f.sibling});
+          return json({session_id:args.includes("other")?"session:"+f.thread:f.sid,
+            active_window_id:f.focus||focused?f.window:"window:"+f.thread,
+            windows:[{window_id:f.window,label:t?.label,layers:[{blocks}]}]});
+        }
         if(args.includes("window")){
           log("launches",args);
           if(f.failure)throw Error("no window");
@@ -485,13 +502,27 @@ function workerProject(t) {
           return json({window_id:f.window,block_ids:[f.pane]});
         }
         if(!args.includes(f.sid))throw Error("wrong session");
-        if(args.includes("ls"))return f.moved?"":f.pane;
+        if(args.includes("ls"))return f.moved||closed()?"":f.pane;
         if(!args.includes(f.pane))throw Error("wrong pane");
         if(args.includes("inspect"))return json({block:{window_id:f.wrongWindow?"window:"+f.thread:f.window}});
-        if(args.includes("program_status"))return json({records:[{app:"codex",state:f.question?"blocked":f.status,kind:"question",owner:{pid:23}}]});
         if(f.headless && args.includes("process"))
           return json({foreground:{pid:+fs.readFileSync(join(home,"pid")),name:"node",cwd:workdir}});
-        if(args.includes("process"))return json({foreground:{pid:f.old?22:23,name:"codex",cwd:workdir}});
+        if(args.includes("program_status"))return json({records:[{app:"codex",state:f.question?"blocked":f.status,kind:"question",owner:{pid:23},updated_at:new Date(t.started).toISOString()}]});
+        if(args.includes("process")){
+          if(f.takeFocus)focused=true;
+          const child={pid:f.old?22:23,name:"codex",user_id:process.getuid(),cwd:workdir};
+          return json({foreground:child,child});
+        }
+        if(args.includes("format")){
+          const prompt="\\x1b[0m\\x1b[1m›\\x1b[0m \\x1b[0m"+(f.input?"":"\\x1b[2m")+"Ask Codex to do anything\\x1b[0m";
+          return json({content:["────────",prompt,"────────","status","help"].join("\\r\\n")});
+        }
+        if(args.includes("close")){
+          log("closes",args);
+          if(f.lost)throw Error("lost response");
+          fs.writeFileSync(join(home,"closed"),"");
+          return "";
+        }
       }
       throw Error("unexpected program or pane operation "+name);
     };
@@ -537,7 +568,7 @@ function workerProject(t) {
     return stop;
   };
   const progress = () => JSON.parse(read(join(inbox, id + ".progress")) || "{}");
-  const record = ({ wrong, done, failed, badExit, wrongSandbox } = {}) => {
+  const record = ({ wrong, done, failed, badExit, wrongSandbox, extra, longOutput } = {}) => {
     const task = JSON.parse(read(join(inbox, id + ".worker")));
     const dir = join(env.XDG_STATE_HOME, "workmux/agents");
     mkdirSync(dir, { recursive: true });
@@ -546,9 +577,9 @@ function workerProject(t) {
     writeFileSync(
       join(dir, "rex__fixture__" + encodeURIComponent(pane) + ".json"),
       JSON.stringify({
-        pane_key: { backend: "rex", pane_id: pane },
+        pane_key: { backend: "rex", pane_id: pane, instance: "fixture" },
         workdir: path,
-        owner: { pid: 23 },
+        owner: { pid: 23, started: config.started ?? "123.456" },
         agent_kind: "codex",
         agent_session_id: thread,
       }),
@@ -603,14 +634,25 @@ function workerProject(t) {
           },
         },
       );
+    if (longOutput)
+      rows.splice(-1, 0, { type: "response_item", payload: { output: "x".repeat(300 * 1024) } });
+    if (extra) rows.push({ type: "turn_context", payload: { turn_id: randomUUID() } });
     writeFileSync(
       join(folder, "rollout-fixture-" + thread + ".jsonl"),
       rows.map((v) => JSON.stringify(v) + "\n").join(""),
     );
     update({ status: done ? "done" : "working" });
   };
+  const terminal = (...args) =>
+    JSON.parse(
+      execFileSync(process.execPath, [cli, "worker", ...args], {
+        ...options,
+        env: { ...env, CODEX_THREAD_ID: "", TERMINAL: "1" },
+      }),
+    );
   return {
     ...f,
+    terminal,
     config,
     inbox,
     lines,
@@ -725,8 +767,14 @@ test("Worker pins the coordinator, requires fresh receipt and scope, recovers on
   assert.throws(verify, /dirty/);
   git("-C", path, "add", "guide.md");
   git("-C", path, "commit", "-qm", "guide");
+  assert.match(cmd("review", "--commit", commit()).diff, /guide|1 file/);
   assert.equal(verify().state, "completed");
   assert.equal(dispatch().state, "completed");
+  update({ moved: false });
+  writeFileSync(join(path, "notes"), "human change");
+  assert.equal(f.terminal("cleanup", "draft-docs").resource.reason, "workspace-changed");
+  assert.equal(readFileSync(join(path, "notes"), "utf8"), "human change");
+  assert.equal(f.lines("closes").length, 0);
   assert.equal(lines("launches").length, 1);
 });
 
@@ -736,9 +784,14 @@ test("Worker keeps a worktree on uncertain launch and never silently relaunches"
   f.update({ failure: true });
   assert.throws(() => f.dispatch(), /window/);
   f.update({ failure: false });
+  await until(() => f.progress().stage === "registration");
   assert.throws(
     () => f.dispatch(),
-    (e) => JSON.parse(e.stdout).stage === "window",
+    (e) => {
+      const state = JSON.parse(e.stdout);
+      assert.equal(state.stage, "window");
+      return true;
+    },
   );
   assert.ok(existsSync(f.status().workspace.path));
   assert.equal(f.lines("launches").length, 1);
@@ -783,15 +836,18 @@ for (const failure of ["none", "failed", "badExit", "badReadOnly"])
     await until(() => f.lines("launches").length === 1);
     await stop();
     await exit;
-    f.record({ done: true, badExit: failure === "badReadOnly", [failure]: true });
+    f.record({ done: true, badExit: failure === "badReadOnly", longOutput: true, [failure]: true });
     await f.start();
     await until(() => f.lines("queue").length === 1);
     const result = f.status();
     if (failure === "none") {
       assert.equal(result.state, "pending-review");
+      assert.equal(f.cmd("review").report.checked, true);
       assert.equal(f.cmd("verify", "--checks", "Reviewed guide").state, "completed");
       assert.equal(f.lines("adds").length, 0);
     } else {
+      assert.equal(result.state, "blocked");
+      assert.throws(() => f.cmd("review"), /active Worker review/);
       assert.throws(() => f.cmd("verify", "--checks", "Checked"), /evidence|successful/);
     }
     assert.equal(f.lines("queue").length, 1);
@@ -866,6 +922,7 @@ for (const agent of ["agy", "dst"]) {
       const f = workerProject(t);
       f.update({ headless: true, missing: true });
       fakeAgent(f, agent);
+      f.terminal("enable", "--auto-review", "--auto-cleanup");
       await f.start();
       assert.throws(() => f.dispatch("--agent", agent), /read-only/);
       assert.throws(() => f.dispatch("--agent", "shell"), /Expected codex/);
@@ -881,7 +938,16 @@ for (const agent of ["agy", "dst"]) {
       assert.equal(f.lines("runs").length, 1);
       assert.equal(f.lines("adds").length, 0);
       assert.equal(f.lines("queue").length, 1);
+      assert.equal(f.cmd("review", "--request", task.attempt).state, "pending-review");
+      const file = join(f.inbox, "draft-docs.runner");
+      const original = readFileSync(file);
+      writeFileSync(file, JSON.stringify({ ...JSON.parse(original), pid: 0 }));
+      assert.throws(() => f.cmd("review"), /changed Worker/);
+      assert.throws(() => f.cmd("verify", "--checks", "Checked guide"), /evidence/);
+      writeFileSync(file, original);
       assert.equal(f.cmd("verify", "--checks", "Checked guide").state, "completed");
+      assert.equal(f.terminal("cleanup", "draft-docs").resource.reason, "headless-runner");
+      assert.equal(f.lines("closes").length, 0);
     },
   );
 
@@ -995,3 +1061,136 @@ test("a terminal can dispatch a read-only dst Worker under an agy advisor withou
   assert.equal(f.lines("queue").length, 0);
   assert.equal(f.cmd("verify", "--thread", id, "--checks", "Reviewed").state, "completed");
 });
+
+async function finishedWorker(t, ...flags) {
+  const f = workerProject(t);
+  if (flags.length) f.terminal("enable", ...flags);
+  f.stop = await f.start();
+  const child = spawn(
+    process.execPath,
+    [cli, "worker", "dispatch", "draft-docs", ...f.args, "--read-only"],
+    f.options,
+  );
+  const exit = once(child, "exit");
+  t.after(() => {
+    if (child.exitCode === null) child.kill();
+  });
+  await until(() => f.lines("launches").length && existsSync(join(f.inbox, "worker-change")));
+  f.record({ done: true });
+  assert.equal((await exit)[0], 0);
+  await until(() => f.progress().delivery === "queued");
+  f.verify = () => f.cmd("verify", "--checks", "Independently compared heading");
+  f.cleanup = () => f.terminal("cleanup", "draft-docs").resource;
+  return f;
+}
+
+test("Worker policies require an operator, default to notification only and never enroll past attempts", async (t) => {
+  const f = await finishedWorker(t);
+  assert.deepEqual(f.terminal("policy"), { enabled: false });
+  assert.throws(() => f.run(cli, "worker", "enable", "--auto-cleanup"), /maintainer/);
+  assert.throws(() => f.cmd("cleanup"), /maintainer/);
+  assert.throws(() => f.terminal("enable", "--auto-review", "--delay", "1"), /delay/);
+  assert.throws(() => f.terminal("enable", "--auto-cleanup", "--delay", "0"), /delay/);
+  assert.equal(f.terminal("enable", "--auto-review", "--auto-cleanup").delay, 60);
+  assert.match(f.lines("queue")[0].at(-1), /worker status/);
+  assert.throws(() => f.cmd("review", "--request", f.status().attempt), /active Worker review/);
+  assert.equal(f.cleanup().reason, "pending-review");
+  assert.equal(f.cmd("review").report.checked, true);
+  assert.equal(f.verify().resource.reason, "automatic-cleanup-disabled");
+  assert.equal(f.lines("closes").length, 0);
+});
+
+test("Worker review request is attempt-bound, read-only and revocable before delivery", async (t) => {
+  const f = await finishedWorker(t, "--auto-review", "--auto-cleanup");
+  const { attempt } = f.status();
+  const message = f.lines("queue")[0].at(-1);
+  assert.ok(message.includes("worker review draft-docs --request " + attempt));
+  assert.doesNotMatch(message, /injected|Guide|--checks/);
+  assert.throws(() => f.cmd("review", "--request", randomUUID()), /active Worker review/);
+  assert.equal(f.cmd("review", "--request", attempt).state, "pending-review");
+  assert.equal(f.status().state, "pending-review");
+  f.terminal("disable");
+  f.terminal("enable", "--auto-review", "--auto-cleanup");
+  assert.throws(() => f.cmd("review", "--request", attempt), /active Worker review/);
+  f.record({ done: true, extra: true });
+  assert.throws(() => f.cmd("review"), /changed Worker/);
+  assert.throws(f.verify, /evidence/);
+  assert.equal(f.lines("closes").length, 0);
+});
+
+test("Worker cleanup waits across listener restart and removes only the exact pane once", async (t) => {
+  const f = await finishedWorker(t, "--auto-review", "--auto-cleanup", "--delay", "2");
+  f.update({ sibling: "block:" + randomUUID() });
+  const { resource } = f.verify();
+  assert.equal(resource.state, "pending");
+  await f.stop();
+  assert.equal(f.status().report.result, "Guide");
+  assert.equal(f.lines("closes").length, 0);
+  await f.start();
+  await until(() => existsSync(join(f.home, "closed")));
+  const result = f.status();
+  assert.equal(result.state, "completed");
+  assert.equal(result.resource.state, "cleaned");
+  assert.ok(result.resource.at >= resource.due);
+  assert.equal(f.cleanup().state, "cleaned");
+  assert.deepEqual(f.lines("closes"), [
+    [
+      "--autostart=false",
+      "block",
+      "close",
+      "-s",
+      f.config.sid,
+      "-w",
+      f.config.window,
+      f.config.pane,
+    ],
+  ]);
+  assert.equal(f.lines("queue").length, 1);
+  assert.equal(f.lines("launches").length, 1);
+});
+
+test("Worker manual retry handles preflight failure, uncertain close and a replaced process", async (t) => {
+  const f = await finishedWorker(t);
+  f.verify();
+  f.update({ offline: true });
+  assert.equal(f.cleanup().state, "failed");
+  f.update({ offline: false, instance: "different-service" });
+  assert.equal(f.cleanup().state, "failed");
+  assert.equal(f.lines("closes").length, 0);
+  f.update({ instance: "fixture", lost: true });
+  assert.equal(f.cleanup().state, "unconfirmed");
+  await f.stop();
+  f.update({ old: true, lost: false });
+  await f.start();
+  assert.equal(f.cleanup().state, "unconfirmed");
+  f.update({ missing: true, moved: true });
+  assert.equal(f.cleanup().state, "unconfirmed");
+  f.update({ exited: true });
+  assert.equal(f.cleanup().state, "cleaned");
+  assert.equal(f.lines("closes").length, 1);
+  assert.equal(f.lines("queue").length, 1);
+  assert.equal(f.status().state, "completed");
+});
+
+for (const [reason, patch] of [
+  ["takeover", {}],
+  ["cancelled", { cancelled: true }],
+  ["already-absent", { missing: true, moved: true, exited: true }],
+  ["process-or-input-changed", { input: true }],
+  ["process-or-input-changed", { old: true }],
+  ["window-or-focus-changed", { focus: true }],
+  ["window-or-focus-changed", { takeFocus: true }],
+  ["owner-changed", { started: "reused" }],
+  ["turn-or-evidence-changed", { extra: true }],
+])
+  test("Worker preserves other work on " + JSON.stringify(patch), async (t) => {
+    const f = await finishedWorker(t, "--auto-cleanup");
+    f.verify();
+    if (reason === "takeover") f.terminal("keep", "draft-docs");
+    if (patch.cancelled) f.cmd("cancel");
+    f.update(patch);
+    if (patch.started || patch.extra) f.record({ done: true, extra: patch.extra });
+    assert.equal(f.cleanup().reason, reason);
+    assert.equal(f.status().state, "completed");
+    assert.equal(f.lines("closes").length, 0);
+  });

@@ -1,6 +1,6 @@
 import { headless } from "./headless.mjs";
 import { managedWorkers, observeWorker } from "./worker-watch.mjs";
-import { save } from "./workers.mjs";
+import { save } from "./worker-state.mjs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
@@ -241,6 +241,7 @@ export function watchAgents(session, thread, { dry, autoChoose, include = [] }) 
   }
 
   let starting = false;
+  let cleanupDue = Infinity;
   function refresh(baseline = false) {
     const tasks = dry ? [] : managedWorkers();
     starting = tasks.some((t) => Date.now() - t.started < 15000);
@@ -248,15 +249,17 @@ export function watchAgents(session, thread, { dry, autoChoose, include = [] }) 
       tasks.filter((t) => t.sandbox === "read-only").map((t) => t.pane ?? t.label),
     );
     const snapshot = agents(session, readers, include);
+    cleanupDue = Infinity;
     for (const t of tasks) {
       try {
-        observeWorker(
+        const due = observeWorker(
           t,
           snapshot.find((a) => (t.pane ? a.pane_id === t.pane : a.window_name === t.label)),
           thread,
           session,
           advisor,
         );
+        if (due) cleanupDue = Math.min(cleanupDue, due);
       } catch {
         log("Cannot reconcile Worker. Inspect private state.");
       }
@@ -354,7 +357,7 @@ export function watchAgents(session, thread, { dry, autoChoose, include = [] }) 
     let previous;
     setInterval(() => {
       const stamp = statSync(join(inbox, "worker-change"), { throwIfNoEntry: false })?.mtimeMs;
-      if (starting || stamp !== previous) schedule();
+      if (starting || stamp !== previous || Date.now() >= cleanupDue) schedule();
       previous = stamp;
     }, 800);
   }
