@@ -33,6 +33,8 @@ const help = `workmux-callback · Workmux → Rex → Codex / agy / dst
   collect BATCH
   advise TICKET 'ADVICE' [--choose N]
   worker dispatch NAME --session NAME|ID --brief TEXT [--agent codex|agy|dst] [--read-only]
+  worker dispatch NAME --session NAME|ID --brief TEXT --interactive --agent dst --read-only
+      [--model deepseek-flash|deepseek-v4-pro] [--effort off|low|high|max]
   worker dispatch NAME --session NAME|ID --brief TEXT --agent agy|dst --edit FILE --test-file FILE
   worker status|cancel TASK
   worker review NAME [--commit SHA]
@@ -64,6 +66,7 @@ Codex uses queue --resume. agy/dst require explicit, idle IDs and only return ad
 Use --include to monitor additional agents. Auto-choice and GitHub require Codex.
 agy/dst Workers require --read-only or a Codex coordinator and an explicit edit/test pair.
 With a headless coordinator pass --thread ID to local worker commands at a maintainer terminal.
+Interactive dst uses a new worktree and isolated dsh-tui (default deepseek-flash, max).
 Worker dispatch requires the bound coordinator and live watch. Reuse the same task ID to inspect.
 Only running or pending-review confirms receipt. Verify separately after independent checks.
 Worker automation is off by default. Local maintainers can opt in for new attempts.
@@ -147,6 +150,9 @@ async function main() {
       checks: { type: "string" },
       fix: { type: "boolean" },
       "read-only": { type: "boolean" },
+      interactive: { type: "boolean" },
+      model: { type: "string" },
+      effort: { type: "string" },
       edit: { type: "string" },
       "test-file": { type: "string" },
       commit: { type: "string" },
@@ -159,7 +165,7 @@ async function main() {
   if (command === "worker") {
     const [action, id] = args;
     const allowed = {
-      dispatch: ["session", "brief", "read-only", "agent", "edit", "test-file"],
+      dispatch: ["session", "brief", "read-only", "agent", "edit", "test-file", "interactive", "model", "effort"],
       enable: ["auto-review", "auto-cleanup", "delay"],
       disable: [],
       policy: [],

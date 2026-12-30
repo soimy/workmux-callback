@@ -5,7 +5,10 @@ import { stateOf } from "./prompt.mjs";
 import { bindingID, read, save, worker, workerDecision, workerPolicy } from "./worker-state.mjs";
 import { cleanup, takenOver } from "./worker-cleanup.mjs";
 import { digest } from "./local-policy.mjs";
-import { outcome, receipt, registration, runnerRecord, runnerReport } from "./worker-receipt.mjs";
+import { dstReceipt } from "./dst-interactive.mjs";
+import {
+  outcome, parseReport, receipt, registration, runnerRecord, runnerReport,
+} from "./worker-receipt.mjs";
 import { worktree } from "./workspace.mjs";
 import { diagnose, failure, safeFailure } from "./worker-failure.mjs";
 
@@ -29,6 +32,18 @@ function completed({ failure, ...report }) {
 }
 
 function inspect(t, agent, progress) {
+  if (t.interactive) {
+    if (takenOver(t)) return { stage: "retained", failure: failure("inactive") };
+    if (!t.pane) return { stage: "registration" };
+    const { accepted, proof, state, message } = dstReceipt(t, progress);
+    progress.accepted = accepted;
+    if (message !== undefined) {
+      progress.proof = proof;
+      return completed(parseReport(message));
+    }
+    if (state === "done") return { stage: "result", failure: failure("missing-completion") };
+    return { state: "running", stage: "working" };
+  }
   if (t.agent && t.agent !== "codex") {
     const runner = runnerRecord(t, progress.accepted);
     if (!runner) return { stage: "registration", failure: failure("runner-unconfirmed") };

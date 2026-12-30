@@ -70,7 +70,16 @@ workmux-callback worker dispatch review-agy --agent agy --read-only --session "$
 workmux-callback worker dispatch review-dst --agent dst --read-only --session "$SID" --brief '检查文档一致性'
 ```
 
-派发前需要正式监听器。agy 通过 Workmux 上报工作与结束，dst 通过 Rex 上报完成、提问和审批等状态。二者都不读屏、不代选。后台的 dst 使用 DSH 原生 headless，独立于 dsh-tui 配置。
+派发前需要正式监听器。agy 通过 Workmux 上报工作与结束，dst 通过 Rex 上报完成、提问和审批等状态。二者都不读屏、不代选。上例的 dst 使用一次性 DSH headless。
+
+需要保留原生 dsh-tui 界面时，可显式派发本地只读任务。它从已提交的 HEAD 新建工作树，在指定 Rex 会话后台打开标签，只允许读取明确相对路径的普通文本文件。请先核对[版本、认证与限制](docs/setup.md#多引擎接入与限制)。
+
+```sh
+workmux-callback worker dispatch audit-tui --interactive --agent dst --read-only --session "$SID" \
+  --model deepseek-flash --effort max --brief '读取 README.md 并核对快速开始'
+```
+
+此命令要求已安装完整的 dsh-tui profile。在 macOS 上，若有标准 DSH 登录文件，受写入限制的 DSH 会直接读取该文件。版本、权限、模型或回执无法确认时保留现场。接管前用 `worker keep audit-tui`，追加输入后原回合无法验收。
 
 绑定的 Codex 还可以指定一个已有文件和一项已有 Node 测试。agy 或 dst 只提出替换内容，本地程序在专用工作树应用并测试。请先阅读[授权范围与限制](docs/setup.md#多引擎接入与限制)。
 

@@ -33,6 +33,7 @@ export function resource(t, decision, state) {
   const intent = recorded(t, ".intent");
   if (intent || result) return intent ?? result;
   if (decision?.state !== "completed") return { state: "retained", reason: state };
+  if (t.interactive) return { state: "retained", reason: "interactive" };
   if (t.agent && t.agent !== "codex") return { state: "retained", reason: "headless-runner" };
   const p = t.policy && workerPolicy(t);
   if (!p?.cleanup || !Number.isSafeInteger(decision.verifiedAt))

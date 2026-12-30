@@ -14,6 +14,7 @@ import { codexHome } from "./tickets.mjs";
 import { state, uuid } from "./runtime.mjs";
 import { digest } from "./local-policy.mjs";
 import { read } from "./worker-state.mjs";
+import { dstReceipt } from "./dst-interactive.mjs";
 import { validSession } from "./headless.mjs";
 import { sensitive } from "./prompt.mjs";
 import { reviewCommits } from "./github-store.mjs";
@@ -245,7 +246,11 @@ function matchesEvidence(t, p) {
       p.failure || p.report?.passed !== true || !a)
     return false;
   let report;
-  if (t.agent && t.agent !== "codex") {
+  if (t.interactive) {
+    const current = dstReceipt(t, p);
+    if (current.proof !== p.proof || current.message === undefined) return false;
+    report = parseReport(current.message);
+  } else if (t.agent && t.agent !== "codex") {
     const r = runnerRecord(t, a);
     if (!r?.id || r.failed || r.failure || !r.report) return false;
     if (t.edit && p.proof !== digest(r)) return false;
