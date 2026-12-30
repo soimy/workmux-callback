@@ -1182,6 +1182,10 @@ test("Worker labels use the UUID with a legacy listener and remain reviewable af
   const marker = join(f.inbox, "worker-listener");
   const { session, pid, labels } = JSON.parse(readFileSync(marker));
   assert.equal(labels, 1);
+  writeFileSync(marker, JSON.stringify({ session, pid, labels }));
+  assert.throws(() => f.dispatch("--interactive", "--read-only", "--agent", "dst"), /Restart the Worker listener/);
+  assert.equal(f.lines("launches").length, 0);
+  assert.equal(f.lines("adds").length, 0);
   writeFileSync(marker, JSON.stringify({ session, pid }));
   const proc = spawn(process.execPath,
     [cli, "worker", "dispatch", "draft-docs", ...f.args, "--read-only", "--title", "交接"], f.options);
@@ -1395,9 +1399,12 @@ for (const agent of ["agy", "dst"]) {
       f.terminal("enable", "--auto-review", "--auto-cleanup");
       await f.start();
       assert.throws(() => f.dispatch("--agent", agent), /read-only/);
+      assert.throws(() => f.dispatch("--agent", agent, "--read-only"), /--interactive or --headless/);
+      assert.throws(() => f.dispatch("--agent", agent, "--interactive", "--headless", "--read-only"), /--interactive or --headless/);
+      assert.throws(() => f.dispatch("--agent", "codex", "--headless"), /Codex uses neither/);
       assert.throws(() => f.dispatch("--agent", "shell"), /Expected codex/);
       assert.equal(f.lines("launches").length, 0);
-      const dispatch = () => f.dispatch("--read-only", "--agent", agent);
+      const dispatch = () => f.dispatch("--read-only", "--headless", "--agent", agent);
       const task = dispatch();
       assert.equal(task.agent, agent);
       assert.equal(task.label, "draft-docs · 只读 · " + agent);
@@ -1522,11 +1529,11 @@ test("a terminal can dispatch a read-only dst Worker under an agy advisor withou
   assert.throws(() => f.dispatch("--thread", id), /read-only/);
   assert.throws(
     () =>
-      f.dispatch("--thread", id, "--agent", "dst", "--edit", "a", "--test-file", "test/a.test.mjs"),
+      f.dispatch("--thread", id, "--headless", "--agent", "dst", "--edit", "a", "--test-file", "test/a.test.mjs"),
     /read-only/,
   );
   assert.throws(() => f.dispatch("--read-only", "--thread", randomUUID()), /terminal/);
-  const result = f.dispatch("--read-only", "--agent", "dst", "--thread", id);
+  const result = f.dispatch("--read-only", "--headless", "--agent", "dst", "--thread", id);
   assert.equal(result.agent, "dst");
   await until(() => f.lines("notifications").length === 1);
   assert.equal(f.lines("runs").length, 2);
@@ -1724,7 +1731,7 @@ async function developmentProject(t, agent, after = "42") {
   );
   f.git("add", "value.mjs", "test/value.test.mjs");
   f.git("commit", "-qm", "fixture");
-  f.develop = () => f.dispatch("--agent", agent, ...editArgs);
+  f.develop = () => f.dispatch("--headless", "--agent", agent, ...editArgs);
   await f.start();
   return f;
 }
@@ -1741,7 +1748,7 @@ for (const agent of ["agy", "dst"]) {
       await until(() => f.progress().report && f.lines("queue").length);
       assert.equal(f.develop().state, "pending-review");
       assert.throws(
-        () => f.dispatch("--agent", agent, ...editArgs.slice(0, -1), "test/x.test.mjs"),
+        () => f.dispatch("--headless", "--agent", agent, ...editArgs.slice(0, -1), "test/x.test.mjs"),
         /different parameters/,
       );
       const review = f.cmd("review", "--request", task.attempt);
@@ -1790,7 +1797,7 @@ for (const agent of ["agy", "dst"]) {
 
 test("development refuses implicit, conflicting, unsafe or linked paths", async (t) => {
   const f = await developmentProject(t, "dst");
-  for (const args of [[], ["--agent", "agy", "--read-only"], ["--agent", "codex"]])
+  for (const args of [[], ["--headless", "--agent", "agy", "--read-only"], ["--agent", "codex"]])
     assert.throws(() => f.dispatch(...args, ...editArgs), /development Worker/);
   for (const file of [
     "../file",
@@ -1802,16 +1809,16 @@ test("development refuses implicit, conflicting, unsafe or linked paths", async 
     "a/../b",
   ])
     assert.throws(
-      () => f.dispatch("--agent", "dst", "--edit=" + file, ...editArgs.slice(2)),
+      () => f.dispatch("--headless", "--agent", "dst", "--edit=" + file, ...editArgs.slice(2)),
       /distinct/,
     );
-  assert.throws(() => f.dispatch("--agent", "dst", "--edit", "foo"), /distinct/);
+  assert.throws(() => f.dispatch("--headless", "--agent", "dst", "--edit", "foo"), /distinct/);
   assert.equal(f.lines("adds").length, 0);
   symlinkSync("value.mjs", join(f.cwd, "link.mjs"));
   f.git("add", "link.mjs");
   f.git("commit", "-qm", "linked");
   assert.throws(
-    () => f.dispatch("--agent", "dst", "--edit", "link.mjs", ...editArgs.slice(2)),
+    () => f.dispatch("--headless", "--agent", "dst", "--edit", "link.mjs", ...editArgs.slice(2)),
     /workspace/,
   );
   assert.equal(f.lines("launches").length, 0);
@@ -1822,7 +1829,7 @@ test("a missing engine on PATH reports engine-launch without opening Rex", async
   const f = workerProject(t);
   f.env.PATH = f.home + ":/usr/bin:/bin";
   const stop = await f.start();
-  assert.throws(() => f.dispatch("--read-only", "--agent", "agy"), /window/);
+  assert.throws(() => f.dispatch("--read-only", "--headless", "--agent", "agy"), /window/);
   assert.equal(f.lines("launches").length, 0);
   await stop();
   assert.deepEqual(f.status().failure, { stage: "engine", code: "engine-launch" });
@@ -1833,7 +1840,7 @@ test("development refuses a failed test despite a model success claim and preser
   // A fast failure can reach the listener before dispatch returns.
   const dispatch = spawnSync(
     process.execPath,
-    [cli, "worker", "dispatch", "draft-docs", ...f.args, "--agent", "dst", ...editArgs],
+    [cli, "worker", "dispatch", "draft-docs", ...f.args, "--headless", "--agent", "dst", ...editArgs],
     f.options,
   );
   const { state, workspace } = JSON.parse(dispatch.stdout);
@@ -1956,7 +1963,7 @@ for (const [agent, fault, stage, code] of [
     if (fault === "absent") f.update({ engineMissing: true });
     if (fault === "bad-report") f.env.PROPOSAL = "PRIVATE invalid answer";
     const stop = await f.start();
-    const result = await blockedWorker(f, "--read-only", "--agent", agent);
+    const result = await blockedWorker(f, "--read-only", "--headless", "--agent", agent);
     assert.deepEqual(result.failure, { stage, code });
     const runner = readFileSync(join(f.inbox, "draft-docs.runner"), "utf8");
     assert.doesNotMatch(runner, /PRIVATE|step_update|tool_info|callId|stack/);
@@ -1985,7 +1992,7 @@ for (const [agent, fault, stage, code] of [
 test("development reports workspace-changed before starting the engine", async (t) => {
   const f = await developmentProject(t, "agy");
   f.update({ editBeforeStart: true });
-  const result = await blockedWorker(f, "--agent", "agy", ...editArgs);
+  const result = await blockedWorker(f, "--headless", "--agent", "agy", ...editArgs);
   assert.deepEqual(result.failure, { stage: "worker", code: "workspace-changed" });
   assert.equal(readFileSync(join(result.workspace.path, "value.mjs"), "utf8"), "human work");
   assert.equal(f.lines("tests").length, 0);
@@ -1999,7 +2006,7 @@ for (const [testFault, code] of [
   test("safe failure for sandbox " + code, async (t) => {
     const f = await developmentProject(t, "dst");
     f.update({ testFault });
-    const result = await blockedWorker(f, "--agent", "dst", ...editArgs);
+    const result = await blockedWorker(f, "--headless", "--agent", "dst", ...editArgs);
     assert.deepEqual(result.failure, { stage: "test", code });
     const runner = readFileSync(join(f.inbox, "draft-docs.runner"), "utf8");
     assert.doesNotMatch(runner, /PRIVATE|Fix the value|stack/);
@@ -2016,7 +2023,7 @@ for (const [answer, stage, code] of [
   test("safe failure for development " + code, async (t) => {
     const f = await developmentProject(t, "agy");
     f.env.PROPOSAL = answer;
-    const result = await blockedWorker(f, "--agent", "agy", ...editArgs);
+    const result = await blockedWorker(f, "--headless", "--agent", "agy", ...editArgs);
     assert.deepEqual(result.failure, { stage, code });
     assert.doesNotMatch(readFileSync(join(f.inbox, "draft-docs.runner"), "utf8"), /PRIVATE/);
     assert.equal(f.lines("tests").length, 0);

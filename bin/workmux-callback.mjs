@@ -32,8 +32,12 @@ const help = `workmux-callback · Workmux → Rex → Codex / agy / dst
   watch  --session NAME|ID [--thread ID] [--include agy,dst] [--auto-choose] [--dry-run]
   collect BATCH
   advise TICKET 'ADVICE' [--choose N]
-  worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] [--agent codex|agy|dst] [--read-only]
-  worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] --agent agy|dst --edit FILE --test-file FILE
+  worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] --interactive --agent agy --read-only --model gemini-4-neon-high [--effort high]
+  worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] [--agent codex] [--read-only]
+  worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] --headless --agent agy|dst --read-only
+  worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] --interactive --agent dst --read-only
+      [--model deepseek-flash|deepseek-v4-pro] [--effort off|low|high|max]
+  worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] --headless --agent agy|dst --edit FILE --test-file FILE
   worker status|cancel TASK
   worker review NAME [--commit SHA]
   worker verify NAME --checks TEXT [--commit SHA]
@@ -64,7 +68,10 @@ Codex uses queue --resume. agy/dst require explicit, idle IDs and only return ad
 Use --include to monitor additional agents. Auto-choice and GitHub require Codex.
 agy/dst Workers require --read-only or a Codex coordinator and an explicit edit/test pair.
 Only a verified DSH tool result may have a truncated body. agy allows one verified local miss followed by a fresh read.
+Interactive agy is local read-only in a dedicated worktree. High is selected by the Neon High model ID.
+Choose --interactive or --headless explicitly for agy/dst. Never close these TUIs automatically.
 With a headless coordinator pass --thread ID to local worker commands at a maintainer terminal.
+Interactive dst uses a new worktree and isolated dsh-tui (default deepseek-flash, max).
 Worker dispatch requires the bound coordinator and live watch. Reuse the same task ID to inspect.
 TITLE is a local display hint (1–28 Han characters, ASCII letters, digits, spaces, _ or -).
 Omit external text, secrets and GitHub numbers. Retries keep the original label.
@@ -123,14 +130,19 @@ async function start(session, thread, autoChoose, include, engine) {
 async function main() {
   const {
     values: v,
+    tokens,
     positionals: [command, ...args],
   } = parseArgs({
     allowPositionals: true,
+    tokens: true,
     options: {
       repo: { type: "string" },
       session: { type: "string" },
       thread: { type: "string" },
       agent: { type: "string" },
+      interactive: { type: "boolean" },
+      model: { type: "string" },
+      effort: { type: "string" },
       include: { type: "string" },
       "dry-run": { type: "boolean" },
       "auto-choose": { type: "boolean" },
@@ -155,6 +167,7 @@ async function main() {
       checks: { type: "string" },
       fix: { type: "boolean" },
       "read-only": { type: "boolean" },
+      headless: { type: "boolean" },
       edit: { type: "string" },
       "test-file": { type: "string" },
       commit: { type: "string" },
@@ -167,7 +180,7 @@ async function main() {
   if (command === "worker") {
     const [action, id] = args;
     const allowed = {
-      dispatch: ["session", "brief", "title", "read-only", "agent", "edit", "test-file"],
+      dispatch: ["session", "brief", "title", "read-only", "agent", "edit", "test-file", "interactive", "headless", "model", "effort"],
       enable: ["auto-review", "auto-cleanup", "delay"],
       disable: [],
       policy: [],
@@ -189,6 +202,12 @@ async function main() {
       )
     )
       throw new Error(help);
+    if (
+      ["agent", "model", "effort", "session", "edit", "test-file", "thread", "brief"].some(
+        (key) => tokens.filter((token) => token.kind === "option" && token.name === key).length > 1,
+      )
+    )
+      throw new Error("Duplicate interactive engine or model option.");
     useRepository(v.repo);
     const { workerCommand } = await import("../src/workers.mjs");
     const result = await workerCommand(action, id, v);

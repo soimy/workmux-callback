@@ -14,7 +14,7 @@ export function checkWorkspace(t, expected) {
     path === process.cwd() ||
     worktree(name) !== path ||
     run("git", ["-C", path, "rev-parse", "HEAD"]).trim() !== expected ||
-    run("git", ["-C", path, "status", "--porcelain", "--untracked-files=normal"])
+    run("git", ["-C", path, "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"])
   )
     throw new Error("Workspace changed or dirty. Preserve local changes and inspect manually.");
 }

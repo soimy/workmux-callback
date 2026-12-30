@@ -77,16 +77,23 @@ workmux-callback start --session "$SID"
 
 ## 多引擎接入与限制
 
-这是可选功能。先在可信主 checkout 核对本地 CLI、登录、全局插件和 hooks。新引擎可能读取仓库文件，将输入和会话历史交给不同模型服务。只在允许相应服务处理这些内容的仓库使用。命令行策略无法隔离恶意插件、被改写的本地配置或同一用户的其他进程。
+先在可信主 checkout 核对 CLI、登录、插件和 hooks。按用户指定的服务、数据范围和任务所需的工具选择 Codex、agy 或 dst。三种引擎都要核实本轮接收和证据，由协调员独立复核后再验收。项目文件、任务说明和会话历史可能交给模型服务，须事先获得相应授权。命令行策略无法隔离恶意插件或同一用户的其他进程。
 
-| 目标 | 需要什么 | 范围 |
+### 选择本地 Worker 的执行方式
+
+| 引擎 | 派发参数 | 工作目录和可用能力 |
 | --- | --- | --- |
-| 交互 agy | Workmux 的 Antigravity hooks、Rex 前台 agy | 工作、结束，无原生等待事件 |
-| 交互 dst | dsh-tui 在 Rex 中发送 OSC 7501，前台 PID 与事件所有者一致 | 结束、错误、问题、审批、认证，仅状态 |
-| 后台 agy | 支持 stream-json 输入输出、会话设置和沙箱的 agy | 限制写文件、命令、网络工具和 MCP |
-| 后台 dst | 支持 headless、权限预设、审批策略及 patch 的 dsh | 使用原生 DSH，限制为只读，拒绝审批 |
+| Codex | `--agent codex` 可省略，不传执行模式 | 默认在独立工作树交互开发。加 `--read-only` 在可信主目录只读分析 |
+| agy | `--agent agy --interactive --read-only --model gemini-4-neon-high` | 独立工作树，原生 agy 只读审核，读取已跟踪文件全文 |
+| dst | `--agent dst --interactive --read-only` | 独立工作树，原生 dsh-tui 只读审核，按相对路径读取文本 |
+| agy 或 dst | 选择对应 `--agent`，加 `--headless --read-only` | 可信主目录，一次性只读分析 |
+| agy 或 dst | 选择对应 `--agent`，加 `--headless --edit FILE --test-file TEST` | 独立工作树，一次性提出单处替换，本地执行器写入并测试 |
 
-**监听交互窗格**。默认只监听 Codex。在 `doctor`、`watch` 或 `start` 增加 `--include agy`、`--include dst` 或 `--include agy,dst`。先预览，确认目标 Rex 会话和 Git 登记的 linked worktree。dst 没有 Workmux 状态记录时会在指定会话查询窗格进程和程序状态，使用目录末级名称标识工作树。只接受字母、数字、下划线开头的简单名称，名称还可含点和连字符。新引擎不读取题面，收到提醒后到对应窗格处理。监听选项不跨重启。
+**升级旧命令**时，给 agy 或 dst 明确补选 `--interactive` 或 `--headless`。省略或混用会被拒绝。保留旧的一次性流程应加 `--headless`。模型和推理等级参数仅用于 agy、dst 的交互任务。两者的多文件交互开发尚未接入 CLI。Workmux 的 `add --headless` 只负责准备工作树，派发器另行决定如何启动引擎。
+
+### 监听已有普通窗格
+
+默认只监听 Codex。在 `doctor`、`watch` 或 `start` 增加 `--include agy`、`--include dst` 或 `--include agy,dst`。先预览，确认指定的 Rex 会话和 Git 登记的工作树。该选项不跨重启，派发受管 Worker 无需它。
 
 ```sh
 workmux-callback doctor --session "$SID" --include agy,dst
@@ -95,17 +102,63 @@ workmux-callback watch --session "$SID" --include agy,dst --dry-run
 workmux-callback start --session "$SID" --include agy,dst
 ```
 
-**派发只读任务**。在原 Codex 协调员执行下面任意一条。派发不依赖 `--include`。加 `--read-only` 在本地主目录分析，不创建开发工作树。事件流无法证明命令执行成功，因此只信任原生文件读取和搜索工具。后台标签只显示简短状态，使用 `worker status` 查询，不保证出现在 Workmux Dashboard。
+agy 依靠 Workmux 的 Antigravity hooks 和前台进程上报工作、结束状态，没有原生等待事件。dst 通过 dsh-tui 的 OSC 7501 上报结束、错误、问题、审批和认证，前台 PID 必须与事件所有者一致。缺少 Workmux 登记时按 Rex 会话和目录末级名称匹配 dst 工作树，名称由字母、数字或下划线开头，还可含点和连字符。两者仅通知状态，不抓取题面或代选。
+
+### 派发 agy 和 dst 原生只读审核
+
+在指定 Rex 会话使用同版本正式监听器。交互派发要求监听器支持新标签和原生回执。旧监听器不支持时，先安排维护者按[升级说明](#更新或卸载)更新。下列命令都在已绑定的主 Codex 对话里运行，按任务选择其中一条。
 
 ```sh
-workmux-callback worker dispatch audit-agy --agent agy --read-only --session "$SID" --brief '检查文档中的参数名'
-workmux-callback worker dispatch audit-dst --agent dst --read-only --session "$SID" --brief '检查文档中的参数名'
+workmux-callback worker dispatch audit-agy --session "$SID" --agent agy --interactive --read-only \
+  --model gemini-4-neon-high --effort high --brief '读取 README.md 全文，核对快速开始'
+workmux-callback worker dispatch audit-dst --session "$SID" --agent dst --interactive --read-only \
+  --model deepseek-flash --effort max --brief '读取 README.md 和 docs/setup.md，核对只读命令'
 ```
 
-**派发受限开发任务**。仅限绑定的 Codex 协调员和获准交给对应服务的可信本地项目。必须同时指定一个可改文件和一个独立测试文件，不能同时使用 `--read-only`。下例也可选 `--agent dst`。
+派发器从主目录已提交的 HEAD 创建干净的 `wm-任务名` 工作树，不带入主目录未提交的改动。原生界面在独立后台标签打开，保留原焦点。直到验收完成，保持原进程、会话、主目录 HEAD 和工作树不变。两条命令都不接受 `--edit`、`--test-file` 或 GitHub 任务。
+
+#### agy 的模型与读取范围
+
+- 先核对 agy 登录、`--prompt-interactive`、Workmux 登记、Rex 程序状态和 `lsof`。必须显式指定 `gemini-4-neon-high`。可选 `--effort high` 只核对 High 变体，派发器不会向 agy 1.6.6 另传等级。工具核对后端选择和实际模型，不能独立度量推理强度。
+- 会话采用 plan 模式、沙箱和 `request-review`，拒绝命令、写文件、URL 访问与执行、MCP。至少要有一次 `read_file`，按调用顺序核对绝对路径、时间、行数和已跟踪普通文本文件的完整原文。请在说明里指定小文件，避免要求分段读取、搜索或运行测试。
+- 新工作树可能停在目录信任提示，交给维护者本人判断，不自动批准或重派。只有进程、有效权限、完整首题和模型可核对后才确认接收。
+
+#### dst 的安装、认证与读取范围
+
+使用可信 PATH 下的 npm 分发版 dsh-tui 0.22.2（`dst`）和 dsh 0.4.0-rc.2，以及 dsh 支持的 Node 24.22.3 以上 24.x 或 26.13.1 及以上版本。仅用于已获准将任务和文件内容交给 DeepSeek 官方服务的可信项目。
+
+- 请先确认全局 `dst` 对应的完整包已安装在 `~/.dsh/profiles/dsh-tui/node_modules/@deepseek-harness-tui/dsh-tui`，且版本一致。派发器只把这个包链接到每轮新建的 profile，不安装依赖，不沿用用户的配置、模型偏好或自定义端点。
+- `~/.dsh` 必须位于项目外且仅本人可访问。若存在标准登录文件 `~/.dsh/.credentials.yaml`，它必须为本人的普通文件，权限 `0600`，不允许符号链接和硬链接。派发器只核对文件属性并传递路径。macOS 的 `/usr/bin/sandbox-exec` 禁止 DSH 对原 `~/.dsh` 进行写入，由 DSH 直接读取登录文件。沙箱不可用或登录格式需要迁移时保留现场，不会自动迁移或降级。请在派发前单独完成官方客户端登录。
+- 只有标准登录文件不存在时，才允许沿用 Rex 启动环境中已有的 `DEEPSEEK_API_KEY`。不要将密钥写进参数、任务说明或仓库。
+- 默认模型为 `deepseek-flash`，也支持 `deepseek-v4-pro`。推理等级可选 `off`、`low`、`high`、`max`，默认 `max`。
+- 说明里列出相对路径。只提供 `read`，拒绝隐藏路径、链接及超过 256 KiB 的文件。工作树根目录有 `.env` 时拒绝启动。任务说明禁用 `@` 文件展开、控制字符和结尾空白。这些限制针对模型工具，人工操作的界面和宿主进程仍须可信。
+- 原生记录保存在用户私有的 `~/.workmux-callback/dst-<轮次>/sessions/`，只核查本轮记录。Dashboard 可见性需单独验证。
+
+#### 复核和接续原生界面
+
+用实际 ID 查询，以下以 agy 为例。进入 `pending-review` 后运行 `review`，逐项重读来源，确认结论后再用 `verify` 记录实际检查。只读任务不传 `--commit`。
 
 ```sh
-workmux-callback worker dispatch fix-value --agent agy --session "$SID" \
+workmux-callback worker status audit-agy
+workmux-callback worker review audit-agy
+workmux-callback worker verify audit-agy --checks '已独立核对工作树中的快速开始'
+```
+
+只查看界面无需输入。接续对话前，维护者先在本机终端执行 `worker keep TASK`，确认 `retained`。接管、追加输入、会话更换、证据不完整或进程退出都会阻止原轮次验收。受阻时按原 ID 检查版本、登录和回执，保留现场，不自动切换执行方式或重发。手动和自动回收均保留这两个引擎的界面及工作树。
+
+### 派发一次性任务
+
+仅在明确选择 `--headless` 时使用。Rex 后台标签只显示执行器状态，不提供可接续的原生对话。agy 使用 stream-json、会话设置和沙箱，dst 直接调用支持 headless、权限预设及 patch 的 DSH。两者仅接受原生文件读取和搜索工具的证据。按原 ID 查 `worker status TASK`，不依赖 Dashboard 显示。
+
+```sh
+workmux-callback worker dispatch scan-agy --agent agy --headless --read-only --session "$SID" --brief '检查文档中的参数名'
+workmux-callback worker dispatch scan-dst --agent dst --headless --read-only --session "$SID" --brief '检查文档中的参数名'
+```
+
+**单文件修改**仅限已获授权的本地项目，由绑定的 Codex 协调员同时指定一个可改文件和一个独立测试文件。不能同时使用 `--read-only`。下例也可选 `--agent dst`。
+
+```sh
+workmux-callback worker dispatch fix-value --agent agy --headless --session "$SID" \
   --edit src/value.mjs --test-file test/value.test.mjs --brief '修正边界值'
 workmux-callback worker status fix-value
 workmux-callback worker review fix-value
@@ -114,22 +167,9 @@ workmux-callback worker review fix-value
 - 从主目录已提交的 HEAD 创建独立的 `wm-fix-value`。两个文件必须已经跟踪，均为非可执行、无链接的 UTF-8 普通文件，最大 256 KiB。使用简单相对路径，目录和文件名由英文字母、数字、下划线开头，可含点和连字符。测试路径为 `test/**/*.test.mjs`（也可直接放在 `test/` 下）。
 - 引擎只读和搜索，提交一处原文唯一匹配的替换建议。本地执行器核对内容后写入，无法确认则停止。它在空环境变量、30 秒超时下调用 macOS `/usr/bin/sandbox-exec` 和当前 Node 的 `--test`，仅运行指定文件。禁止写文件、联网和创建子进程，Node 文件读取权限限定在工作树。只支持无需安装依赖、无需外部服务的测试。沙箱不可用或命令失败时保留工作树，禁止降级运行。这些限制不能保证恶意项目或测试代码安全。
 - 退出码 0 只进入 `pending-review`。独立查看完整差异、测试代码、历史和覆盖范围，复跑获准的检查。取得提交授权并提交后按[开发复核流程](#派发与复核-worker)指定 `--commit`，仅接受干净工作树中与测试内容一致的交付。更改交付需重新验证，不能复用旧成功回执。
-- 同一 ID 只查询原轮次。取消、接管或失败时保留已产生的文件，正在进行的操作可能已经生效，人工核对后再处理。一次性进程退出后不主动关窗。新引擎不接收 GitHub 任务，不自动提交或推送。
+- 同一 ID 只查询原轮次。取消、接管或失败时保留已产生的文件，正在进行的操作可能已经生效，人工核对后再处理。一次性进程退出后不主动关窗。agy 和 dst 不接收 GitHub 任务，不自动提交或推送。
 
-**使用只读建议协调员**。先选定与主 checkout 对应的专用空闲会话。agy 使用小写 UUID，dst 使用 DSH 可恢复的 `session-UUID`。不支持按最近会话、短 ID、当前窗格或任意 TUI 历史推断。先停止监听，首次使用 `bind`，已有绑定且明确要更换才用 `rebind`。下面以 agy 协调员和 dst Worker 为例。
-
-```sh
-workmux-callback bind --agent agy --thread "$ID"
-workmux-callback start --session "$SID" --include agy,dst
-workmux-callback worker dispatch docs --thread "$ID" --agent dst --read-only --session "$SID" --brief '查阅项目入口'
-workmux-callback worker status docs --thread "$ID"
-# 维护者独立核对报告与依据后
-workmux-callback worker verify docs --thread "$ID" --checks '已逐项核实入口与参数'
-```
-
-绑定 dst 时改用 `bind --agent dst --thread "$ID"`。上述 Worker 操作及 `worker cancel` 均要求在 Codex 外的本地交互终端明确传入该 ID。检查权限依赖本机账户和终端环境，不用于隔离同一用户的恶意进程。协调员串行恢复指定会话，接收普通状态和经筛选的 Codex 题面，或 Worker 状态摘要，只返回通知建议。禁止代选、工具调用和 GitHub 路由。不向活动 TUI 插入消息，不使用 Codex 的 `collect`、`advise`。请勿同时在前台使用绑定的会话。
-
-**排障**。使用 `agy --help` 和 `dsh --profile headless --help` 检查接口。本机验证的 dst 0.22.2 的 `dst run` 会拒绝 DSH 0.4.0-rc.2，因此后台直接调用 `dsh`。DSH headless 的登录条件与 TUI 不同，确保 Rex 启动环境已经安全提供所需认证，禁止将密钥写入任务、参数或仓库。若出现 `blocked`、`failed` 或未确认通知，检查后台可执行路径、凭据、工作目录、会话占用和版本。勿自动重发。恢复 Codex 时停止监听并使用 `rebind --agent codex --thread "$CODEX_ID"`。
+排查一次性任务时，使用 `agy --help` 和 `dsh --profile headless --help` 检查接口。本机验证的 dst 0.22.2 的 `dst run` 会拒绝 DSH 0.4.0-rc.2，因此一次性后台任务直接调用 `dsh`。DSH headless 的登录条件与 TUI 不同，确保 Rex 启动环境已经安全提供所需认证，禁止将密钥写入任务、参数或仓库。若出现 `blocked`、`failed` 或未确认通知，检查后台可执行路径、凭据、工作目录、会话占用和版本。勿自动重发。
 
 ### 一次性 Worker 事件核对
 
@@ -137,13 +177,32 @@ workmux-callback worker verify docs --thread "$ID" --checks '已逐项核实入�
 - **agy** 按会话、步骤编号、工具名及参数配对。一次性任务允许 `read_file` 在同轮纠正一次路径。程序先独立核对缺失的本地文件，再检查新步骤已读到另一个普通文件。两次都必须位于工作树内，路径不能带隐藏组件或符号链接。权限错误、连续缺失、仅读取空结果或没有后续成功读取时停止。遇错请保留现场并按原 ID 查 `worker status TASK`。
 - 两者都要求最终状态成功且进程正常退出。任务能否交付还需核对报告和对应的测试证据。只读建议协调员仍禁止任何工具调用。
 
+### 使用只读建议协调员
+
+先选定与主 checkout 对应的专用空闲会话。agy 使用小写 UUID，dst 使用 DSH 可恢复的 `session-UUID`。不支持按最近会话、短 ID、当前窗格或任意 TUI 历史推断。先停止监听，首次使用 `bind`，已有绑定且明确要更换才用 `rebind`。下面以 agy 协调员和一次性 dst Worker 为例。
+
+```sh
+workmux-callback bind --agent agy --thread "$ID"
+workmux-callback start --session "$SID" --include agy,dst
+workmux-callback worker dispatch docs --thread "$ID" --agent dst --headless --read-only --session "$SID" --brief '查阅项目入口'
+workmux-callback worker status docs --thread "$ID"
+# 进入 pending-review 后
+workmux-callback worker review docs --thread "$ID"
+# 维护者独立核对报告与依据后
+workmux-callback worker verify docs --thread "$ID" --checks '已逐项核实入口与参数'
+```
+
+绑定 dst 时改用 `bind --agent dst --thread "$ID"`。上述 Worker 操作及 `worker cancel` 均要求在 Codex 外的本地交互终端明确传入该 ID。检查权限依赖本机账户和终端环境，不用于隔离同一用户的恶意进程。协调员串行恢复指定会话，接收普通状态和经筛选的 Codex 题面，或 Worker 状态摘要，只返回通知建议。禁止代选、工具调用和 GitHub 路由。不向活动 TUI 插入消息，不使用 Codex 的 `collect`、`advise`。请勿同时在前台使用绑定的会话。
+
+恢复 Codex 时停止监听并使用 `rebind --agent codex --thread "$CODEX_ID"`。
+
 ## 派发与复核 Worker
 
 先用本版本启动正式监听，确认 Workmux 的 Codex hooks 已由你审核。派发必须从绑定协调员执行，使用同一个主目录、`CODEX_HOME`、Workmux 状态目录和 Rex 服务。只使用可信主干、Git 配置、工具路径及 Codex 配置。GitHub 采集和通知仍可独立运行，后台 Worker 需要 Rex。
 
-1. 选择一个新的本地 ID，首字符为小写字母，后接小写字母、数字或连字符，最多 28 个字符。ID 和任务说明不要含隐私。说明限 4000 字符，会作为独立参数传入 Codex，可能出现在进程列表、Rex 和本机会话记录中。
-2. 开发使用 `worker dispatch draft-docs --session "$SID" --brief '编写快速开始并验证示例'`。从主目录已提交的 HEAD 创建 `wm-draft-docs`，保留本地未提交的修改。审核、分析使用不同 ID 并加 `--read-only`，在可信主目录以只读沙箱运行，不能取得开发工作树。
-3. 在 `workmux dashboard` 的 Agents 标签核对 Codex。派发命令只在开窗后等约 12 秒核对登记和接收，外部命令另有超时。返回任务 ID、标签、轮次、工作区、窗口和窗格。重用相同参数只核对原任务。看到 `running` 后即可切换话题，不用等待 Worker 结束。
+1. 选择一个新的本地 ID，首字符为小写字母，后接小写字母、数字或连字符，最多 28 个字符。ID 和任务说明不要含隐私。说明限 4000 字符，可能出现在进程列表、Rex 和本机会话记录中。
+2. 开发使用 `worker dispatch draft-docs --session "$SID" --brief '编写快速开始并验证示例'`。从主目录已提交的 HEAD 创建 `wm-draft-docs`，保留本地未提交的修改。Codex 审核、分析使用不同 ID 并加 `--read-only`，在可信主目录以只读沙箱运行。选用 agy 或 dst 时按[执行方式](#选择本地-worker-的执行方式)传参。
+3. 用 `workmux dashboard` 的 Agents 标签辅助核对 Codex。三种引擎均须以本轮接收证据为准。派发命令只在开窗后等约 12 秒核对登记和接收，外部命令另有超时。返回任务 ID、标签、轮次、工作区、窗口和窗格。重用相同参数只核对原任务。看到 `running` 后即可切换话题，不用等待 Worker 结束。
 4. 在原协调员用 `worker status draft-docs` 查询。题目、审批、登录和异常只提示人工查看指定标签页。即使监听器开了代选，也不会对受管 Worker 发键。普通回调只查询状态。
 5. 在 `pending-review` 时用 `worker review draft-docs` 核对来源、轮次和报告。只读任务逐项对照原始材料，独立复现结论。开发任务另查工作树、未跟踪文件、实际差异和测试记录，独立复跑获准的检查。获准提交后用 `worker review draft-docs --commit "$SHA"` 检查提交，再用 `worker verify draft-docs --commit "$SHA" --checks '复跑文档检查通过'` 记录结论。只读任务省略提交。检查说明限 1200 字，避免链接、长标识和原始日志。
 6. `worker cancel draft-docs` 停止本地跟踪与后续确认，保留工作树、人工改动和 Rex 进程。需要中断运行时由用户核实后在对应标签页停止。已入队的消息不能撤回。
@@ -152,7 +211,7 @@ workmux-callback worker verify docs --thread "$ID" --checks '已逐项核实入�
 | --- | --- |
 | `running` | 监听器已核实本轮接收。状态反映最近一次观测 |
 | `blocked` | 按 `stage` 排查。检查 `authorization` 的本地许可与有效期，`listener` 的版本、会话及 PID，`workspace` 的分支、基线和本地修改，`window` 的创建结果，`registration` 的 Workmux hooks，`process` 的前台进程，`receipt` 的输入与沙箱，`result` 或 `done` 的回合记录和验证结果。检查启动信任提示或登录状态。勿自动重投、改用主会话代做或覆盖现场 |
-| `pending-review` | 回合已结束，报告待核实。没有提交、存在未提交变更、无实际差异、缺少成功的最后一条本目录命令记录或报告失败，开发任务都无法通过复核 |
+| `pending-review` | 回合已结束，报告待核实。开发需验证获准的非空提交和干净工作树。Codex 还须核对最后一条本目录命令，单文件受限开发须核对沙箱测试和内容摘要 |
 | `completed` | 协调员另行复核并记录检查。仍需单独处理获准的对外动作 |
 | `cancelled` | 本地已取消。不得复用该 ID 重启 |
 
@@ -168,7 +227,7 @@ workmux-callback worker verify docs --thread "$ID" --checks '已逐项核实入�
 
 在 `github take TASK` 后，可用 `github dispatch TASK --session "$SID" --title '工作流' --brief '核对变更范围'`。例如首次审核显示 `PR#8 工作流 · 初审 · Codex`，省略简称时为 `PR#8 · 初审 · Codex`。有已完成的审核记录时显示「复审」，已授权的本人 PR 加 `--fix` 才显示「修复」。Issue 显示 `#编号` 和「分析」或已获批准的「实施」。编号和动作由本地核实，不写进标题。
 
-同一 Rex 会话内重名会追加 ` · 02`、` · 03`。派发、`worker status` 和复核输出分别列出 `label` 和 `id`。只按 ID 操作，重启或换简称重试均保留原名。标题不进入任务输入，不影响分支、目录、授权或审批。旧监听器仍用 `Worker-UUID`。升级后已有标签不变，仍可查询、复核和按原条件回收。新标签在用时保持新版监听，尤其不要在失联时换回带代选的旧版。
+同一 Rex 会话内重名会追加 ` · 02`、` · 03`。派发、`worker status` 和复核输出分别列出 `label` 和 `id`。只按 ID 操作，重启或换简称重试均保留原名。标题不进入任务输入，不影响分支、目录、授权或审批。旧监听器对兼容任务沿用 `Worker-UUID`，不接受原生 agy、dst 派发。升级后已有标签不变，仍可查询、复核和按原条件回收。新标签在用时保持新版监听，尤其不要在失联时换回带代选的旧版。
 
 开窗结果不明时保留现场，按原 ID 查状态。监听器需确认唯一窗口、窗格、进程和本轮完整输入才能找回 Codex。一次性执行器缺少开窗回执时不启动模型。重名、改名、身份不符或原始回执缺失时不主动关窗。手改标签不能替代接管，接管前须在维护者终端确认 `worker keep TASK` 已生效。
 
@@ -192,7 +251,9 @@ workmux-callback worker verify docs --thread "$ID" --checks '已逐项核实入�
 
 ### 复核与回收策略
 
-两项策略默认关闭，分别选用。维护者在 **Codex 外的本机终端**、已绑定的主 checkout 下执行。配置位于 `~/.workmux-callback/`，按仓库路径和绑定隔离。启用会替换该仓库的旧设置，只适用于此后新派发的任务。禁用、换绑或重新启用都会使原授权失效。业务仓库无需增加 hooks。
+派发前、收到结果及交接时，按已知任务 ID 复查已完成、已过期和待回收的 Worker。用 `worker status TASK` 分别核对 `state`、`delivery` 和 `resource`。旧 GitHub 回调返回 `superseded` 时停止处理，保留记录。经过的时间、任务过期或执行位释放都不能授权关闭窗格。
+
+自动复核和自动回收仅适用于绑定的 Codex 协调员，默认关闭，分别选用。维护者在 **Codex 外的本机终端**、已绑定的主 checkout 下执行。配置位于 `~/.workmux-callback/`，按仓库路径和绑定隔离。启用会替换该仓库的旧设置，只适用于此后新派发的任务。禁用、换绑或重新启用都会使原授权失效。业务仓库无需增加 hooks。
 
 ```sh
 workmux-callback worker enable --auto-review --auto-cleanup --delay 60
@@ -201,7 +262,9 @@ workmux-callback worker disable
 ```
 
 - `--auto-review` 仅在报告待复核时向原协调员排入一次独立的只读复核请求。请求内的 `--request` 绑定派发轮次，消费时重新检查授权。原有只读通知仍只查状态。复核不代替 `verify`，没有提交、推送、审批或发布权限。输出中的报告和测试说明都要独立核实，缺证据时停在待复核，说明缺口。
-- `--auto-cleanup` 使用正式监听器，从成功 `verify` 起等待指定秒数，默认 60，范围 1 至 86400。监听器重启会继续按原截止时间核对。手动清理可提前执行。只回收专属 Codex 窗格，保留同页其他窗格、主 checkout、工作树、分支、提交和任务结果。
+- `--auto-cleanup` 使用正式监听器，从成功 `verify` 起等待指定秒数，默认 60，范围 1 至 86400。监听器重启会继续按原截止时间核对。手动清理可提前执行。仅核对通过的后台空闲 Codex 专属窗格可回收，保留同页其他窗格、主 checkout、工作树、分支、提交和任务结果。
+
+agy、dst 原生界面和一次性执行器的窗格都保留。完成后 `resource.reason` 分别为 `interactive` 和 `headless-runner`，接管等已有记录优先。不要为清理旧任务代改本机策略。
 
 以下命令均接受本地名称或 GitHub 任务 UUID。接管和手动清理只在本机维护者终端执行。
 
@@ -360,7 +423,7 @@ Issue 标题或正文、PR head 等发生变化后，原编号对应的任务 UU
 
 ### GitHub 任务派发
 
-协调员在 `github take TASK` 后使用 `github dispatch TASK --session "$SID" --brief '核对问题并提供证据'`。只读提醒和批次号没有此权限。PR 审核与 Issue 分析默认只读，只在可信主目录做静态核对，禁止执行外部代码。外部 PR 不检出，不加载其配置。若需执行外部代码，须另有无凭据、无生产连接的隔离环境，条件不足就报告受阻。
+GitHub 派发仅支持绑定的 Codex 协调员和 Codex Worker，不传 `--agent`、执行模式、模型或等级。协调员在 `github take TASK` 后使用 `github dispatch TASK --session "$SID" --brief '核对问题并提供证据'`。只读提醒和批次号没有此权限。PR 审核与 Issue 分析默认只读，只在可信主目录做静态核对，禁止执行外部代码。外部 PR 不检出，不加载其配置。若需执行外部代码，须另有无凭据、无生产连接的隔离环境，条件不足就报告受阻。
 
 只有维护者批准的 Issue 实施任务和显式 `--fix` 且符合本人分支策略的 PR 可使用开发工作树。已有 `github workspace` 工作树须干净且基线相符。该命令仍可单独用于无界面准备，不代表已派发。
 

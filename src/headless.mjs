@@ -136,7 +136,7 @@ function fields(value, ...keys) {
   return record(value) && Object.keys(value).every((key) => keys.includes(key));
 }
 
-function parseEvent(line) {
+export function parseEvent(line) {
   // JSON.parse keeps only the last duplicate. Count member separators outside
   // strings and compare with the surviving keys, including nested controls.
   try {

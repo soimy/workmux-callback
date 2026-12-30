@@ -5,7 +5,9 @@ import { stateOf } from "./prompt.mjs";
 import { bindingID, read, save, worker, workerDecision, workerPolicy } from "./worker-state.mjs";
 import { cleanup, takenOver } from "./worker-cleanup.mjs";
 import { digest } from "./local-policy.mjs";
-import { outcome, receipt, registration, runnerRecord, runnerReport } from "./worker-receipt.mjs";
+import {
+  nativeReceipt, nativeReport, outcome, receipt, registration, runnerRecord, runnerReport,
+} from "./worker-receipt.mjs";
 import { worktree } from "./workspace.mjs";
 import { diagnose, failure, safeFailure } from "./worker-failure.mjs";
 import { rexSession, windowBlocks, workerWindow } from "./worker-label.mjs";
@@ -69,6 +71,20 @@ export function ordinaryPane(session, tasks) {
 }
 
 function inspect(t, agents, progress) {
+  if (t.interactive) {
+    if (takenOver(t)) return { stage: "retained", failure: failure("inactive") };
+    if (!t.pane) return { stage: "registration" };
+    const { accepted, proof, state, message } = nativeReceipt(t, progress);
+    progress.window = t.window;
+    progress.pane = t.pane;
+    progress.accepted = accepted;
+    if (message !== undefined) {
+      progress.proof = proof;
+      return completed(nativeReport(message));
+    }
+    if (state === "done") return { stage: "result", failure: failure("missing-completion") };
+    return { state: "running", stage: "working" };
+  }
   if (t.agent && t.agent !== "codex") {
     const runner = runnerRecord(t, progress.accepted);
     if (!runner) return { stage: "registration", failure: failure("runner-unconfirmed") };
@@ -165,12 +181,13 @@ function observeCurrent(t, agents, thread, advisor) {
   }
   const key = t.id + ".progress";
   const p = read(key) ?? { attempt: t.attempt };
-  if (t.attempt !== p.attempt || p.report) return;
+  if (t.attempt !== p.attempt || p.report || (t.interactive && p.failure?.code === "turn-changed")) return;
   let next;
   try {
     next = inspect(t, agents, p);
   } catch (error) {
     next = { stage: "inspection", failure: diagnose(error) };
+    if (t.interactive && next.failure.code === "turn-changed") next.stage = "receipt";
   }
   const now = Date.now();
   if (p.stage !== next.stage) p.since = now;

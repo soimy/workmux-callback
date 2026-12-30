@@ -398,7 +398,7 @@ export function watchAgents(session, thread, { dry, autoChoose, include = [] }) 
     }, 300);
   }
   refresh(true);
-  if (!dry) save("worker-listener", { session, pid: process.pid, labels: labelVersion });
+  if (!dry) save("worker-listener", { session, pid: process.pid, labels: labelVersion, interactive: 1 });
   let previous;
   setInterval(() => {
     if (Date.now() >= refreshDue) schedule();

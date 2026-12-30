@@ -14,7 +14,10 @@ import { codexHome } from "./tickets.mjs";
 import { state, uuid } from "./runtime.mjs";
 import { digest } from "./local-policy.mjs";
 import { read } from "./worker-state.mjs";
-import { validSession } from "./headless.mjs";
+import { rexSession, workerWindow } from "./worker-label.mjs";
+import { dstReceipt } from "./dst-interactive.mjs";
+import { parseEvent, validSession } from "./headless.mjs";
+import { agyReceipt } from "./agy-interactive.mjs";
 import { sensitive } from "./prompt.mjs";
 import { reviewCommits, storedReviewCommits } from "./github-store.mjs";
 import { failure, safeFailure, WorkerFailure } from "./worker-failure.mjs";
@@ -218,18 +221,29 @@ export function parseReport(message, checked) {
   return validateReport(message, checked, []);
 }
 
-function validateReport(message, checked, commits) {
+export function nativeReceipt(t, progress) {
+  if (!t.interactive || !t.window || workerWindow(t, rexSession(t.session)) !== t.window)
+    throw new WorkerFailure("receipt-mismatch");
+  return t.agent === "agy" ? agyReceipt(t, progress.accepted) : dstReceipt(t, progress);
+}
+
+export function nativeReport(message) {
+  return validateReport(message, undefined, [], true);
+}
+
+function validateReport(message, checked, commits, exact = false) {
   if (typeof message !== "string") return rejected("invalid-json");
   let value;
   try {
-    value = JSON.parse(message);
+    value = exact ? parseEvent(message) : JSON.parse(message);
   } catch {
     return rejected("invalid-json");
   }
   const { result, tests, passed } = value ?? {};
   if (
     typeof passed !== "boolean" ||
-    ![result, tests].every((v) => typeof v === "string" && v.trim())
+    ![result, tests].every((v) => typeof v === "string" && v.trim()) ||
+    (exact && (Object.keys(value).length !== 3 || !result.isWellFormed() || !tests.isWellFormed()))
   )
     return rejected("invalid-fields");
   for (const field of [result, tests]) {
@@ -297,7 +311,12 @@ function matchesEvidence(t, p) {
       p.failure || p.report?.passed !== true || !a)
     return false;
   let report;
-  if (t.agent && t.agent !== "codex") {
+  if (t.interactive) {
+    if (t.pane !== p.pane || t.window !== p.window) return false;
+    const turn = nativeReceipt(t, p);
+    if (turn.proof !== p.proof || turn.message === undefined) return false;
+    report = nativeReport(turn.message);
+  } else if (t.agent && t.agent !== "codex") {
     const r = runnerRecord(t, a);
     if (!r?.id || r.failed || r.failure || !r.report) return false;
     if (t.edit && p.proof !== digest(r)) return false;
