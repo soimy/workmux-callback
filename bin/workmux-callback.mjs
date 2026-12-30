@@ -33,6 +33,7 @@ const help = `workmux-callback · Workmux → Rex → Codex / agy / dst
   collect BATCH
   advise TICKET 'ADVICE' [--choose N]
   worker dispatch NAME --session NAME|ID --brief TEXT [--agent codex|agy|dst] [--read-only]
+  worker dispatch NAME --session NAME|ID --brief TEXT --agent agy|dst --edit FILE --test-file FILE
   worker status|cancel TASK
   worker review NAME [--commit SHA]
   worker verify NAME --checks TEXT [--commit SHA]
@@ -61,8 +62,8 @@ Only bind/rebind default to CODEX_THREAD_ID. Stop the listener before changing t
 start/watch always use the saved coordinator. --thread only checks the binding.
 Codex uses queue --resume. agy/dst require explicit, idle IDs and only return advice.
 Use --include to monitor additional agents. Auto-choice and GitHub require Codex.
-agy/dst Workers require --read-only. With a headless coordinator pass --thread ID
-to local worker commands at a maintainer terminal.
+agy/dst Workers require --read-only or a Codex coordinator and an explicit edit/test pair.
+With a headless coordinator pass --thread ID to local worker commands at a maintainer terminal.
 Worker dispatch requires the bound coordinator and live watch. Reuse the same task ID to inspect.
 Only running or pending-review confirms receipt. Verify separately after independent checks.
 Worker automation is off by default. Local maintainers can opt in for new attempts.
@@ -146,6 +147,8 @@ async function main() {
       checks: { type: "string" },
       fix: { type: "boolean" },
       "read-only": { type: "boolean" },
+      edit: { type: "string" },
+      "test-file": { type: "string" },
       commit: { type: "string" },
       "ignore-bots": { type: "boolean" },
       deliver: { type: "boolean" },
@@ -156,7 +159,7 @@ async function main() {
   if (command === "worker") {
     const [action, id] = args;
     const allowed = {
-      dispatch: ["session", "brief", "read-only", "agent"],
+      dispatch: ["session", "brief", "read-only", "agent", "edit", "test-file"],
       enable: ["auto-review", "auto-cleanup", "delay"],
       disable: [],
       policy: [],

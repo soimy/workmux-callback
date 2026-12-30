@@ -1,9 +1,12 @@
+import { isDeepStrictEqual } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
+import { developmentBase, develop } from "./development.mjs";
+import { takenOver } from "./worker-cleanup.mjs";
 import { headless } from "./headless.mjs";
 import { runnerPresent } from "./rex.mjs";
-import { log, useRepository } from "./runtime.mjs";
+import { log, useRepository, uuid } from "./runtime.mjs";
 import { checkInbox, requireCoordinator } from "./tickets.mjs";
-import { bindingID, read, save, worker } from "./worker-state.mjs";
+import { bindingID, local, read, save, worker } from "./worker-state.mjs";
 import { hash, parseReport } from "./worker-receipt.mjs";
 
 // Rex returns the window identity to dispatch, not to the child. Wait for its reservation.
@@ -19,9 +22,10 @@ async function runWorker(id, attempt, message) {
   if (
     !task?.pane ||
     task.attempt !== attempt ||
-    task.sandbox !== "read-only" ||
+    (task.edit
+      ? task.sandbox !== "workspace-write" || !uuid.test(task.thread) || !local.test(task.id)
+      : task.sandbox !== "read-only" || task.workspace.path !== process.cwd()) ||
     !["agy", "dst"].includes(task.agent) ||
-    task.workspace.path !== process.cwd() ||
     task.promptHash !== hash(message) ||
     task.binding !== bindingID() ||
     read(id + ".decision") ||
@@ -47,15 +51,45 @@ async function runWorker(id, attempt, message) {
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"])
     process.once(signal, () => controller.abort());
   try {
+    const { signal } = controller;
+    function active() {
+      requireCoordinator(task.thread);
+      if (
+        signal.aborted ||
+        !runnerPresent(task, process.pid) ||
+        !isDeepStrictEqual(worker(id), task) ||
+        task.binding !== bindingID() ||
+        read(id + ".decision") ||
+        takenOver(task)
+      )
+        throw new Error();
+    }
+    if (task.edit) {
+      active();
+      developmentBase(task);
+    }
     const answer = await headless(task.agent, message, {
-      signal: controller.signal,
+      cwd: task.workspace.path,
+      signal,
       accepted(session) {
         record.id = session;
         update();
-        log("Read-only Worker running.");
+        log("Worker running.");
       },
     });
-    record.report = parseReport(answer);
+    if (task.edit) {
+      const proposal = JSON.parse(answer);
+      const { result, passed } = proposal;
+      const tests = "node --test " + task.testFile;
+      record.report = parseReport(JSON.stringify({ result, passed, tests }));
+      if (record.report.passed) {
+        record.check = await develop(task, proposal, active, signal);
+        record.report = parseReport(
+          JSON.stringify({ result, passed, tests: tests + " (exit " + record.check.exit + ")" }),
+          record.check.exit === 0,
+        );
+      }
+    } else record.report = parseReport(answer);
     update();
     log(record.report.passed ? "Worker ended. Independent review required." : "Worker blocked.");
   } catch {

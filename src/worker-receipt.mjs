@@ -12,6 +12,7 @@ import { pathToFileURL } from "node:url";
 import { join } from "node:path";
 import { codexHome } from "./tickets.mjs";
 import { state, uuid } from "./runtime.mjs";
+import { digest } from "./local-policy.mjs";
 import { read } from "./worker-state.mjs";
 import { validSession } from "./headless.mjs";
 import { sensitive } from "./prompt.mjs";
@@ -170,8 +171,9 @@ export function runnerRecord(t, accepted) {
     r &&
     t.pane &&
     t.window &&
-    t.sandbox === "read-only" &&
-    t.workspace.path === process.cwd() &&
+    (t.edit
+      ? t.sandbox === "workspace-write" && t.workspace.name === "wm-" + t.id
+      : t.sandbox === "read-only" && t.workspace.path === process.cwd()) &&
     r.attempt === t.attempt &&
     r.agent === t.agent &&
     r.promptHash === t.promptHash &&
@@ -185,6 +187,11 @@ export function runnerRecord(t, accepted) {
     return r;
 }
 
+export function runnerReport(t, r) {
+  const checked = t.edit ? r.check?.exit === 0 && /^[a-f0-9]{64}$/.test(r.check.hash) : undefined;
+  return parseReport(JSON.stringify(r.report), checked);
+}
+
 export function evidence(t, p) {
   const a = p?.accepted;
   if (p?.attempt !== t.attempt || p.state !== "pending-review" || p.report?.passed !== true || !a)
@@ -193,7 +200,8 @@ export function evidence(t, p) {
   if (t.agent && t.agent !== "codex") {
     const r = runnerRecord(t, a);
     if (!r?.id || r.failed || !r.report) return false;
-    report = parseReport(JSON.stringify(r.report));
+    if (t.edit && p.proof !== digest(r)) return false;
+    report = runnerReport(t, r);
   } else {
     if (!uuid.test(a.id) || !uuid.test(a.turn)) return false;
     const file = rollout(t, a.id);
