@@ -1,3 +1,4 @@
+import { checkStep } from "./worker-inbox.mjs";
 import { isDeepStrictEqual } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { developmentBase, develop } from "./development.mjs";
@@ -71,6 +72,7 @@ async function runWorker(id, attempt, message) {
   try {
     const { signal } = controller;
     function active() {
+      if (task.plan) checkStep(task);
       requireCoordinator(task.thread);
       if (
         signal.aborted ||
@@ -86,6 +88,7 @@ async function runWorker(id, attempt, message) {
       active();
       developmentBase(task);
     }
+    if (task.plan) checkStep(task);
     const answer = await headless(task.agent, message, {
       cwd: task.workspace.path,
       signal,

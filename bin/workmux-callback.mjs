@@ -32,14 +32,17 @@ const help = `workmux-callback · Workmux → Rex → Codex / agy / dst
   watch  --session NAME|ID [--thread ID] [--include agy,dst] [--auto-choose] [--dry-run]
   collect BATCH
   advise TICKET 'ADVICE' [--choose N]
-  worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] --interactive --agent agy --read-only --model gemini-4-neon-high [--effort high]
-  worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] [--agent codex] [--read-only]
-  worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] --headless --agent agy|dst --read-only
-  worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] --interactive --agent dst --read-only
+  worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] [--plan NAME] --interactive --agent agy --read-only --model gemini-4-neon-high [--effort high]
+  worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] [--plan NAME] [--agent codex] [--read-only]
+  worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] [--plan NAME] --headless --agent agy|dst --read-only
+  worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] [--plan NAME] --interactive --agent dst --read-only
       [--model deepseek-flash|deepseek-v4-pro] [--effort off|low|high|max]
-  worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] --headless --agent agy|dst --edit FILE --test-file FILE
-  worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] --interactive --agent agy|dst
+  worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] [--plan NAME] --headless --agent agy|dst --edit FILE --test-file FILE
+  worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] [--plan NAME] --interactive --agent agy|dst
       --edit FILE [--edit FILE ...] --test-file test/NAME.test.mjs [--model MODEL] [--effort LEVEL]
+  worker plan NAME --steps LIST --minutes N --parallel N
+  worker pending NAME
+  worker collect|ack BATCH
   worker apply NAME
   worker status|cancel TASK
   worker review NAME [--commit SHA]
@@ -81,6 +84,8 @@ TITLE is a local display hint (1–28 Han characters, ASCII letters, digits, spa
 Omit external text, secrets and GitHub numbers. Retries keep the original label.
 Legacy listeners use Worker-UUID. Use id for all operations, never label.
 Only running, pending-apply or pending-review confirms receipt. Verify separately after independent checks.
+A local plan groups notifications. Use --steps build,docs,check:build+docs with earlier dependencies.
+Use --plan NAME on each local dispatch. No automatic execution, review approval or publishing.
 Worker automation is off by default. Local maintainers can opt in for new attempts.
 Review is read-only. Cleanup waits 60 seconds by default and preserves all worktrees.
 GitHub polling is read-only. Sending alerts requires github route and --deliver.
@@ -164,6 +169,7 @@ async function main() {
       minutes: { type: "string" },
       parallel: { type: "string" },
       plan: { type: "string" },
+      steps: { type: "string" },
       result: { type: "string" },
       review: { type: "string" },
       brief: { type: "string" },
@@ -184,8 +190,12 @@ async function main() {
   if (command === "worker") {
     const [action, id] = args;
     const allowed = {
-      dispatch: ["session", "brief", "title", "read-only", "agent", "edit", "test-file", "interactive", "headless", "model", "effort"],
+      dispatch: ["plan", "session", "brief", "title", "read-only", "agent", "edit", "test-file", "interactive", "headless", "model", "effort"],
       enable: ["auto-review", "auto-cleanup", "delay"],
+      plan: ["steps", "minutes", "parallel"],
+      pending: [],
+      collect: [],
+      ack: [],
       disable: [],
       policy: [],
       keep: [],
@@ -202,13 +212,13 @@ async function main() {
       Object.keys(v).some(
         (key) =>
           key !== "repo" &&
-          !(key === "thread" && !["policy", "enable", "disable"].includes(action)) &&
+          !(key === "thread" && !["policy", "enable", "disable", "plan", "pending", "collect", "ack"].includes(action)) &&
           !allowed[action].includes(key),
       )
     )
       throw new Error(help);
     if (
-      ["agent", "model", "effort", "session", "test-file", "thread", "brief"].some(
+      ["agent", "model", "effort", "session", "test-file", "thread", "brief", "plan", "steps", "minutes", "parallel"].some(
         (key) => tokens.filter((token) => token.kind === "option" && token.name === key).length > 1,
       )
     )

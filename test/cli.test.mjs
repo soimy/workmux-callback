@@ -31,7 +31,12 @@ const runtime = pathToFileURL(resolve(import.meta.dirname, "../src/runtime.mjs")
 // Run commands in a disposable home. No network, notifications or live agent sessions.
 function project(t) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "callback-test-")));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  // Test hooks run in registration order. Stop writers before removing their HOME.
+  const watchers = [];
+  t.after(async () => {
+    await Promise.all(watchers.map(stop => stop()));
+    rmSync(home, { recursive: true, force: true });
+  });
   const cwd = join(home, "test project");
   mkdirSync(cwd);
   const env = {
@@ -46,7 +51,7 @@ function project(t) {
   const run = (...args) => execFileSync(process.execPath, args, options);
   const evaluate = (code) => run("--input-type=module", "-e", code);
   git("init", "-q", "-b", "main");
-  return { home, cwd, env, options, run, git, evaluate };
+  return { home, cwd, env, options, run, git, evaluate, watchers };
 }
 
 test("installation and removal only affect the requested symlinks", (t) => {
@@ -357,7 +362,7 @@ function callbackProject(t) {
       if (watcher.exitCode === null && !watcher.signalCode) watcher.kill();
       await exited;
     };
-    t.after(stop);
+    fixture.watchers.push(stop);
     watcher.stderr.on("data", (data) => {
       logs += data;
     });
@@ -660,6 +665,26 @@ function workerProject(t) {
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,475);
       }
     };
+    const readFile=fs.readFileSync;
+    fs.readFileSync=(path,...args)=>{
+      const result=readFile(path,...args);
+      if (process.argv[3]==="collect" && String(path).endsWith("audit.runner") && config().cancelDuringCollect) {
+        const base=join(root,".local/workmux-callback/draft-docs.");
+        const task=JSON.parse(readFile(base+"worker"));
+        if (!fs.existsSync(base+"decision"))
+          fs.writeFileSync(base+"decision",json({attempt:task.attempt,state:"cancelled"}),{flag:"wx",mode:0o600});
+      }
+      return result;
+    };
+    const rename=fs.renameSync;
+    fs.renameSync=(src,dest)=>{
+      rename(src,dest);
+      if (dest.endsWith("draft-docs.worker") && config().cancelAtWindow) {
+        const task=JSON.parse(fs.readFileSync(dest));
+        if(task.stage==="window" && !task.pane && !fs.existsSync(dest.replace(/worker$/, "decision")))
+          fs.writeFileSync(dest.replace(/worker$/, "decision"),json({attempt:task.attempt,state:"cancelled"}),{flag:"wx",mode:0o600});
+      }
+    };
     let focused=false;
     const kill=process.kill;
     process.kill=(pid,signal)=>{
@@ -691,7 +716,7 @@ function workerProject(t) {
         return json({branch,worktree_path:path,post_create_hooks_run:0});
       }
       const folder=join(root,".local/workmux-callback");
-      const file=join(folder,"draft-docs.worker");
+      const file=join(folder,(f.workerId??"draft-docs")+".worker");
       const t=fs.existsSync(file)?JSON.parse(fs.readFileSync(file)):null;
       const workdir=t?.workspace?.path;
       if(name==="workmux" && args[0]==="status"){
@@ -756,7 +781,7 @@ function workerProject(t) {
       }
       throw Error("unexpected program or pane operation "+name);
     };
-    cp.spawnSync=(name,args)=>{if(name!=="codex")throw Error(name); log("queue",args);return {status:0,stderr:""}};
+    cp.spawnSync=(name,args)=>{if(name!=="codex")throw Error(name); log("queue",args);return {status:0,stderr:config().queueFail?"failed to resume":""}};
     cp.spawn=(name,args,opts)=>{
       if (name==="/usr/bin/sandbox-exec") {
         log("tests",{args,cwd:opts.cwd,env:opts.env,timeout:opts.timeout});
@@ -799,7 +824,7 @@ function workerProject(t) {
       if (watcher.exitCode === null && !watcher.signalCode) watcher.kill();
       await exit;
     };
-    t.after(stop);
+    f.watchers.push(stop);
     let logs = "";
     watcher.stderr.on("data", (data) => {
       logs += data;
@@ -1462,7 +1487,7 @@ for (const agent of ["agy", "dst"]) {
     update(["working", "working"]);
     const child = spawn(process.execPath, args, options);
     const exit = once(child, "exit");
-    t.after(async () => {
+    f.watchers.push(async () => {
       child.kill();
       await exit;
     });
@@ -2084,3 +2109,277 @@ for (const [answer, code] of [
     });
   });
 }
+
+test("planned Worker events coalesce while busy and drop already verified deliveries", async (t) => {
+  const f = workerProject(t);
+  f.update({ headless: true, missing: true });
+  fakeAgent(f, "dst");
+  f.terminal("enable", "--auto-review");
+  await f.start();
+  const call = (...args) => JSON.parse(f.run(cli, "worker", ...args));
+  call("plan", "sprint", "--steps", "draft-docs,audit,deploy:draft-docs+audit", "--minutes", "20", "--parallel", "2");
+  const dispatch = (id) => call("dispatch", id, ...f.args, "--plan", "sprint", "--agent", "dst", "--headless", "--read-only");
+  for (const id of ["draft-docs", "audit"]) {
+    if (id === "audit") f.update({ pane: "block:" + randomUUID(), window: "window:" + randomUUID(), workerId: id });
+    dispatch(id);
+    await until(() => call("status", id).delivery === "queued");
+  }
+  assert.throws(() => dispatch("deploy"), /not ready/);
+  f.cmd("verify", "--checks", "Compared title");
+  assert.equal(f.lines("queue").length, 1);
+  const message = f.lines("queue")[0].at(-1);
+  const batch = message.match(/worker collect ([a-f0-9-]{36})/)[1];
+  assert.doesNotMatch(message, /draft-docs|audit|touch injected|Read guide/);
+  assert.throws(() => call("ack", batch), /Collect/);
+  const events = call("collect", batch);
+  assert.equal(events.length, 1);
+  const { attempt } = call("status", "audit");
+  assert.deepEqual(events, [{ plan: "sprint", id: "audit", attempt, state: "pending-review", request: attempt }]);
+  assert.deepEqual(call("collect", batch), []);
+  assert.deepEqual(call("ack", batch), { received: true });
+  assert.equal(call("pending", "sprint").steps[2].ready, false);
+  assert.equal(call("review", "audit", "--request", attempt).state, "pending-review");
+  call("verify", "audit", "--checks", "Read guide");
+  assert.equal(call("pending", "sprint").steps[2].ready, true);
+});
+
+async function plannedFixture(t, { automatic = false, queued = true, steps = "draft-docs,audit,extra" } = {}) {
+  const f = workerProject(t);
+  f.update({ headless: true, missing: true, queueFail: !queued });
+  fakeAgent(f, "dst");
+  if (automatic) f.terminal("enable", "--auto-review");
+  const stop = await f.start();
+  const call = (...args) => JSON.parse(f.run(cli, "worker", ...args));
+  call("plan", "sprint", "--steps", steps, "--minutes", "15", "--parallel", "2");
+  const dispatch = (id) => {
+    f.update({ workerId: id, window: "window:" + randomUUID(), pane: "block:" + randomUUID() });
+    return call("dispatch", id, ...f.args, "--plan", "sprint", "--agent", "dst", "--headless", "--read-only");
+  };
+  const wake = (n = 0) => f.lines("queue")[n].at(-1).match(/worker collect ([a-f0-9-]{36})/)[1];
+  const db = (sql) => f.evaluate(`const {DatabaseSync}=process.getBuiltinModule("node:sqlite");
+    const db=new DatabaseSync(".local/workmux-callback/worker-plans.sqlite");
+    db.exec(${JSON.stringify(sql)});db.close();`);
+  return { ...f, call, dispatch, stop, wake, db };
+}
+
+test("planned Worker notification-only batches survive restart, overlapping claims and a late delivery", async (t) => {
+  const f = await plannedFixture(t);
+  f.dispatch("draft-docs");
+  await until(() => f.progress().delivery === "queued");
+  const batch = f.wake();
+  await f.stop();
+  await f.start();
+  const claim = async () => {
+    const child = spawn(process.execPath, [cli, "worker", "collect", batch], f.options);
+    let output = "";
+    child.stdout.on("data", data => { output += data; });
+    assert.equal((await once(child, "close"))[0], 0);
+    return JSON.parse(output);
+  };
+  const events = (await Promise.all([claim(), claim()])).flat();
+  assert.equal(events.length, 1);
+  assert.equal(events[0].id, "draft-docs");
+  assert.equal(events[0].request, undefined);
+  assert.throws(() => f.cmd("review", "--request", events[0].attempt), /active Worker review/);
+  f.dispatch("audit");
+  await until(() => f.lines("queue").length === 2);
+  assert.throws(() => f.dispatch("extra"), /not ready/);
+  f.call("ack", batch);
+  f.call("ack", batch);
+  assert.deepEqual(f.call("collect", batch), []);
+  assert.equal(f.call("pending", "sprint").batches.length, 1);
+  assert.equal(f.call("collect", f.wake(1))[0].id, "audit");
+  assert.equal(f.lines("launches").length, 2);
+});
+
+test("planned Worker rejects wrong binding, reused IDs and expired dispatch before opening a tab", async (t) => {
+  const f = await plannedFixture(t);
+  const bad = ["plan", "bad", "--steps", "a", "--parallel", "1", "--minutes", "1"];
+  assert.throws(() => f.call(...bad, "--steps", "b"), /Duplicate/);
+  assert.throws(() => f.call(...bad, "--thread", f.env.CODEX_THREAD_ID));
+  assert.throws(() => f.call("pending", "unknown"), /Unknown/);
+  const thread = f.env.CODEX_THREAD_ID;
+  f.env.CODEX_THREAD_ID = randomUUID();
+  assert.throws(() => f.call("pending", "sprint"), /Wrong coordinator/);
+  f.env.CODEX_THREAD_ID = thread;
+  f.dispatch("draft-docs");
+  assert.throws(() => f.call("dispatch", "draft-docs", ...f.args, "--agent", "dst", "--headless", "--read-only"), /different parameters/);
+  f.db("UPDATE plans SET created=created-1000000");
+  assert.equal(f.call("pending", "sprint").active, false);
+  assert.throws(() => f.dispatch("audit"), /not ready/);
+  assert.equal(f.lines("launches").length, 1);
+});
+
+test("cancel, takeover and revocation invalidate queued Worker items without triggering review", async (t) => {
+  const f = await plannedFixture(t, { automatic: true });
+  f.dispatch("draft-docs");
+  f.dispatch("audit");
+  await until(() => f.call("status", "audit").delivery === "queued");
+  f.terminal("keep", "draft-docs");
+  f.call("cancel", "audit");
+  assert.deepEqual(f.call("collect", f.wake()), []);
+  assert.equal(f.call("pending", "sprint").batches.length, 0);
+  f.call("plan", "later", "--steps", "another", "--minutes", "5", "--parallel", "1");
+  f.update({ workerId: "another", window: "window:" + randomUUID(), pane: "block:" + randomUUID() });
+  f.call("dispatch", "another", ...f.args, "--agent", "dst", "--read-only", "--headless", "--plan", "later");
+  await until(() => f.lines("queue").length === 2);
+  f.terminal("disable");
+  f.terminal("enable", "--auto-review");
+  assert.deepEqual(f.call("collect", f.wake(1)), []);
+  assert.equal(f.call("pending", "later").active, false);
+  assert.equal(f.lines("closes").length, 0);
+});
+
+test("unconfirmed Worker batch never resends and reminds locally once after restart", async (t) => {
+  const f = await plannedFixture(t, { queued: false });
+  f.dispatch("draft-docs");
+  await until(() => f.progress().delivery === "unconfirmed");
+  assert.equal(f.lines("notifications").length, 1);
+  await f.stop();
+  f.db("UPDATE batches SET since=since-301000");
+  const stop = await f.start();
+  await until(() => f.lines("notifications").length === 2);
+  await stop();
+  await f.start();
+  f.dispatch("audit");
+  await until(() => f.call("status", "audit").delivery === "unconfirmed");
+  assert.equal(f.lines("notifications").length, 2);
+  assert.equal(f.lines("queue").length, 1);
+  assert.equal(f.call("collect", f.wake()).length, 2);
+});
+
+test("Worker plan rejects unsafe SQLite sidecars and an old listener", async (t) => {
+  const f = await plannedFixture(t);
+  const sidecar = join(f.inbox, "worker-plans.sqlite-journal");
+  symlinkSync(join(f.home, "config.json"), sidecar);
+  assert.throws(() => f.call("pending", "sprint"), /private Worker/);
+  rmSync(sidecar);
+  const marker = join(f.inbox, "worker-listener");
+  const { plans, ...old } = JSON.parse(readFileSync(marker));
+  assert.equal(plans, 1);
+  writeFileSync(marker, JSON.stringify(old));
+  assert.throws(() => f.dispatch("draft-docs"), /plan support/);
+  assert.equal(f.lines("launches").length, 0);
+});
+
+test("planned IDs cannot be reserved by another plan or dispatched outside that plan", async (t) => {
+  const f = await plannedFixture(t);
+  assert.throws(() => f.call("plan", "second", "--steps", "audit", "--minutes", "5", "--parallel", "1"), /reserved/);
+  assert.throws(() => f.call("dispatch", "draft-docs", ...f.args, "--agent", "dst", "--headless", "--read-only"), /reserved/);
+  assert.equal(f.lines("launches").length, 0);
+});
+
+test("planned batch isolates a replaced attempt and rechecks live receipts before returning a request", async (t) => {
+  const f = await plannedFixture(t, { automatic: true });
+  f.dispatch("draft-docs");
+  f.dispatch("audit");
+  await until(() => f.call("status", "audit").delivery === "queued");
+  await f.stop();
+  const file = join(f.inbox, "draft-docs.worker");
+  const old = JSON.parse(readFileSync(file));
+  writeFileSync(file, JSON.stringify({ ...old, attempt: randomUUID() }));
+  const [event] = f.call("collect", f.wake());
+  assert.equal(event.id, "audit");
+  assert.equal(event.request, event.attempt);
+  assert.equal(f.call("review", "audit", "--request", event.request).state, "pending-review");
+  assert.throws(() => f.call("verify", "audit", "--checks", "Checked guide"), /mismatch/);
+  assert.throws(() => f.call("pending", "sprint"), /mismatch/);
+  writeFileSync(file, JSON.stringify(old));
+  assert.equal(f.lines("queue").length, 1);
+});
+
+test("planned batch provides only status if a completed dependency was retained", async (t) => {
+  const f = await plannedFixture(t, { automatic: true, steps: "draft-docs,audit:draft-docs" });
+  f.dispatch("draft-docs");
+  await until(() => f.progress().delivery === "queued");
+  f.cmd("verify", "--checks", "Compared title");
+  f.dispatch("audit");
+  await until(() => f.call("status", "audit").delivery === "queued");
+  f.terminal("keep", "draft-docs");
+  const [event] = f.call("collect", f.wake());
+  assert.equal(event.id, "audit");
+  assert.equal(event.request, undefined);
+  assert.throws(() => f.call("review", "audit", "--request", event.attempt), /dependencies/);
+});
+
+test("expired Worker plan stops new reviews, verification and dispatch, preserving status and cancellation", async (t) => {
+  const f = await plannedFixture(t, { automatic: true });
+  const { attempt } = f.dispatch("draft-docs");
+  await until(() => f.progress().delivery === "queued");
+  f.db("UPDATE plans SET created=created-1000000");
+  assert.deepEqual(f.call("collect", f.wake()), []);
+  assert.throws(() => f.cmd("review", "--request", attempt), /Inactive/);
+  assert.throws(() => f.cmd("verify", "--checks", "Read docs"), /Inactive/);
+  assert.equal(f.status().state, "pending-review");
+  assert.equal(f.cmd("cancel").state, "cancelled");
+});
+
+test("planned Worker stops at the final window boundary if cancelled", async (t) => {
+  const f = await plannedFixture(t);
+  f.update({ cancelAtWindow: true });
+  assert.throws(() => f.dispatch("draft-docs"), /blocked at window/);
+  assert.equal(f.lines("launches").length, 0);
+  assert.equal(f.status().state, "cancelled");
+});
+
+test("planned batch recovers an interrupted final event without repeating an uncertain wake", async (t) => {
+  const f = await plannedFixture(t);
+  f.dispatch("draft-docs");
+  await until(() => f.progress().delivery === "queued");
+  await f.stop();
+  const base = join(f.inbox, "draft-docs.");
+  const task = JSON.parse(readFileSync(base + "worker"));
+  const p = f.progress();
+  // Simulate interruption after saving the terminal receipt but before SQL reservation.
+  writeFileSync(base + "worker", JSON.stringify({ ...task, interactive: true }));
+  f.call("collect", f.wake());
+  writeFileSync(base + "progress", JSON.stringify({ ...p, state: "blocked", stage: "receipt",
+    failure: { stage: "receipt", code: "turn-changed" }, delivery: "sending", event: randomUUID() }));
+  const stop = await f.start();
+  await until(() => f.lines("queue").length === 2);
+  await stop();
+  writeFileSync(base + "progress", JSON.stringify({ ...f.progress(), delivery: "sending" }));
+  f.db("UPDATE batches SET delivery='sending' WHERE claimed IS NULL");
+  await f.start();
+  await until(() => f.progress().delivery === "unconfirmed");
+  assert.equal(f.lines("queue").length, 2);
+  assert.deepEqual(f.call("collect", f.wake(1)), [
+    { plan: "sprint", id: task.id, attempt: task.attempt, state: "blocked" },
+  ]);
+});
+
+test("planned Worker batch excludes a receipt changed between observation and collection", async (t) => {
+  const f = await plannedFixture(t, { automatic: true });
+  f.dispatch("draft-docs");
+  await until(() => f.progress().delivery === "queued");
+  const file = join(f.inbox, "draft-docs.runner");
+  const original = JSON.parse(readFileSync(file));
+  writeFileSync(file, JSON.stringify({ ...original, pid: 0 }));
+  assert.deepEqual(f.call("collect", f.wake()), []);
+  assert.equal(f.status().state, "pending-review");
+  assert.equal(f.lines("queue").length, 1);
+});
+
+test("planned batch rechecks earlier decisions after reading the last receipt", async (t) => {
+  const f = await plannedFixture(t, { automatic: true });
+  f.dispatch("draft-docs");
+  f.dispatch("audit");
+  await until(() => f.call("status", "audit").delivery === "queued");
+  f.update({ cancelDuringCollect: true });
+  const events = f.call("collect", f.wake());
+  assert.equal(f.status().state, "cancelled");
+  assert.deepEqual(events.map(event => event.id), ["audit"]);
+});
+
+test("a rejected first plan leaves ordinary local dispatch usable", async (t) => {
+  const f = workerProject(t);
+  f.update({ headless: true, missing: true });
+  fakeAgent(f, "dst");
+  await f.start();
+  assert.throws(() => f.run(cli, "worker", "plan", "bad", "--steps", "a:b,b",
+    "--minutes", "5", "--parallel", "1"), /earlier Worker plan/);
+  const task = f.dispatch("--agent", "dst", "--headless", "--read-only");
+  await until(() => f.progress().delivery === "queued");
+  assert.equal(task.plan, undefined);
+  assert.match(f.lines("queue")[0].at(-1), /worker status draft-docs/);
+});

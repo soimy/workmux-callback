@@ -263,12 +263,13 @@ test("explicit agy labels cannot hide credential-shaped IDs in permission notice
 
 const permission = { state: "blocked", kind: "permission", message: "Trust Folder PRIVATE" };
 
-async function dispatch(t, { effort = [], automatic = false, edit = false, waiting = false } = {}) {
+async function dispatch(t, { effort = [], automatic = false, edit = false, waiting = false, planned = false } = {}) {
   const f = project(t);
   if (automatic) f.terminal("enable", "--auto-review", "--auto-cleanup", "--delay", "1");
   const stop = await f.start();
   const { config, env, root, id, lines, state } = f;
-  const args = edit ? editFlags : flags;
+  if (planned) f.run("worker", "plan", "guide", "--steps", "audit", "--parallel", "1", "--minutes", "15");
+  const args = [...(edit ? editFlags : flags), ...(planned ? ["--plan", "guide"] : [])];
   const child = spawn(process.execPath, [cli, "worker", "dispatch", "audit", ...f.args, ...args, ...effort], f.opts);
   const exit = once(child, "close");
   let output = "";
@@ -460,6 +461,41 @@ test("native agy permission wait has one local reminder per phase, including aft
   assert.ok(!JSON.stringify([local, messages]).includes(f.config.path));
   assert.equal(f.lines("launches").length, 1);
   assert.deepEqual(f.lines("unexpected"), []);
+});
+
+test("planned agy timeout reminds locally even with an unclaimed wake and never requests review", async (t) => {
+  const f = await dispatch(t, { waiting: true, automatic: true, planned: true });
+  assert.equal(f.initial.plan, "guide");
+  assert.equal(f.initial.permissionWait.first, "sent");
+  const timeout = observe(f, false, f.initial.permissionWait.deadline);
+  assert.equal(timeout.failure.code, "permission-timeout");
+  assert.equal(timeout.permissionWait.timeout, "sent");
+  assert.equal(f.lines("notifications").length, 2);
+  assert.equal(f.lines("queue").length, 1);
+  const batch = f.lines("queue")[0].at(-1).match(/worker collect ([a-f0-9-]{36})/)[1];
+  assert.deepEqual(JSON.parse(f.run("worker", "collect", batch)), [
+    { plan: "guide", id: "audit", attempt: f.task.attempt, state: "blocked" },
+  ]);
+  assert.throws(() => f.cmd("review", "--request", f.task.attempt));
+  assert.equal(f.lines("launches").length, 1);
+});
+
+test("planned agy first receipt replaces a permission wait with a single verifiable event", async (t) => {
+  const f = await dispatch(t, { waiting: true, automatic: true, planned: true });
+  f.record(f.rows);
+  f.update({ noAgent: false, osc: {}, status: "done" });
+  const ready = observe(f);
+  assert.equal(ready.state, "pending-review");
+  assert.equal(ready.permissionWait, undefined);
+  assert.equal(f.lines("notifications").length, 1);
+  assert.equal(f.lines("queue").length, 1);
+  const batch = f.lines("queue")[0].at(-1).match(/worker collect ([a-f0-9-]{36})/)[1];
+  const items = JSON.parse(f.run("worker", "collect", batch));
+  assert.deepEqual(items, [
+    { plan: "guide", id: "audit", attempt: f.task.attempt, state: "pending-review", request: f.task.attempt },
+  ]);
+  assert.deepEqual(f.cmd("review", "--request", items[0].request).report, report);
+  assert.equal(f.lines("launches").length, 1);
 });
 
 test("native agy permission wait only resumes with the original verified turn and effective permissions", async (t) => {

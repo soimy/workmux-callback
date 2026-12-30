@@ -103,7 +103,7 @@ workmux-callback watch --session "$SID" --include agy,dst --dry-run
 workmux-callback start --session "$SID" --include agy,dst
 ```
 
-agy 依靠 Workmux 的 Antigravity hooks 和前台进程上报工作、结束状态，没有原生等待事件。dst 通过 dsh-tui 的 OSC 7501 上报结束、错误、问题、审批和认证，前台 PID 必须与事件所有者一致。缺少 Workmux 登记时按 Rex 会话和目录末级名称匹配 dst 工作树，名称由字母、数字或下划线开头，还可含点和连字符。两者仅通知状态，不抓取题面或代选。
+普通 agy 窗格依靠 Workmux 的 Antigravity hooks 和前台进程上报工作、结束状态，当前不接入原生权限等待事件。受管 agy Worker 另行核对[启动权限等待](#agy-启动权限等待)。dst 通过 dsh-tui 的 OSC 7501 上报结束、错误、问题、审批和认证，前台 PID 必须与事件所有者一致。缺少 Workmux 登记时按 Rex 会话和目录末级名称匹配 dst 工作树，名称由字母、数字或下划线开头，还可含点和连字符。两者仅通知状态，不抓取题面或代选。
 
 ### 派发 agy 和 dst 原生交互任务
 
@@ -131,7 +131,7 @@ workmux-callback worker dispatch audit-dst --session "$SID" --agent dst --intera
 
 用 `workmux-callback worker status audit-agy` 查询原任务。按 `id`、`label`、`workspace.name` 和 `workspace.path` 定位。首次核实后，`permissionWait.since` 和 `deadline` 给出起止时间戳，`elapsedMs` 给出已等时长，单位均为毫秒。启动等待暂定 **5 分钟**，沿用本地事件有效期，尚待真实启动耗时校准。派发命令返回受阻不会重置期限。
 
-- 首次等待和超时各尝试一次本机通知，包含任务名、Rex 标签、工作树名和等待秒数。本地新任务即使指定标题也会校验任务 ID，旧 ID 不符合显示规则时隐藏任务和工作树名。分阶段查看 `permissionWait.first` 和 `permissionWait.timeout`。发送前持久记录 `sending`，中断后结果不明，`failed` 表示调用失败，`sent` 只表示系统调用成功。重启不补发已尝试的通知。绑定 Codex 的 `delivery` 单独记录只读状态查询回调，不携带题面、标签或路径。建议模式的权限等待只发本机通知。
+- 首次等待和超时各尝试一次本机通知，包含任务名、Rex 标签、工作树名和等待秒数。本地新任务即使指定标题也会校验任务 ID，旧 ID 不符合显示规则时隐藏任务和工作树名。分阶段查看 `permissionWait.first` 和 `permissionWait.timeout`。发送前持久记录 `sending`，中断后结果不明，`failed` 表示调用失败，`sent` 只表示系统调用成功。重启不补发已尝试的通知。绑定 Codex 的 `delivery` 单独记录只读提醒的投递情况，不携带题面、标签或路径。加入[本地计划](#本地-worker-计划与批次)后，提醒会并入待领批次，本机通知仍按原时限发出。建议模式的权限等待只发本机通知。
 - 人工同意后，原轮次须在期限内核实 Rex 唯一标签、窗口、窗格、目录、原进程及启动时间（需要 `ps`）、Workmux 登记、有效权限、模型和完整首题。确认接收后结束计时。交互修改仍须等 `pending-apply`，单独核对后才能显式申请应用。
 - 拒绝后如进程退出、界面报错或归属无法核实，按 `init/permission-interrupted` 保留现场，不从屏幕文字推断拒绝。到期仍未核实接收时，监听器复查原进程和标签，按 `init/permission-timeout` 交还维护者。两者均为 `blocked`，`permissionWait.handedBack=true`，迟到的回执不能继续验收。维护者接管或取消跟踪也会停止后续提醒。不要重新开窗、自动重派或回写旧状态。
 
@@ -262,6 +262,29 @@ workmux-callback worker verify docs --thread "$ID" --checks '已逐项核实入�
 | `cancelled` | 本地已取消。不得复用该 ID 重启 |
 
 当前适配 Codex CLI 0.180.0 的本地会话记录和 Workmux 0.1.290 的 Agent 文件。需要可读的本地 JSONL。复核和回收要求能核实唯一的用户输入及本轮结束记录，文件超过 4 MiB 或新增输入时会保留现场。停用历史、工具升级、格式不符、超大记录或记录尚未写入时可能无法确认。首次启动超时后继续按原 ID 核对。监听器重启后会补查已接收的回合。投递结果查看 `delivery`，`sending` 长期未变、`unconfirmed` 或 `failed` 时人工核对原协调员，勿盲目重发。`--checks` 是协调员的独立检查记录。命令退出码无法证明检查覆盖够用，仍需审阅实际测试和交付物。
+
+### 本地 Worker 计划与批次
+
+仅适用于主 checkout 绑定的 Codex 协调员。先核对安装版本和正式监听器能力 `plans: 1`。默认仍逐项提醒。普通窗格、GitHub 任务和建议协调员保持原流程。
+
+```sh
+workmux-callback worker plan guide --steps draft,tests,check:draft+tests --minutes 60 --parallel 2
+workmux-callback worker dispatch draft --plan guide --session "$SID" --brief '核对并修正快速开始'
+workmux-callback worker dispatch tests --plan guide --session "$SID" --brief '检查测试覆盖' --read-only
+workmux-callback worker pending guide
+```
+
+- 计划名和步骤 ID 用 1 至 28 个小写字母、数字或连字符，首字符须为字母。避免敏感词、凭据格式和保留字。步骤共 1 至 32 项，逗号分隔，冒号后用 `+` 列举已在左边声明的前置步骤。上例中 `check` 要等 `draft` 和 `tests` 都验收完成。声明不分配工作树，不自动执行步骤，也不替审核者提供另一棵树的差异。
+- 步骤 ID 在同一绑定内独占，建计划后使用新 ID，禁止省略 `--plan` 绕过限制。计划名不可重用。一次指定时限 1 至 1440 分钟、并发 1 至 8 项。创建时开始计时，重启不会延长。待复核、接管、失败和取消均保守占位。只认原轮次已验收的 `completed`。依赖就绪后，协调员仍需明确派发下一项。
+- `worker pending NAME` 返回计划有效性、步骤状态、准入判断和当前绑定下所有未确认批次。状态来自本地记录，实际执行前还须核对 `worker status TASK` 与原始回执。相同参数重查不会开第二个标签。换绑、策略版本变化、过期或证据不明时停止继续原流程。单项仍可查状态或按既有约定取消。计划不会杀掉运行中的进程，也不能撤销已发生的操作。
+
+协调员等待时可以结束回合。同一绑定最多有一条待领的计划唤醒。消息仅包含固定说明和随机批次号。收到后在绑定主目录按以下顺序操作。
+
+1. 仅一次调用 `workmux-callback worker collect BATCH`。失效、失败或空数组就停止。领取会登记批次，不改任务验收结果。晚到的事件另批通知。
+2. 逐项核对 `id`、`attempt` 和 `worker status TASK`。只有返回匹配的 `request` 时才能按既有授权调用 `worker review TASK --request ATTEMPT` 只读复核。该项失败或已接管立即跳过。普通事件只报状态。提案、受阻和权限问题交人工，批次不授予应用、派发或发布权限。
+3. 简报后执行 `workmux-callback worker ack BATCH`。这只确认收到提醒，不能替代 `worker verify`。已领取的批次再次领取为空。确认前有新事件也能另批通知。
+
+投递未确认、明确失败或中断时保留原批次，不自动重投。查看 `pending` 下的 `batches`。未领取时用原批次核对，已领取但未确认时按原任务 ID 对账，不用重领恢复报告。未领或未确认达五分钟后，监听器在检查时各尝试一次本机提醒。状态文件只保存在私有目录，不要手改、清空 Codex 队列或删除原回执。
 
 ### Worker 标签与找回
 

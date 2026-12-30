@@ -1,26 +1,13 @@
-import { lstatSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { inbox, uuid } from "./runtime.mjs";
 import { validHead } from "./github-api.mjs";
-import { checkInbox } from "./tickets.mjs";
+import { checkDatabase } from "./private-db.mjs";
+export { atomic } from "./private-db.mjs";
 
 export const storePath = join(inbox, "github.sqlite");
 
 export function checkStore(create = false) {
-  const path = storePath;
-  checkInbox(create);
-  for (const suffix of ["", "-journal", "-wal", "-shm"]) {
-    const stat = lstatSync(path + suffix, { throwIfNoEntry: false });
-    if (!stat && !suffix) {
-      if (!create) throw new Error("No GitHub subscription.");
-      writeFileSync(path, "", { flag: "wx", mode: 0o600 });
-    }
-    if (
-      stat &&
-      (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1 || stat.mode & 0o077)
-    )
-      throw new Error("Expected a private GitHub state file.");
-  }
+  checkDatabase(storePath, create, "GitHub");
 }
 
 export function taskRecord(row) {
@@ -103,18 +90,6 @@ export function load(db, key) {
 export function save(db, key, value) {
   db.prepare("INSERT OR REPLACE INTO settings VALUES(?,?)").run(key, JSON.stringify(value));
 }
-export function atomic(db, fn) {
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const result = fn();
-    db.exec("COMMIT");
-    return result;
-  } catch (err) {
-    db.exec("ROLLBACK");
-    throw err;
-  }
-}
-
 export function subscription(db) {
   const sub = load(db, "subscription");
   if (!sub || sub.root !== process.cwd())

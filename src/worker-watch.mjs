@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { deliverEvent } from "./worker-inbox.mjs";
 import { readdirSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { cli, inbox, log, notify, queue, run, uuid } from "./runtime.mjs";
@@ -229,7 +231,12 @@ function observeCurrent(t, agents, thread, advisor) {
   }
   const key = t.id + ".progress";
   const p = read(key) ?? { attempt: t.attempt };
-  if (t.attempt !== p.attempt || (t.interactive && p.failure?.code === "turn-changed")) return;
+  if (t.attempt !== p.attempt) return;
+  if (t.plan && p.event && p.delivery === "sending") {
+    p.delivery = deliverEvent(t, p);
+    save(key, p);
+  }
+  if (t.interactive && p.failure?.code === "turn-changed") return;
   const previousWait = p.permissionWait;
   if (previousWait && (previousWait.endedAt || !activeWait(t))) return;
   if (p.report) {
@@ -270,6 +277,7 @@ function observeCurrent(t, agents, thread, advisor) {
     p.notified[p.stage] = stamp;
     if (!advisor && p.state === "pending-review" && workerPolicy(t)?.review && !takenOver(t))
       p.reviewRequested = true;
+    if (t.plan) p.event = randomUUID();
     p.delivery = "sending";
   }
   save(key, p);
@@ -279,6 +287,11 @@ function observeCurrent(t, agents, thread, advisor) {
     save(key, p);
   }
   if (!alert || (guard && !activeWait(t))) return due;
+  if (t.plan) {
+    p.delivery = deliverEvent(t, p);
+    save(key, p);
+    return due;
+  }
   const label = p.state === "pending-review" ? "本轮结束，待复核" :
     p.state === "pending-apply" ? "提案待人工核对" :
     wait?.endedAt ? "启动受阻，交还维护者" : "需要人工检查";
