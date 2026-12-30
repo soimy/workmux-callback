@@ -1,34 +1,20 @@
 import { waitForWorker } from "./workers.mjs";
 import { randomUUID } from "node:crypto";
-import { lstatSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { lstatSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
-import { checkInbox, coordinator, requireCoordinator } from "./tickets.mjs";
-import { cli, inbox, notify, queue, run, uuid } from "./runtime.mjs";
-import { active, atomic, load, save, subscription } from "./github-store.mjs";
+import { coordinator, requireCoordinator } from "./tickets.mjs";
+import { cli, notify, queue, run, uuid } from "./runtime.mjs";
+import { active, atomic, checkStore, load, save, storePath as path, subscription } from "./github-store.mjs";
 import { configure, policy } from "./github-policy.mjs";
 import { dispatch, observe, feedback, taskCommand, tasks } from "./github-tasks.mjs";
 import { eventFor, get, identity, positive, timestamp, validHead } from "./github-api.mjs";
 
 const day = 86400000;
 const print = (value) => process.stdout.write(JSON.stringify(value) + "\n");
-const path = join(inbox, "github.sqlite");
 
 function openStore(create, readOnly = false) {
-  checkInbox(create);
-  for (const suffix of ["", "-journal", "-wal", "-shm"]) {
-    const stat = lstatSync(path + suffix, { throwIfNoEntry: false });
-    if (!stat && !suffix) {
-      if (!create) throw new Error("No GitHub subscription.");
-      writeFileSync(path, "", { flag: "wx", mode: 0o600 });
-    }
-    if (
-      stat &&
-      (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1 || stat.mode & 0o077)
-    )
-      throw new Error("Expected a private GitHub state file.");
-  }
+  checkStore(create);
   const db = new DatabaseSync(path, { readOnly });
   if (readOnly) return db;
   db.exec(`

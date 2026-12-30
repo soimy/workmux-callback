@@ -21,6 +21,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { repositoryFacts, sharedFacts } from "../src/prompt.mjs";
+import { runnerReport } from "../src/worker-receipt.mjs";
 
 const install = resolve(import.meta.dirname, "../scripts/install.mjs");
 const cli = resolve(import.meta.dirname, "../bin/workmux-callback.mjs");
@@ -661,6 +662,7 @@ function workerProject(t) {
           log("launches",args);
           if(f.failure)throw Error("no window");
           if (f.headless) {
+            if (f.editBeforeStart) fs.writeFileSync(join(workdir,"value.mjs"),"human work");
             const [node,...command] = args.slice(args.indexOf("--")+1);
             const child=spawn(node,command,{stdio:"ignore"});
             fs.writeFileSync(join(home,"pid"), String(child.pid));
@@ -697,11 +699,18 @@ function workerProject(t) {
     cp.spawn=(name,args,opts)=>{
       if (name==="/usr/bin/sandbox-exec") {
         log("tests",{args,cwd:opts.cwd,env:opts.env,timeout:opts.timeout});
+        if (config().testFault==="launch") throw Error("PRIVATE test exception");
+        if (config().testFault==="signal")
+          return spawn(process.execPath,["-e","process.kill(process.pid, 'SIGTERM')"],opts);
+        if (config().testFault==="changed") fs.writeFileSync(join(opts.cwd,"value.mjs"),"export default 42; // changed");
         if (process.env.NATIVE_SANDBOX) return spawn(name,args,opts);
         // Nested macOS sandboxes are unavailable in some test hosts.
         return spawn(process.execPath,args.slice(args.indexOf(process.execPath)+1),opts);
       }
-      if(name==="agy"||name==="dsh")return spawn(name,args,opts);
+      if(name==="agy"||name==="dsh"){
+        if (config().engineMissing) return spawn(join(home,"absent"),args,opts);
+        return spawn(name,args,opts);
+      }
       if(name!=="rex"||!args.includes("do"))throw Error("unexpected spawn");
       const stdout=new PassThrough();
       setInterval(()=>stdout.write("wake\\n"),70);
@@ -741,7 +750,7 @@ function workerProject(t) {
     return stop;
   };
   const progress = () => JSON.parse(read(join(inbox, id + ".progress")) || "{}");
-  const record = ({ wrong, done, failed, badExit, wrongSandbox, extra, longOutput } = {}) => {
+  const record = ({ wrong, done, failed, badExit, wrongSandbox, extra, longOutput, answer } = {}) => {
     const task = JSON.parse(read(join(inbox, id + ".worker")));
     const dir = join(env.XDG_STATE_HOME, "workmux/agents");
     mkdirSync(dir, { recursive: true });
@@ -799,7 +808,7 @@ function workerProject(t) {
           payload: {
             type: "task_complete",
             turn_id: turn,
-            last_agent_message: JSON.stringify({
+            last_agent_message: answer ?? JSON.stringify({
               result: "Guide",
               tests: "Checked title",
               passed: !failed,
@@ -894,10 +903,12 @@ test("Worker pins the coordinator, requires fresh receipt and scope, recovers on
   record({ wrongSandbox: true });
   await delay(500);
   assert.equal(status().state, "blocked");
+  assert.deepEqual(status().failure, { stage: "receipt", code: "receipt-mismatch" });
   record();
   assert.equal((await exit)[0], 0);
   const task = JSON.parse(out);
   assert.equal(task.state, "running");
+  assert.equal(task.failure, undefined);
   assert.equal(dispatch().attempt, task.attempt);
   assert.equal(lines("launches").length, 1);
   assert.equal(lines("adds").length, 1);
@@ -917,6 +928,7 @@ test("Worker pins the coordinator, requires fresh receipt and scope, recovers on
   update({ question: false, status: "done" });
   await until(() => progress().stage === "result" && lines("queue").length === 4);
   assert.equal(progress().state, "blocked");
+  assert.deepEqual(progress().failure, { stage: "receipt", code: "missing-completion" });
   update({ moved: true });
   await stop();
   env.CODEX_THREAD_ID = original;
@@ -1020,6 +1032,9 @@ for (const failure of ["none", "failed", "badExit", "badReadOnly"])
       assert.equal(f.lines("adds").length, 0);
     } else {
       assert.equal(result.state, "blocked");
+      assert.deepEqual(result.failure, failure === "failed"
+        ? { stage: "report", code: "reported-failure" }
+        : { stage: "command", code: "command-failed" });
       assert.throws(() => f.cmd("review"), /active Worker review/);
       assert.throws(() => f.cmd("verify", "--checks", "Checked"), /evidence|successful/);
     }
@@ -1067,6 +1082,9 @@ function fakeAgent({ home, env }, agent) {
     fs.appendFileSync(process.env.HOME+"/runs", JSON.stringify({args,prompt,cwd})+"\\n");
     const send = row=>console.log(JSON.stringify(row));
     const answer = resume >= 0 ? "请回到终端核对。" : process.env.PROPOSAL || JSON.stringify({result:"Review",tests:"Read guide",passed:true});
+    if (fault==="json") { console.log("PRIVATE invalid"); process.exit(0); }
+    if (fault==="init") send({type:"PRIVATE"});
+    if (fault==="nothing") process.exit(0);
     if (agy) {
       send({event:"init",conversation_id:id,init:{cwd,permission_mode:fault==="unsafe"?"always-proceed":"request-review"}});
       const step = data=>send({event:"step_update",step_update:{conversation_id:id,state:"DONE",...data}});
@@ -1076,15 +1094,20 @@ function fakeAgent({ home, env }, agent) {
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,50);
       }
       if (fault==="tool") step({step_type:"tool",tool_name:"run_command",step_index:1});
+      if (fault==="read-error") step({step_type:"tool",tool_name:"view_file",step_index:1,tool_info:{error:"PRIVATE"}});
       send({event:"result",result:{conversation_id:id,status:"SUCCESS",response:answer}});
     } else {
       send({type:"session",sessionId:id,cwd:fault==="cwd"?"/":cwd});
+      if (fault==="no-start") process.exit(0);
       send({type:"status",phase:"turn_start"});
       if (resume < 0 || fault==="tool") {
         send({type:"tool_call",tool:fault==="bash"?"bash":"read",callId:"one"});
-        if (fault!=="missing") send({type:"tool_result",status:"completed",callId:"one",result:"[exit code: 1]"});
+        if (fault!=="missing") send({type:"tool_result",status:"completed",callId:"one",
+          truncated:fault==="truncated",error:fault==="read-error"?"PRIVATE":null,result:"PRIVATE [exit code: 1]"});
       }
-      send({type:"final",sessionId:id,reason:{kind:"completed"},text:answer});
+      if (fault==="mismatch") send({type:"tool_result",status:"completed",callId:"PRIVATE"});
+      if (fault==="error") send({type:"error",message:"PRIVATE"});
+      if (fault!=="no-final") send({type:"final",sessionId:id,reason:{kind:"completed"},text:answer});
     }
     if (fault==="exit") process.exitCode = 1;
   `,
@@ -1502,6 +1525,17 @@ test("development refuses implicit, conflicting, unsafe or linked paths", async 
     /workspace/,
   );
   assert.equal(f.lines("launches").length, 0);
+  assert.deepEqual(f.status().failure, { stage: "worker", code: "workspace-changed" });
+});
+
+test("a missing engine on PATH reports engine-launch without opening Rex", async (t) => {
+  const f = workerProject(t);
+  f.env.PATH = f.home + ":/usr/bin:/bin";
+  const stop = await f.start();
+  assert.throws(() => f.dispatch("--read-only", "--agent", "agy"), /window/);
+  assert.equal(f.lines("launches").length, 0);
+  await stop();
+  assert.deepEqual(f.status().failure, { stage: "engine", code: "engine-launch" });
 });
 
 test("development refuses a failed test despite a model success claim and preserves changes", async (t) => {
@@ -1519,6 +1553,7 @@ test("development refuses a failed test despite a model success claim and preser
   const result = f.status();
   assert.equal(result.state, "blocked");
   assert.equal(result.report.checked, false);
+  assert.deepEqual(result.failure, { stage: "test", code: "test-failed" });
   assert.match(result.report.tests, /exit 1/);
   assert.equal(readFileSync(join(workspace.path, "value.mjs"), "utf8"), "export default 43;\n");
   assert.throws(() => f.cmd("verify", "--checks", "Manual"), /evidence/);
@@ -1543,6 +1578,10 @@ for (const action of ["cancel", "keep", "dirty", "late edit", "ambiguous"]) {
     if (action === "dirty") writeFileSync(file, "human work");
     writeFileSync(join(f.home, "release"), "");
     await until(() => JSON.parse(readFileSync(join(f.inbox, "draft-docs.runner"))).failed);
+    if (action === "ambiguous") {
+      await until(() => f.progress().stage === "failed");
+      assert.deepEqual(f.status().failure, { stage: "replacement", code: "replacement-not-unique" });
+    }
     assert.equal(
       readFileSync(file, "utf8"),
       action === "dirty" || action === "late edit" ? "human work" : "export default 41;\n",
@@ -1563,3 +1602,180 @@ test("development rechecks takeover during commit verification", async (t) => {
   assert.equal(f.status().state, "pending-review");
   assert.equal(f.status().resource.reason, "takeover");
 });
+
+// Failures may arrive on either side of the dispatch response.
+async function blockedWorker(f, ...flags) {
+  const child = spawnSync(
+    process.execPath, [cli, "worker", "dispatch", "draft-docs", ...f.args, ...flags], f.options,
+  );
+  assert.doesNotMatch(child.stdout + child.stderr, /PRIVATE/);
+  const first = JSON.parse(child.stdout);
+  assert.ok(["blocked", "running"].includes(first.state));
+  assert.equal(child.status, first.state === "blocked" ? 1 : 0);
+  await until(() => f.progress().delivery === "queued");
+  const result = f.status();
+  assert.equal(result.state, "blocked");
+  assert.equal(result.resource.state, "retained");
+  assert.equal(result.delivery, "queued");
+  assert.equal(f.lines("queue").length, 1);
+  assert.doesNotMatch(JSON.stringify([result, f.progress(), f.lines("queue")]), /PRIVATE/);
+  assert.throws(() => f.cmd("review"), /active Worker review/);
+  assert.throws(() => f.cmd("verify", "--checks", "Checked"), /evidence/);
+  return result;
+}
+
+test("replaying legacy failed reports never invents a diagnostic", () => {
+  for (const report of [
+    { result: "No proposal", tests: "No test", passed: false },
+    { passed: false },
+  ]) {
+    for (const t of [{}, { edit: "value.mjs" }]) {
+      const result = runnerReport(t, { report });
+      assert.equal(result.passed, false);
+      assert.equal(result.failure, undefined);
+    }
+  }
+});
+
+for (const [agent, fault, stage, code] of [
+  ["agy", "absent", "engine", "engine-launch"],
+  ["dst", "nothing", "init", "missing-init"],
+  ["dst", "no-start", "protocol", "missing-start"],
+  ["dst", "error", "protocol", "event-error"],
+  ["dst", "mismatch", "tool", "tool-mismatch"],
+  ["agy", "unsafe", "init", "unsafe-mode"],
+  ["dst", "cwd", "init", "wrong-directory"],
+  ["agy", "init", "init", "invalid-init"],
+  ["dst", "json", "protocol", "event-invalid"],
+  ["agy", "read-error", "tool", "tool-failed"],
+  ["dst", "read-error", "tool", "tool-failed"],
+  ["dst", "bash", "tool", "tool-denied"],
+  ["agy", "tool", "tool", "tool-denied"],
+  ["dst", "missing", "tool", "tool-incomplete"],
+  ["dst", "truncated", "protocol", "event-truncated"],
+  ["dst", "no-final", "protocol", "missing-final"],
+  ["agy", "exit", "engine", "engine-exit"],
+  ["dst", "bad-report", "report", "invalid-json"],
+]) {
+  test("safe failure for " + agent + " " + fault, async (t) => {
+    const f = workerProject(t);
+    f.update({ headless: true, missing: true });
+    fakeAgent(f, agent);
+    f.env.FAULT = fault;
+    if (fault === "absent") f.update({ engineMissing: true });
+    if (fault === "bad-report") f.env.PROPOSAL = "PRIVATE invalid answer";
+    const stop = await f.start();
+    const result = await blockedWorker(f, "--read-only", "--agent", agent);
+    assert.deepEqual(result.failure, { stage, code });
+    const runner = readFileSync(join(f.inbox, "draft-docs.runner"), "utf8");
+    assert.doesNotMatch(runner, /PRIVATE|step_update|tool_info|callId|stack/);
+    if (fault === "unsafe") {
+      const path = join(f.inbox, "draft-docs.runner");
+      const old = JSON.parse(runner);
+      delete old.failure;
+      writeFileSync(path, JSON.stringify(old));
+      await until(() => !f.progress().failure);
+      assert.equal(f.status().state, "blocked");
+      writeFileSync(path, JSON.stringify({ ...old, failure: { stage, code, raw: "PRIVATE" } }));
+      await until(() => f.progress().failure);
+      assert.deepEqual(f.progress().failure, { stage, code });
+      writeFileSync(path, JSON.stringify({ ...old, failure: { stage, code: "PRIVATE" } }));
+      await until(() => f.progress().failure?.code === "unconfirmed");
+      assert.deepEqual(f.status().failure, { stage: "worker", code: "unconfirmed" });
+      assert.equal(f.lines("queue").length, 1);
+      writeFileSync(path, runner);
+      await until(() => f.progress().failure?.code === code);
+    }
+    await stop();
+    assert.deepEqual(f.status().failure, { stage, code });
+  });
+}
+
+test("development reports workspace-changed before starting the engine", async (t) => {
+  const f = await developmentProject(t, "agy");
+  f.update({ editBeforeStart: true });
+  const result = await blockedWorker(f, "--agent", "agy", ...editArgs);
+  assert.deepEqual(result.failure, { stage: "worker", code: "workspace-changed" });
+  assert.equal(readFileSync(join(result.workspace.path, "value.mjs"), "utf8"), "human work");
+  assert.equal(f.lines("tests").length, 0);
+});
+
+for (const [testFault, code] of [
+  ["launch", "test-launch"],
+  ["signal", "test-unconfirmed"],
+  ["changed", "test-changed"],
+]) {
+  test("safe failure for sandbox " + code, async (t) => {
+    const f = await developmentProject(t, "dst");
+    f.update({ testFault });
+    const result = await blockedWorker(f, "--agent", "dst", ...editArgs);
+    assert.deepEqual(result.failure, { stage: "test", code });
+    const runner = readFileSync(join(f.inbox, "draft-docs.runner"), "utf8");
+    assert.doesNotMatch(runner, /PRIVATE|Fix the value|stack/);
+    assert.equal(f.lines("tests").length, 1);
+  });
+}
+
+for (const [answer, stage, code] of [
+  ["PRIVATE invalid", "proposal", "proposal-json"],
+  [JSON.stringify({ passed: true, result: "OK" }), "proposal", "proposal-fields"],
+  [JSON.stringify({ passed: true, result: "OK", before: "41", after: "\0PRIVATE" }),
+    "replacement", "replacement-invalid"],
+]) {
+  test("safe failure for development " + code, async (t) => {
+    const f = await developmentProject(t, "agy");
+    f.env.PROPOSAL = answer;
+    const result = await blockedWorker(f, "--agent", "agy", ...editArgs);
+    assert.deepEqual(result.failure, { stage, code });
+    assert.doesNotMatch(readFileSync(join(f.inbox, "draft-docs.runner"), "utf8"), /PRIVATE/);
+    assert.equal(f.lines("tests").length, 0);
+    assert.equal(readFileSync(join(result.workspace.path, "value.mjs"), "utf8"), "export default 41;\n");
+  });
+}
+
+for (const [answer, code] of [
+  ["PRIVATE", "invalid-json"],
+  [JSON.stringify({ result: "PRIVATE" }), "invalid-fields"],
+  [JSON.stringify({ result: "PRIVATE".repeat(200), tests: "ok", passed: true }), "too-long"],
+  [JSON.stringify({ result: "PRIVATE password", tests: "ok", passed: true }), "sensitive-content"],
+  [JSON.stringify({ result: "PRIVATE " + "a".repeat(40), tests: "ok", passed: true }), "sensitive-content"],
+]) {
+  test("safe failure for Codex report " + code + " length " + answer.length, async (t) => {
+    const f = workerProject(t);
+    const stop = await f.start();
+    const child = spawn(process.execPath,
+      [cli, "worker", "dispatch", "draft-docs", ...f.args, "--read-only"], f.options);
+    const exit = once(child, "exit");
+    await until(() => f.lines("launches").length === 1);
+    f.record({ done: true, answer });
+    await exit;
+    await until(() => f.progress().delivery === "queued");
+    await stop();
+    const result = f.status();
+    assert.deepEqual(result.failure, { stage: "report", code });
+    assert.deepEqual(result.report, { passed: false });
+    assert.equal(result.state, "blocked");
+    assert.doesNotMatch(JSON.stringify([result, f.progress(), f.lines("queue")]), /PRIVATE/);
+    const path = join(f.inbox, "draft-docs.progress");
+    const old = f.progress();
+    delete old.failure;
+    writeFileSync(path, JSON.stringify(old));
+    assert.equal(f.status().state, "blocked");
+    assert.equal(f.status().failure, undefined);
+    const forged = {
+      ...old, failure: { stage: "PRIVATE", code: "PRIVATE", details: "PRIVATE" },
+      report: { ...old.report, failure: "PRIVATE", raw: "PRIVATE" },
+    };
+    writeFileSync(path, JSON.stringify(forged));
+    assert.doesNotMatch(JSON.stringify(f.status()), /PRIVATE/);
+    assert.deepEqual(f.progress(), forged);
+    forged.report = { passed: false, result: "PRIVATE password", tests: "a".repeat(40) };
+    writeFileSync(path, JSON.stringify(forged));
+    assert.deepEqual(f.status().report, { passed: false });
+    writeFileSync(path, "PRIVATE corrupt");
+    assert.throws(() => f.status(), (error) => {
+      assert.doesNotMatch(error.stderr, /PRIVATE/);
+      return true;
+    });
+  });
+}

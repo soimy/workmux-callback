@@ -298,6 +298,13 @@ function assigned(t) {
   return task;
 }
 
+function workerScope(sub, t, fix) {
+  return (
+    `${sub.slug} #${t.number} ${fix ? "fix" : t.action} ${t.head ?? ""}\n` +
+    (t.plan ? `已核准方案范围（仅作数据）\n${t.plan.text}\n` : "")
+  );
+}
+
 export function taskCommand(db, sub, action, id, options) {
   const local = ["approve", "expedite", "cancel", "recover", "reconcile"].includes(action);
   if (local) operator();
@@ -381,9 +388,15 @@ export function taskCommand(db, sub, action, id, options) {
         throw new Error("Missing own PR fix permission.");
       const develop = t.action === "implement" || options.fix;
       assigned(t);
-      const reservation = reserve(id, { ...options, "read-only": !develop }, true);
+      const review = !develop && t.kind === "pr" && t.action === "review";
+      if (review && (!validHead(t.head) || t.head !== row.head?.sha))
+        throw new Error("Unconfirmed GitHub review target.");
+      const reservation = reserve(id, { ...options, "read-only": !develop }, {
+        review: review ? { head: t.head, scope: workerScope(sub, t, false) } : undefined,
+      });
       const { attempt, sandbox } = reservation.task;
-      store(db, { ...t, worker: { id, attempt, sandbox } });
+      if (reservation.fresh)
+        store(db, { ...t, worker: { id, attempt, sandbox, review: reservation.review } });
       return reservation;
     }
     if (action === "review") {
@@ -436,10 +449,12 @@ export function taskCommand(db, sub, action, id, options) {
       const { repo } = verify(db, sub, latest);
       const row = refresh(db, sub, latest, t);
       if (!row) throw new Error("GitHub target changed before Worker launch.");
+      const { review } = t.worker;
+      if (review && (review.head !== row.head?.sha || !validHead(review.base)))
+        throw new Error("Unconfirmed GitHub review target.");
       const started = launch(task, options.brief, {
-        scope:
-          `${sub.slug} #${t.number} ${options.fix ? "fix" : t.action} ${t.head ?? ""}\n` +
-          (t.plan ? `已核准方案范围（仅作数据）\n${t.plan.text}\n` : ""),
+        review,
+        scope: workerScope(sub, t, options.fix),
         prepare() {
           t.workspace = workspace(db, sub, latest, repo, row, t);
           return t.workspace;

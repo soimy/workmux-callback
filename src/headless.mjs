@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { once } from "node:events";
 import { uuid } from "./runtime.mjs";
+import { WorkerFailure } from "./worker-failure.mjs";
 
 export function program(agent) {
   if (agent === "dst") return "dsh";
@@ -71,13 +72,18 @@ export async function headless(
   const env = { ...process.env, DSH_PERMISSION_MODE: "read-only" };
   for (const key of Object.keys(env))
     if (/^(REX_|CODEX_|GIT_|WORKMUX_|GH_|GITHUB_)/.test(key)) delete env[key];
-  const child = spawn(program(agent), args, {
-    env,
-    cwd,
-    signal,
-    killSignal: "SIGKILL",
-    stdio: ["pipe", "pipe", "ignore"],
-  });
+  let child;
+  try {
+    child = spawn(program(agent), args, {
+      env,
+      cwd,
+      signal,
+      killSignal: "SIGKILL",
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+  } catch {
+    throw new WorkerFailure("engine-launch");
+  }
   const exited = once(child, "close").catch(() => [null]);
   let inputFailed = false;
   child.stdin.on("error", () => {
@@ -91,32 +97,35 @@ export async function headless(
     answer,
     buffer = "";
   const calls = new Set();
-  function event(row) {
-    if (answer !== undefined || row.truncated || row.type === "error") throw new Error();
+  function event(line) {
+    let row;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      throw new WorkerFailure("event-invalid");
+    }
+    if (!row || typeof row !== "object") throw new WorkerFailure("event-invalid");
+    if (answer !== undefined) throw new WorkerFailure("unexpected-event");
+    if (row.truncated) throw new WorkerFailure("event-truncated");
+    if (row.type === "error") throw new WorkerFailure("event-error");
     if (!session) {
       const id = agy ? row.conversation_id : row.sessionId;
-      if (
-        !validSession(agent, id) ||
-        (resume && id !== resume) ||
-        (agy
-          ? row.event !== "init" ||
-            row.init?.cwd !== cwd ||
-            row.init.permission_mode !== "request-review"
-          : row.type !== "session" || row.cwd !== cwd)
-      )
-        throw new Error();
+      if (agy ? row.event !== "init" : row.type !== "session")
+        throw new WorkerFailure("invalid-init");
+      if (!validSession(agent, id) || (resume && id !== resume))
+        throw new WorkerFailure("wrong-session");
+      if ((agy ? row.init?.cwd : row.cwd) !== cwd) throw new WorkerFailure("wrong-directory");
+      if (agy && row.init.permission_mode !== "request-review") throw new WorkerFailure("unsafe-mode");
       session = id;
       return;
     }
     if (agy && row.event === "step_update") {
       const step = row.step_update;
-      if (
-        step.conversation_id !== session ||
-        !["ACTIVE", "DONE"].includes(step.state) ||
-        step.subagent_info ||
-        step.tool_info?.error
-      )
-        throw new Error();
+      if (!step) throw new WorkerFailure("event-invalid");
+      if (step.conversation_id !== session) throw new WorkerFailure("wrong-session");
+      if (!["ACTIVE", "DONE"].includes(step.state)) throw new WorkerFailure("unexpected-event");
+      if (step.subagent_info) throw new WorkerFailure("tool-denied");
+      if (step.tool_info?.error) throw new WorkerFailure("tool-failed");
       if (step.step_type === "tool") {
         if (
           resume ||
@@ -126,28 +135,26 @@ export async function headless(
             step.tool_name,
           )
         )
-          throw new Error();
+          throw new WorkerFailure("tool-denied");
         if (step.state === "ACTIVE") calls.add(step.step_index);
         else {
-          if (step.tool_info?.name !== step.tool_name) throw new Error();
+          if (step.tool_info?.name !== step.tool_name) throw new WorkerFailure("tool-mismatch");
           calls.delete(step.step_index);
         }
         return;
       }
       if (!["user_input", "agent_response", "checkpoint"].includes(step.step_type))
-        throw new Error();
+        throw new WorkerFailure("unexpected-event");
       if (step.step_type !== "user_input" || step.state !== "DONE") return;
     } else if (!agy && row.type === "status" && row.phase === "turn_start") {
       if (started) return; // DSH can run descendant settlement turns.
     } else if (started && (agy ? row.event === "result" : row.type === "final")) {
-      if (
-        agy
-          ? row.result?.conversation_id !== session || row.result.status !== "SUCCESS"
-          : row.sessionId !== session || row.reason?.kind !== "completed"
-      )
-        throw new Error();
+      if ((agy ? row.result?.conversation_id : row.sessionId) !== session)
+        throw new WorkerFailure("wrong-session");
+      if (agy ? row.result.status !== "SUCCESS" : row.reason?.kind !== "completed")
+        throw new WorkerFailure("invalid-final");
       answer = agy ? row.result.response : row.text;
-      if (typeof answer !== "string" || !answer.trim()) throw new Error();
+      if (typeof answer !== "string" || !answer.trim()) throw new WorkerFailure("invalid-final");
       return;
     } else if (
       !agy &&
@@ -157,23 +164,22 @@ export async function headless(
         if (
           resume ||
           !started ||
-          !["read", "glob", "grep"].includes(row.tool) ||
-          typeof row.callId !== "string" ||
-          !row.callId ||
-          calls.has(row.callId)
+          !["read", "glob", "grep"].includes(row.tool)
         )
-          throw new Error();
+          throw new WorkerFailure("tool-denied");
+        if (typeof row.callId !== "string" || !row.callId || calls.has(row.callId))
+          throw new WorkerFailure("tool-mismatch");
         calls.add(row.callId);
       }
-      if (
-        row.type === "tool_result" &&
-        (row.status !== "completed" || row.error || !calls.delete(row.callId))
-      )
-        throw new Error();
-      if (row.phase === "turn_end" && row.reason?.kind !== "completed") throw new Error();
+      if (row.type === "tool_result") {
+        if (row.status !== "completed" || row.error) throw new WorkerFailure("tool-failed");
+        if (!calls.delete(row.callId)) throw new WorkerFailure("tool-mismatch");
+      }
+      if (row.phase === "turn_end" && row.reason?.kind !== "completed")
+        throw new WorkerFailure("invalid-final");
       return;
-    } else throw new Error();
-    if (started) throw new Error();
+    } else throw new WorkerFailure("unexpected-event");
+    if (started) throw new WorkerFailure("unexpected-event");
     started = true;
     accepted?.(session);
   }
@@ -181,17 +187,26 @@ export async function headless(
     child.stdout.setEncoding("utf8");
     for await (const chunk of child.stdout) {
       buffer += chunk;
-      if (buffer.length > 1024 * 1024) throw new Error();
+      if (buffer.length > 1024 * 1024) throw new WorkerFailure("event-limit");
       const lines = buffer.split("\n");
       buffer = lines.pop();
-      for (const line of lines) if (line.trim()) event(JSON.parse(line));
+      for (const line of lines) if (line.trim()) event(line);
     }
-    if (buffer.trim()) event(JSON.parse(buffer));
-    if ((await exited)[0] !== 0 || signal?.aborted || inputFailed || calls.size || !answer)
-      throw new Error();
+    if (buffer.trim()) event(buffer);
+    const [exit] = await exited;
+    if (signal?.aborted) throw new WorkerFailure("engine-aborted");
+    if (!child.pid) throw new WorkerFailure("engine-launch");
+    if (exit !== 0) throw new WorkerFailure("engine-exit");
+    if (inputFailed) throw new WorkerFailure("engine-input");
+    if (!session) throw new WorkerFailure("missing-init");
+    if (!started) throw new WorkerFailure("missing-start");
+    if (calls.size) throw new WorkerFailure("tool-incomplete");
+    if (!answer) throw new WorkerFailure("missing-final");
     return answer.trim();
-  } catch {
+  } catch (error) {
     child.kill("SIGKILL");
-    throw new Error("Headless turn unconfirmed. Inspect locally before retrying.");
+    if (signal?.aborted) throw new WorkerFailure("engine-aborted");
+    if (!child.pid) throw new WorkerFailure("engine-launch");
+    throw error instanceof WorkerFailure ? error : new WorkerFailure("unconfirmed");
   }
 }

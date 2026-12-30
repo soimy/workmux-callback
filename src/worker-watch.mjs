@@ -7,6 +7,7 @@ import { cleanup, takenOver } from "./worker-cleanup.mjs";
 import { digest } from "./local-policy.mjs";
 import { outcome, receipt, registration, runnerRecord, runnerReport } from "./worker-receipt.mjs";
 import { worktree } from "./workspace.mjs";
+import { diagnose, failure, safeFailure } from "./worker-failure.mjs";
 
 export function managedWorkers() {
   const tasks = [];
@@ -23,15 +24,16 @@ export function managedWorkers() {
   return tasks;
 }
 
-function completed(report) {
-  return { state: report.passed ? "pending-review" : "blocked", stage: "done", report };
+function completed({ failure, ...report }) {
+  return { state: report.passed ? "pending-review" : "blocked", stage: "done", report, failure };
 }
 
 function inspect(t, agent, progress) {
   if (t.agent && t.agent !== "codex") {
     const runner = runnerRecord(t, progress.accepted);
-    if (!runner) return { stage: "registration" };
-    if (runner.failed) return { stage: "failed" };
+    if (!runner) return { stage: "registration", failure: failure("runner-unconfirmed") };
+    if (runner.failed || (runner.failure && runner.report?.passed !== false))
+      return { stage: "failed", failure: safeFailure(runner.failure) };
     if (!runner.id) return { stage: "receipt" };
     progress.accepted = { id: runner.id, pid: runner.pid };
     if (runner.report) {
@@ -71,8 +73,13 @@ function inspect(t, agent, progress) {
       (t.window && block.window_id !== t.window)
     )
       return { stage: "window" };
-    const accepted = receipt(t, id);
-    if (!accepted) return { stage: "receipt" };
+    let accepted;
+    try {
+      accepted = receipt(t, id);
+    } catch (error) {
+      return { stage: "receipt", failure: diagnose(error) };
+    }
+    if (!accepted) return { stage: "receipt", failure: failure("receipt-mismatch") };
     progress.pane = target.pane;
     progress.window = block.window_id;
     progress.accepted = { ...accepted, pid, started, instance };
@@ -81,7 +88,8 @@ function inspect(t, agent, progress) {
   }
   if (progress.accepted.id !== id || progress.accepted.pid !== pid) return { stage: "process" };
   const stage = stateOf(agent, r);
-  if (stage === "done" || r.state === "done") return { stage: "result" };
+  if (stage === "done" || r.state === "done")
+    return { stage: "result", failure: failure("missing-completion") };
   return stage === "working" ? { state: "running", stage } : { stage, stamp: r.updated_at };
 }
 
@@ -99,12 +107,12 @@ export function observeWorker(t, agent, thread, session, advisor) {
   let next;
   try {
     next = inspect(t, agent, p);
-  } catch {
-    next = { stage: "inspection" };
+  } catch (error) {
+    next = { stage: "inspection", failure: diagnose(error) };
   }
   const now = Date.now();
   if (p.stage !== next.stage) p.since = now;
-  Object.assign(p, { state: "blocked", at: now, listener: process.pid }, next);
+  Object.assign(p, { state: "blocked", at: now, listener: process.pid, failure: undefined }, next);
   // Workmux can publish done a little before Codex flushes the final record.
   const settling = ["result", "inspection"].includes(p.stage) && now - p.since < 3000;
   const stamp = next.stamp ?? true;

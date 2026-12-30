@@ -12,7 +12,12 @@ export function read(key) {
   if (!stat) return;
   if (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1 || stat.mode & 0o077)
     throw new Error("Unsafe Worker state.");
-  return JSON.parse(readFileSync(file(key), "utf8"));
+  const text = readFileSync(file(key), "utf8");
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error("Invalid Worker state.");
+  }
 }
 
 export function save(key, value, exclusive = false) {

@@ -52,7 +52,9 @@ function project(t, slug = "example/tool", id = 17) {
     const exec=cp.execFileSync;
     cp.execFileSync=(name,args,opts)=>{
       if(name==="rex" && f.worker){
-        if(args.includes("inspect"))return JSON.stringify({session_id:f.worker.session});
+        if(args.includes("inspect"))return JSON.stringify({session_id:f.worker.session,block:{window_id:f.worker.window}});
+        if(args.includes("process"))return JSON.stringify({foreground:{name:"codex",cwd:process.cwd(),pid:23}});
+        if(args.includes("program_status"))return JSON.stringify({records:[{app:"codex",state:"done",owner:{pid:23}}]});
         if(!args.includes("window"))throw Error("unexpected Rex action");
         log("window",args);
         const id=f.worker.id;
@@ -62,7 +64,7 @@ function project(t, slug = "example/tool", id = 17) {
         const folder=[process.env.HOME,".codex","sessions",date.getFullYear(),pad(date.getMonth()+1),pad(date.getDate())].join("/");
         fs.mkdirSync(folder,{recursive:true});
         const accepted={id:randomUUID(),turn:randomUUID()};
-        const report={result:"Notes",tests:"Reviewed",passed:true};
+        const report=f.worker.report ?? {result:"Notes",tests:"Reviewed",passed:true};
         const cwd=workspace.path, turn_id=accepted.turn;
         const event=(item)=>({type:"event_msg",payload:{type:"item_completed",thread_id:accepted.id,turn_id,item}});
         const rows=[
@@ -72,9 +74,26 @@ function project(t, slug = "example/tool", id = 17) {
           event({type:"CommandExecution",cwd:pathToFileURL(cwd).href,status:"completed",exit_code:0}),
           {type:"event_msg",payload:{type:"task_complete",turn_id,last_agent_message:JSON.stringify(report)}}
         ];
-        fs.writeFileSync(folder+"/rollout-test-"+accepted.id+".jsonl",rows.map(r=>JSON.stringify(r)+"\\n").join(""));
-        fs.writeFileSync(dir+id+".progress",JSON.stringify({listener:f.worker.pid,attempt,accepted,
+        const file=folder+"/rollout-test-"+accepted.id+".jsonl";
+        fs.writeFileSync(file,rows.map(r=>JSON.stringify(r)+"\\n").join(""));
+        if (f.worker.report) {
+          fs.writeFileSync(id+".fixture",file);
+          const agents=process.env.HOME+"/.local/state/workmux/agents/";
+          fs.mkdirSync(agents,{recursive:true});
+          fs.writeFileSync(agents+"rex__"+encodeURIComponent(f.worker.pane)+".json",JSON.stringify({
+            pane_key:{backend:"rex",pane_id:f.worker.pane},workdir:cwd,owner:{pid:23},
+            agent_kind:"codex",agent_session_id:accepted.id
+          }));
+          // Let the dispatch transaction commit, then run the real listener inspection.
+          setImmediate(async()=>{
+            const {observeWorker}=await import("${new URL("../src/worker-watch.mjs", import.meta.url).href}");
+            const task=JSON.parse(fs.readFileSync(dir+id+".worker"));
+            observeWorker(task,{agent_kind:"codex",pane_id:f.worker.pane,session:task.session,workdir:cwd},
+              task.thread,task.session);
+          });
+        } else fs.writeFileSync(dir+id+".progress",JSON.stringify({listener:f.worker.pid,attempt,accepted,
           state:"pending-review",stage:"done",report:{...report,checked:true}}),{mode:0o600});
+        if (f.worker.lost) throw new Error("window reply lost");
         return JSON.stringify({window_id:f.worker.window,block_ids:[f.worker.pane]});
       }
       if(name==="workmux"){
@@ -1445,4 +1464,143 @@ test("Worker rechecks Issue plan after remote reads and allows recovery only bef
   assert.equal(calls("window").length,1);
   admin("cancel",recovered.id);
   assert.equal(p.run("worker","status",recovered.id).state,"cancelled");
+});
+
+function reviewProject(t, sha = head, lost = false) {
+  const p = routedProject(t);
+  const base = p.commit();
+  p.admin("enable", ...settings, "--minutes", "0");
+  p.f.time += 5000;
+  p.snapshot(8, sha);
+  p.ticket(9);
+  p.poll();
+  const { id } = p.task(8);
+  p.gh("take", id);
+  const args = workerListener(p, id);
+  const report = { result: "基线 `" + base + "`", tests: "head (" + sha + ")", passed: true };
+  p.f.worker.report = report;
+  p.f.worker.lost = lost;
+  const dispatch = () => p.gh("dispatch", id, ...args);
+  if (lost) assert.throws(dispatch, /window/);
+  const job = lost ? p.run("worker", "status", id) : dispatch();
+  return { ...p, base, id, args, report, job };
+}
+
+test("PR receipts can recover a lost window reply without a second launch", (t) => {
+  const { gh, id, job, calls, report } = reviewProject(t, head, true);
+  assert.equal(job.state, "pending-review");
+  assert.deepEqual(gh("review", id).report, { ...report, checked: true });
+  assert.equal(calls("window").length, 1);
+});
+
+test("a GitHub Issue report cannot declare a PR or exempt the checkout base", (t) => {
+  const p = routedProject(t);
+  const base = p.commit();
+  p.admin("enable", ...settings);
+  p.f.time += 5000;
+  p.ticket(8);
+  p.poll();
+  const { id } = p.task(8);
+  p.gh("take", id);
+  const args = workerListener(p, id);
+  p.f.worker.report = {
+    result: "Review " + base, tests: "checked", passed: true,
+    prReview: true, review: { base, head: base },
+  };
+  assert.throws(() => p.gh("dispatch", id, ...args), /blocked/);
+  const job = p.run("worker", "status", id);
+  assert.deepEqual(job.failure, { stage: "report", code: "sensitive-content" });
+  assert.deepEqual(job.report, { passed: false });
+  assert.throws(() => p.gh("review", id), /active Worker review/);
+});
+
+test("PR receipts keep both verified commits through dispatch, observation, review and verify", (t) => {
+  const { gh, run, id, args, report, job, home, calls } = reviewProject(t);
+  assert.equal(job.state, "pending-review");
+  assert.equal(job.delivery, "queued");
+  assert.deepEqual(job.report, { ...report, checked: true });
+  assert.equal(gh("dispatch", id, ...args).attempt, job.attempt);
+  assert.equal(calls("window").length, 1);
+  assert.deepEqual(run("worker", "status", id).report, job.report);
+  assert.deepEqual(gh("review", id).report, job.report);
+  const file = readFileSync(join(home, id + ".fixture"), "utf8");
+  const original = readFileSync(file, "utf8");
+  const prefix = join(home, ".local/workmux-callback", id);
+  const progress = readFileSync(prefix + ".progress", "utf8");
+  const verify = () => gh("verify", id, "--checks", "Independently reviewed");
+  assert.throws(() => gh("verify", id, "--checks", head), /evidence/);
+  for (const [path, saved, changed] of [
+    [file, original, original.replace("Check the issue", "Other task")],
+    [file, original, original.replace("head (" + head, "head (" + "b".repeat(40))],
+    [prefix + ".progress", progress, progress.replace("基线", "其他")],
+  ]) {
+    assert.notEqual(changed, saved);
+    writeFileSync(path, changed);
+    assert.throws(() => gh("review", id), /changed Worker/);
+    assert.throws(verify, /evidence/);
+    writeFileSync(path, saved);
+  }
+  assert.equal(verify().state, "completed");
+  assert.equal(calls("post").length, 0);
+});
+
+test("PR receipts only exempt standalone, dispatch-bound hashes in the exact read-only turn", (t) => {
+  const sha = "0123456789abcdef".repeat(4);
+  const { id, home, env, base, f, gh, task, args } = reviewProject(t, sha);
+  const issue = task(9).id;
+  gh("take", issue);
+  f.worker.id = issue;
+  f.worker.report = { result: "Issue", tests: "Checked", passed: true };
+  gh("dispatch", issue, ...args);
+  const receiptURL = new URL("../src/worker-receipt.mjs", import.meta.url).href;
+  // Rewrite only synthetic inputs. Recompute both results from the same raw fixture.
+  execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import { readFileSync, writeFileSync } from "node:fs";
+    import { randomUUID } from "node:crypto";
+    import { outcome, evidence, hash } from "${receiptURL}";
+    const base = "${base}", head = "${sha}", other = "c".repeat(40);
+    const read = path => JSON.parse(readFileSync(".local/workmux-callback/" + path));
+    const task = read("${id}.worker"), progress = read("${id}.progress");
+    const path = readFileSync("${id}.fixture", "utf8");
+    const rows = readFileSync(path,"utf8").trim().split("\\n").map(JSON.parse);
+    const message = rows[2].payload.item.content[0];
+    const prompt = message.text;
+    function check(result, tests, ok, patch = {}, extra = {}) {
+      const worker = {...task, ...patch};
+      const report = { result, tests, passed: true, checked: true };
+      rows.at(-1).payload.last_agent_message = JSON.stringify({...report, ...extra});
+      writeFileSync(path, rows.map(r => JSON.stringify(r)+"\\n").join(""));
+      const received = outcome(worker, progress.accepted);
+      assert.equal(received?.passed, ok);
+      if (ok) assert.deepEqual(received, report);
+      assert.equal(!!evidence(worker, {...progress, attempt:worker.attempt, report}), ok);
+    }
+    check("review", base, true);
+    check(head, "checked", true);
+    check(base + "，" + head, "checked", true);
+    check(base.slice(0,5), head.slice(0,5), true);
+    check(" ".repeat(1200-base.length) + base, head, true);
+    check(" ".repeat(1201-base.length) + base, head, false);
+    for (const bad of [other, head + base, base + "a", "_" + base, head + "-x",
+      "z" + head, base + "9", head + " password", base + " 123456",
+      head + " https://example.invalid", "a@" + base + ".invalid", base + "\\u202e"])
+      check(head, bad, false, {}, { head: other, base: other, review: {head: other} });
+    check(head, base, false, {workspace: {...task.workspace, sha: other}});
+    check(head, base, false, {agent:"dst"});
+    check(head, base, false, {prReview:undefined});
+    check("old", "checked", true, {prReview:undefined});
+    for (const patch of [{id:"draft-docs"}, {id:"${issue}"}, {id:randomUUID()},
+      {attempt:randomUUID()}, {sandbox:"workspace-write"}]) {
+      message.text = prompt.replace(task.id, patch.id ?? task.id)
+        .replace(task.attempt, patch.attempt ?? task.attempt)
+        .replace("read-only", patch.sandbox ?? "read-only");
+      rows[1].payload.sandbox_policy.type = patch.sandbox ?? "read-only";
+      check(head, base, false, {...patch, promptHash:hash(message.text)});
+    }
+    rows[1].payload.sandbox_policy.type = "read-only";
+    message.text = prompt.replace(head, other) + "\\nreview " + other;
+    check(base, other, false, {promptHash: hash(message.text), head:other});
+    check(base, head, false, {promptHash: hash(message.text)});
+  `], { cwd: home, env, stdio: "pipe" });
 });

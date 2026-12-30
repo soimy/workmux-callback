@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { WorkerFailure } from "./worker-failure.mjs";
 
 const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
 export const entry = fileURLToPath(new URL("../bin/workmux-callback.mjs", import.meta.url));
@@ -198,6 +199,7 @@ export function background(session, label, cwd, command, engine = "codex") {
   const paths = new Set([dirname(process.execPath)]);
   for (const name of ["rex", "workmux", engine, "git"]) {
     const dir = search.find((p) => existsSync(join(p, name)));
+    if (!dir && name === engine) throw new WorkerFailure("engine-launch");
     if (!dir) throw new Error("Missing executable: " + name);
     paths.add(dir);
   }

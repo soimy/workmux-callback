@@ -8,6 +8,24 @@ import { log, useRepository, uuid } from "./runtime.mjs";
 import { checkInbox, requireCoordinator } from "./tickets.mjs";
 import { bindingID, local, read, save, worker } from "./worker-state.mjs";
 import { hash, parseReport } from "./worker-receipt.mjs";
+import { diagnose, failure, WorkerFailure } from "./worker-failure.mjs";
+
+function parseProposal(answer) {
+  let value;
+  try {
+    value = JSON.parse(answer);
+  } catch {
+    throw new WorkerFailure("proposal-json");
+  }
+  if (
+    typeof value?.passed !== "boolean" ||
+    typeof value.result !== "string" ||
+    !value.result.trim() ||
+    (value.passed && (typeof value.before !== "string" || typeof value.after !== "string"))
+  )
+    throw new WorkerFailure("proposal-fields");
+  return value;
+}
 
 // Rex returns the window identity to dispatch, not to the child. Wait for its reservation.
 async function runWorker(id, attempt, message) {
@@ -62,7 +80,7 @@ async function runWorker(id, attempt, message) {
         read(id + ".decision") ||
         takenOver(task)
       )
-        throw new Error();
+        throw new WorkerFailure("inactive");
     }
     if (task.edit) {
       active();
@@ -78,7 +96,7 @@ async function runWorker(id, attempt, message) {
       },
     });
     if (task.edit) {
-      const proposal = JSON.parse(answer);
+      const proposal = parseProposal(answer);
       const { result, passed } = proposal;
       const tests = "node --test " + task.testFile;
       record.report = parseReport(JSON.stringify({ result, passed, tests }));
@@ -88,12 +106,19 @@ async function runWorker(id, attempt, message) {
           JSON.stringify({ result, passed, tests: tests + " (exit " + record.check.exit + ")" }),
           record.check.exit === 0,
         );
+        if (record.check.exit !== 0) record.report.failure = failure("test-failed");
       }
     } else record.report = parseReport(answer);
+    if (record.report.failure) {
+      record.failure = record.report.failure;
+      delete record.report.failure;
+    }
     update();
     log(record.report.passed ? "Worker ended. Independent review required." : "Worker blocked.");
-  } catch {
+  } catch (error) {
     record.failed = true;
+    delete record.report;
+    record.failure = diagnose(error);
     update();
     throw new Error();
   }

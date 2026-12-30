@@ -7,6 +7,7 @@ import { digest } from "./local-policy.mjs";
 import { sensitive } from "./prompt.mjs";
 import { run } from "./runtime.mjs";
 import { checkWorkspace, worktree } from "./workspace.mjs";
+import { WorkerFailure } from "./worker-failure.mjs";
 
 export function validateFiles(edit, testFile) {
   if (
@@ -49,10 +50,14 @@ function textFile(root, file, commit) {
 
 export function developmentBase(t) {
   const { path, sha } = t.workspace;
-  validateFiles(t.edit, t.testFile);
-  checkWorkspace(t, sha);
-  textFile(path, t.testFile, sha);
-  return textFile(path, t.edit, sha);
+  try {
+    validateFiles(t.edit, t.testFile);
+    checkWorkspace(t, sha);
+    textFile(path, t.testFile, sha);
+    return textFile(path, t.edit, sha);
+  } catch {
+    throw new WorkerFailure("workspace-changed");
+  }
 }
 
 // Bind the bytes tested to the sole changed file, its test and the reserved base.
@@ -91,17 +96,12 @@ const profile = `(version 1)(allow default)
 (deny network*)(deny file-write*)(deny process-fork)
 (deny process-exec* (require-not (literal (param "NODE"))))`;
 
-export async function develop(t, { before, after }, active, signal) {
+function replace(t, { before, after }, active) {
   const original = developmentBase(t);
-  if (
-    typeof before !== "string" ||
-    !before ||
-    typeof after !== "string" ||
-    before === after ||
-    !original.includes(before) ||
-    original.indexOf(before) !== original.lastIndexOf(before)
-  )
-    throw new Error("Expected one exact replacement.");
+  if (typeof before !== "string" || !before || typeof after !== "string" || before === after)
+    throw new WorkerFailure("replacement-invalid");
+  if (!original.includes(before) || original.indexOf(before) !== original.lastIndexOf(before))
+    throw new WorkerFailure("replacement-not-unique");
   const next = original.replace(before, () => after);
   if (
     !next.trim() ||
@@ -110,23 +110,27 @@ export async function develop(t, { before, after }, active, signal) {
     !next.isWellFormed() ||
     Buffer.byteLength(next) > 256 * 1024
   )
-    throw new Error("Invalid replacement.");
+    throw new WorkerFailure("replacement-invalid");
   const cwd = t.workspace.path;
   const dest = join(cwd, t.edit);
   const temp = dest + "." + randomUUID();
   active();
   writeFileSync(temp, next, { flag: "wx", mode: lstatSync(dest).mode & 0o777 });
   try {
-    if (textFile(cwd, t.edit, t.workspace.sha) !== original) throw new Error();
+    if (textFile(cwd, t.edit, t.workspace.sha) !== original)
+      throw new WorkerFailure("replacement-changed");
     // Finish Git and Rex checks before the last local comparison and rename.
     active();
-    if (textFile(cwd, t.edit) !== original) throw new Error();
+    if (textFile(cwd, t.edit) !== original) throw new WorkerFailure("replacement-changed");
     renameSync(temp, dest);
   } finally {
     rmSync(temp, { force: true });
   }
-  const hash = snapshot(t);
-  active();
+  return snapshot(t);
+}
+
+async function sandboxTest(t, signal) {
+  const cwd = t.workspace.path;
   const child = spawn(
     "/usr/bin/sandbox-exec",
     [
@@ -144,7 +148,29 @@ export async function develop(t, { before, after }, active, signal) {
     { cwd, env: {}, signal, stdio: "ignore", timeout: 30000, killSignal: "SIGKILL" },
   );
   const [exit] = await once(child, "close");
+  return exit;
+}
+
+export async function develop(t, proposal, active, signal) {
+  let hash;
+  try {
+    hash = replace(t, proposal, active);
+  } catch (error) {
+    throw error instanceof WorkerFailure ? error : new WorkerFailure("replacement-write");
+  }
   active();
-  if (!Number.isInteger(exit) || snapshot(t) !== hash) throw new Error("Unconfirmed test.");
-  return { hash, exit };
+  let exit;
+  try {
+    exit = await sandboxTest(t, signal);
+  } catch {
+    throw new WorkerFailure(signal.aborted ? "test-unconfirmed" : "test-launch");
+  }
+  active();
+  if (!Number.isInteger(exit)) throw new WorkerFailure("test-unconfirmed");
+  try {
+    if (snapshot(t) === hash) return { hash, exit };
+  } catch {
+    // A missing or changed file no longer proves which bytes were tested.
+  }
+  throw new WorkerFailure("test-changed");
 }

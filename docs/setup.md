@@ -152,6 +152,24 @@ workmux-callback worker verify docs --thread "$ID" --checks '已逐项核实入�
 
 当前适配 Codex CLI 0.180.0 的本地会话记录和 Workmux 0.1.290 的 Agent 文件。需要可读的本地 JSONL。复核和回收要求能核实唯一的用户输入及本轮结束记录，文件超过 4 MiB 或新增输入时会保留现场。停用历史、工具升级、格式不符、超大记录或记录尚未写入时可能无法确认。首次启动超时后继续按原 ID 核对。监听器重启后会补查已接收的回合。投递结果查看 `delivery`，`sending` 长期未变、`unconfirmed` 或 `failed` 时人工核对原协调员，勿盲目重发。`--checks` 是协调员的独立检查记录。命令退出码无法证明检查覆盖够用，仍需审阅实际测试和交付物。
 
+### Worker 失败诊断
+
+按原 ID 运行 `worker status TASK`。先看执行状态 `state` 和监听阶段 `stage`。例如 `blocked`、`done`、`failure.stage=report`、`failure.code=invalid-json` 表示回合已结束，最终回答无法解析。即使 `delivery=queued`，任务仍受阻。`resource.state=retained` 表示保留现场。旧记录和暂时等待可能没有 `failure`，不要据此推断成功，也不要修改旧回执。
+
+| failure.stage | 原因码与排查方向 |
+| --- | --- |
+| `receipt` | `receipt-missing`、`receipt-mismatch`、`runner-unconfirmed` 需核对目录、输入、进程及轮次。`record-unreadable`、`record-incomplete`、`missing-completion`、`turn-changed` 需核对本轮记录的完整性和后续输入 |
+| `report` | `invalid-json`、`invalid-fields`、`too-long`、`sensitive-content` 分别表示格式、必需字段、单项长度和敏感过滤未通过。`reported-failure` 表示 Worker 自报失败 |
+| `command` | `command-directory`、`command-incomplete`、`command-failed` 分别核对最后一条命令的执行目录、结束记录和退出状态 |
+| `engine`、`init` | `engine-launch`、`engine-input`、`engine-exit`、`engine-aborted` 对应启动、输入、退出及中断。`missing-init`、`invalid-init`、`wrong-directory`、`wrong-session`、`unsafe-mode` 需核对引擎初始化、身份和权限 |
+| `tool` | `tool-denied` 表示工具或调用方式不允许。`tool-failed`、`tool-mismatch`、`tool-incomplete` 分别表示工具出错、配对不符或结果缺失 |
+| `protocol` | `event-invalid`、`event-error`、`event-truncated`、`event-limit`、`unexpected-event` 表示事件无法解析、报错、截断、超限或顺序及类型异常。`missing-start`、`missing-final`、`invalid-final` 表示回合起止证据不足 |
+| `proposal`、`replacement` | `proposal-json`、`proposal-fields` 对应提案解析和字段。`replacement-not-unique` 表示原文未命中或命中多处。`replacement-invalid`、`replacement-changed`、`replacement-write` 对应替换内容无效、目标变化或写入未确认 |
+| `test` | `test-launch`、`test-failed`、`test-unconfirmed`、`test-changed` 分别表示沙箱启动异常、非零退出、未取得正常退出码和测试后内容核验失败。检查工作树中可能已写入的修改 |
+| `worker` | `inactive`、`workspace-changed`、`unconfirmed` 表示执行条件失效、工作区变化或原因无法确认。保留现场并人工核实 |
+
+诊断只提供固定阶段和原因码。请在原环境核对证据，勿复制终端历史、工具参数、模型原文或异常堆栈。工具错误和截断事件仍会中止执行。禁止据失败码绕过检查、重新开窗或放宽权限。
+
 ### 复核与回收策略
 
 两项策略默认关闭，分别选用。维护者在 **Codex 外的本机终端**、已绑定的主 checkout 下执行。配置位于 `~/.workmux-callback/`，按仓库路径和绑定隔离。启用会替换该仓库的旧设置，只适用于此后新派发的任务。禁用、换绑或重新启用都会使原授权失效。业务仓库无需增加 hooks。
@@ -317,6 +335,8 @@ workmux-callback github tasks
 协调员在 `github take TASK` 后使用 `github dispatch TASK --session "$SID" --brief '核对问题并提供证据'`。只读提醒和批次号没有此权限。PR 审核与 Issue 分析默认只读，只在可信主目录做静态核对，禁止执行外部代码。外部 PR 不检出，不加载其配置。若需执行外部代码，须另有无凭据、无生产连接的隔离环境，条件不足就报告受阻。
 
 只有维护者批准的 Issue 实施任务和显式 `--fix` 且符合本人分支策略的 PR 可使用开发工作树。已有 `github workspace` 工作树须干净且基线相符。该命令仍可单独用于无界面准备，不代表已派发。
+
+新版派发的 GitHub 只读 PR 审核中，Worker 的 `result`、`tests` 可引用派发时主目录的 HEAD 和已核实的 PR head，单个或两个均可。用空格、反引号或括号分隔，完整值须与本轮记录一致。报告原文每项限 1200 字。拼接长串、未知提交号、链接及其他敏感内容仍会被拒绝。Issue、本人 PR 修复、本地任务、任务说明和 `--checks` 均不适用。
 
 用 `worker status TASK` 查看，复核用 `github review TASK` 重查授权和最新目标，确认后使用 `github verify TASK --checks TEXT`，开发任务同时传入 `--commit SHA`。已派发的任务完成复核后才可单独 `finish`、`propose` 或按原权限 `publish`。校验、推送和回读分别执行。只有维护者可用 `github cancel TASK` 取消，保留进程和文件。准备失败时，只有确认尚未尝试开窗的预留才允许维护者用 `github recover` 换新编号重排。开窗结果不明时只核对原编号。
 
