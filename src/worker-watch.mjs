@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { deliverEvent } from "./worker-inbox.mjs";
 import { readdirSync } from "node:fs";
 import { cli, inbox, log, notify, queue, run, uuid } from "./runtime.mjs";
 import { runnerPresent, status } from "./rex.mjs";
@@ -184,7 +186,12 @@ function observeCurrent(t, agents, thread, advisor) {
   }
   const key = t.id + ".progress";
   const p = read(key) ?? { attempt: t.attempt };
-  if (t.attempt !== p.attempt || (t.interactive && p.failure?.code === "turn-changed")) return;
+  if (t.attempt !== p.attempt) return;
+  if (t.plan && p.event && p.delivery === "sending") {
+    p.delivery = deliverEvent(t, p);
+    save(key, p);
+  }
+  if (t.interactive && p.failure?.code === "turn-changed") return;
   if (p.report) {
     if (!t.edits || p.state !== "pending-apply" || read(t.id + ".tested") === undefined) return;
     delete p.report;
@@ -214,10 +221,16 @@ function observeCurrent(t, agents, thread, advisor) {
     p.notified[p.stage] = stamp;
     if (!advisor && p.state === "pending-review" && workerPolicy(t)?.review && !takenOver(t))
       p.reviewRequested = true;
+    if (t.plan) p.event = randomUUID();
     p.delivery = "sending";
   }
   save(key, p);
   if (!alert) return;
+  if (t.plan) {
+    p.delivery = deliverEvent(t, p);
+    save(key, p);
+    return;
+  }
   const label = p.state === "pending-review" ? "本轮结束，待复核" :
     p.state === "pending-apply" ? "提案待人工核对" : "需要人工检查";
   if (advisor) {

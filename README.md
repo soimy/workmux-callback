@@ -63,6 +63,18 @@ GitHub 只读 PR 审核报告可以单独引用本轮派发时核实的完整基
 
 协调员用 `worker review draft-docs` 核对本轮证据，独立检查并核对获准的提交后用 `worker verify` 记录完成。派发、收回结果和交接时，按原 ID 核对已完成、已过期或待回收的任务。默认保留现场。只有已验收且归属明确的空闲 Codex 专属窗格符合回收条件。Rex 显示 `idle` 时仍须确认 Workmux 已结束且输入框为空。接管前由维护者在本机终端确认 `worker keep TASK` 成功。详见[复核与回收策略](docs/setup.md#复核与回收策略)。
 
+### 合并本地 Worker 提醒
+
+同一轮要派发多个任务时，可在绑定的 Codex 对话中建立[本地计划](docs/setup.md#本地-worker-计划与批次)。只有显式带 `--plan` 的任务使用批量提醒。等待交付时可以结束协调员回合。新版本监听器会合并待领唤醒，领取时过滤失效轮次。
+
+```sh
+workmux-callback worker plan guide --steps draft,tests,check:draft+tests --minutes 60 --parallel 2
+workmux-callback worker dispatch draft --plan guide --session "$SID" --brief '核对并修正快速开始'
+workmux-callback worker pending guide
+```
+
+声明计划只登记步骤、依赖和预算。仍需按授权逐项显式派发、独立复核和验收。此版本不会自行执行下一项或提交代码。
+
 ## 选择 Worker 引擎和执行方式
 
 按任务所需的工具、授权和数据范围选择 Codex、agy 或 dst。三者都要核实本轮接收、独立复现结论并记录验收结果。先确认相应模型服务可以处理项目内容。

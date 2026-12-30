@@ -254,6 +254,29 @@ workmux-callback worker verify docs --thread "$ID" --checks '已逐项核实入�
 
 当前适配 Codex CLI 0.180.0 的本地会话记录和 Workmux 0.1.290 的 Agent 文件。需要可读的本地 JSONL。复核和回收要求能核实唯一的用户输入及本轮结束记录，文件超过 4 MiB 或新增输入时会保留现场。停用历史、工具升级、格式不符、超大记录或记录尚未写入时可能无法确认。首次启动超时后继续按原 ID 核对。监听器重启后会补查已接收的回合。投递结果查看 `delivery`，`sending` 长期未变、`unconfirmed` 或 `failed` 时人工核对原协调员，勿盲目重发。`--checks` 是协调员的独立检查记录。命令退出码无法证明检查覆盖够用，仍需审阅实际测试和交付物。
 
+### 本地 Worker 计划与批次
+
+仅适用于主 checkout 绑定的 Codex 协调员。先核对安装版本和正式监听器能力 `plans: 1`。默认仍逐项提醒。普通窗格、GitHub 任务和建议协调员保持原流程。
+
+```sh
+workmux-callback worker plan guide --steps draft,tests,check:draft+tests --minutes 60 --parallel 2
+workmux-callback worker dispatch draft --plan guide --session "$SID" --brief '核对并修正快速开始'
+workmux-callback worker dispatch tests --plan guide --session "$SID" --brief '检查测试覆盖' --read-only
+workmux-callback worker pending guide
+```
+
+- 计划名和步骤 ID 用 1 至 28 个小写字母、数字或连字符，首字符须为字母。避免敏感词、凭据格式和保留字。步骤共 1 至 32 项，逗号分隔，冒号后用 `+` 列举已在左边声明的前置步骤。上例中 `check` 要等 `draft` 和 `tests` 都验收完成。声明不分配工作树，不自动执行步骤，也不替审核者提供另一棵树的差异。
+- 步骤 ID 在同一绑定内独占，建计划后使用新 ID，禁止省略 `--plan` 绕过限制。计划名不可重用。一次指定时限 1 至 1440 分钟、并发 1 至 8 项。创建时开始计时，重启不会延长。待复核、接管、失败和取消均保守占位。只认原轮次已验收的 `completed`。依赖就绪后，协调员仍需明确派发下一项。
+- `worker pending NAME` 返回计划有效性、步骤状态、准入判断和当前绑定下所有未确认批次。状态来自本地记录，实际执行前还须核对 `worker status TASK` 与原始回执。相同参数重查不会开第二个标签。换绑、策略版本变化、过期或证据不明时停止继续原流程。单项仍可查状态或按既有约定取消。计划不会杀掉运行中的进程，也不能撤销已发生的操作。
+
+协调员等待时可以结束回合。同一绑定最多有一条待领的计划唤醒。消息仅包含固定说明和随机批次号。收到后在绑定主目录按以下顺序操作。
+
+1. 仅一次调用 `workmux-callback worker collect BATCH`。失效、失败或空数组就停止。领取会登记批次，不改任务验收结果。晚到的事件另批通知。
+2. 逐项核对 `id`、`attempt` 和 `worker status TASK`。只有返回匹配的 `request` 时才能按既有授权调用 `worker review TASK --request ATTEMPT` 只读复核。该项失败或已接管立即跳过。普通事件只报状态。提案、受阻和权限问题交人工，批次不授予应用、派发或发布权限。
+3. 简报后执行 `workmux-callback worker ack BATCH`。这只确认收到提醒，不能替代 `worker verify`。已领取的批次再次领取为空。确认前有新事件也能另批通知。
+
+投递未确认、明确失败或中断时保留原批次，不自动重投。查看 `pending` 下的 `batches`。未领取时用原批次核对，已领取但未确认时按原任务 ID 对账，不用重领恢复报告。未领或未确认达五分钟后，监听器在检查时各尝试一次本机提醒。状态文件只保存在私有目录，不要手改、清空 Codex 队列或删除原回执。
+
 ### Worker 标签与找回
 
 派发可读标签需要能写入 `~/.workmux-callback/`，用于跨工作树互斥。Workmux 0.1.290 的 `status --json` 返回 `window_name`。Dashboard 默认列不含该字段，可在 `dashboard.agent_columns` 加入 `window_name`。

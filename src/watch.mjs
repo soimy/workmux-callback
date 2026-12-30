@@ -1,3 +1,4 @@
+import { remindBatches } from "./worker-inbox.mjs";
 import { headless } from "./headless.mjs";
 import { managedWorkers, observeWorker, ordinaryPane } from "./worker-watch.mjs";
 import { labelVersion } from "./worker-label.mjs";
@@ -256,6 +257,7 @@ export function watchAgents(session, thread, { dry, autoChoose, include = [] }) 
 
   let starting = false;
   let refreshDue = Infinity;
+  let batchCheck = 0;
   function refresh(baseline = false) {
     const tasks = dry ? [] : managedWorkers();
     starting = tasks.some((t) => Date.now() - t.started < 15000);
@@ -273,6 +275,14 @@ export function watchAgents(session, thread, { dry, autoChoose, include = [] }) 
         if (due) refreshDue = Math.min(refreshDue, due);
       } catch {
         log("Cannot reconcile Worker. Inspect private state.");
+      }
+    }
+    if (Date.now() >= batchCheck && latest.some(t => t.plan && t.thread === thread && t.session === session)) {
+      batchCheck = Date.now() + 15000;
+      try {
+        remindBatches(thread);
+      } catch {
+        log("Cannot reconcile Worker batches. Inspect private state.");
       }
     }
     // A managed pane never falls back to the ordinary auto-choice path.
@@ -398,7 +408,7 @@ export function watchAgents(session, thread, { dry, autoChoose, include = [] }) 
     }, 300);
   }
   refresh(true);
-  if (!dry) save("worker-listener", { session, pid: process.pid, labels: labelVersion, interactive: 1, edits: 1 });
+  if (!dry) save("worker-listener", { session, pid: process.pid, labels: labelVersion, interactive: 1, edits: 1, plans: 1 });
   let previous;
   setInterval(() => {
     if (Date.now() >= refreshDue) schedule();

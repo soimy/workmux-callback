@@ -20,6 +20,7 @@ import {
   workerPolicy,
   configureWorker,
 } from "./worker-state.mjs";
+import { checkStep, planCommand, reserveStep } from "./worker-inbox.mjs";
 import { operator } from "./local-policy.mjs";
 import { cleanup, keep, resource, takenOver } from "./worker-cleanup.mjs";
 import { background, resolveSession, run, uuid } from "./runtime.mjs";
@@ -91,6 +92,7 @@ function sameRequest(task, request) {
     task.edit === request.edit &&
     isDeepStrictEqual(task.edits, request.edits) &&
     task.testFile === request.testFile &&
+    task.plan === request.plan &&
     task.session === request.session &&
     task.thread === request.thread &&
     task.binding === request.binding &&
@@ -134,7 +136,10 @@ export function reserve(id, options, github) {
   const interactive = agent === "dst" ? dstOptions(engine, github) : agyOptions(engine, github);
   const session = resolveSession(options.session);
   const sandbox = options["read-only"] || edits ? "read-only" : "workspace-write";
+  if (options.plan !== undefined && (github || !uuid.test(thread) || !local.test(options.plan)))
+    throw new Error("Use a local Worker plan with a Codex coordinator.");
   const request = {
+    plan: options.plan,
     agent,
     ...interactive,
     edit,
@@ -158,6 +163,7 @@ export function reserve(id, options, github) {
   if (!github && options.title === undefined) checkTitle(id);
   const live = listener(session);
   if (!live) throw new Error("No live Worker listener for this Rex session.");
+  if (request.plan && live.plans !== 1) throw new Error("Restart the Worker listener with plan support.");
   if (request.interactive && (live.labels !== labelVersion || live.interactive !== 1 || (edits && live.edits !== 1)))
     throw new Error("Restart the Worker listener with interactive support.");
   const t = {
@@ -179,7 +185,8 @@ export function reserve(id, options, github) {
     promptHash: hash(prompt(t, brief, github.review.scope)),
   };
   try {
-    save(id + ".worker", t, true);
+    if (github) save(id + ".worker", t, true);
+    else reserveStep(t, () => save(id + ".worker", t, true));
   } catch (error) {
     // A concurrent dispatch won the task ID. Reapply every identity check.
     if (error.code === "EEXIST") return retry(worker(id));
@@ -207,6 +214,7 @@ export function launch(t, { brief, title }, github) {
     if (!live || (t.edits && live.edits !== 1) ||
         (t.interactive && (live.interactive !== 1 || live.labels !== labelVersion)))
       throw new Error("Worker listener stopped or incompatible.");
+    if (t.plan && live.plans !== 1) throw new Error("Worker plan listener stopped.");
     if (live.labels === labelVersion)
       claim = claimLabel(t, labelBase(t, title, github?.source));
     t.stage = "authorization";
@@ -229,6 +237,10 @@ export function launch(t, { brief, title }, github) {
     if (refreshed?.pid !== live.pid || refreshed.labels !== live.labels || refreshed.interactive !== live.interactive ||
         (t.edits && refreshed.edits !== live.edits))
       throw new Error("Worker listener changed.");
+    if (t.plan) {
+      if (refreshed.plans !== 1) throw new Error("Incompatible Worker listener.");
+      checkStep(t);
+    }
     t.started = Date.now();
     t.label = claim?.label ?? "Worker-" + t.attempt;
     if (claim) t.labels = labelVersion;
@@ -258,6 +270,8 @@ export function launch(t, { brief, title }, github) {
             t.attempt,
             message,
           ];
+    if (t.plan && (workerDecision(t) || takenOver(t) || bindingID() !== t.binding))
+      throw new Error("Worker plan changed before launch.");
     const created = background(
       session,
       t.label,
@@ -365,6 +379,7 @@ export function summary(t) {
     state,
     stage: decision?.state ?? stage,
     failure: state === "blocked" ? safeFailure(t.failure ?? progress?.failure) : undefined,
+    plan: t.plan,
     delivery: progress?.delivery,
     reviewRequested: progress?.reviewRequested,
     resource: resource(t, decision, state),
@@ -437,6 +452,7 @@ function checkDelivery(t, commit) {
 
 export function requireReview(id, request, thread) {
   const t = current(id, thread);
+  if (t.plan) checkStep(t, { review: true });
   const p = read(id + ".progress");
   if (
     workerDecision(t) ||
@@ -507,6 +523,7 @@ export function reviewWorker(id, { request, commit, thread }, source) {
 
 export function verifyWorker(id, { commit, checks, thread }) {
   const t = current(id, thread);
+  if (t.plan) checkStep(t);
   const result = summary(t);
   if (
     result.state !== "pending-review" ||
@@ -531,6 +548,7 @@ export function verifyWorker(id, { commit, checks, thread }) {
     if (bindingID() !== t.binding || takenOver(t) || workerDecision(t))
       throw new Error("Worker taken over or coordinator changed during verification.");
   }
+  if (t.plan) checkStep(t);
   save(
     id + ".decision",
     { state: "completed", commit, checks, attempt: t.attempt, verifiedAt: Date.now() },
@@ -560,6 +578,7 @@ function proposalCurrent(t, p) {
 }
 
 async function applyWorker(t) {
+  if (t.plan) checkStep(t);
   const p = read(t.id + ".progress");
   const live = listener(t.session);
   if (p?.delivery === "sending" || live?.edits !== 1 || live.interactive !== 1 ||
@@ -569,6 +588,7 @@ async function applyWorker(t) {
     requireCoordinator(t.thread);
     return pendingProposal(t, p);
   }, () => {
+    if (t.plan) checkStep(t);
     if (!isDeepStrictEqual(listener(t.session), live) || bindingID() !== t.binding ||
         !isDeepStrictEqual(worker(t.id), t))
       throw new WorkerFailure("inactive");
@@ -579,8 +599,16 @@ async function applyWorker(t) {
   };
 }
 
+function currentEvent(t, p) {
+  if (p.state === "pending-review") return evidence(t, p);
+  if (p.state === "pending-apply") return proposalCurrent(t, p);
+  return p.state === "blocked";
+}
+
 export async function workerCommand(action, id, options) {
   if (["policy", "enable", "disable"].includes(action)) return configureWorker(action, options);
+  if (["plan", "pending", "collect", "ack"].includes(action))
+    return planCommand(action, id, options, owner(), currentEvent);
   if (action === "dispatch") {
     const { task, fresh } = reserve(id, options);
     return waitForWorker(fresh ? launch(task, options) : task);
