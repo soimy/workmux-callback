@@ -137,7 +137,7 @@ workmux-callback worker verify docs --thread "$ID" --checks '已逐项核实入�
 
 1. 选择一个新的本地 ID，首字符为小写字母，后接小写字母、数字或连字符，最多 28 个字符。ID 和任务说明不要含隐私。说明限 4000 字符，会作为独立参数传入 Codex，可能出现在进程列表、Rex 和本机会话记录中。
 2. 开发使用 `worker dispatch draft-docs --session "$SID" --brief '编写快速开始并验证示例'`。从主目录已提交的 HEAD 创建 `wm-draft-docs`，保留本地未提交的修改。审核、分析使用不同 ID 并加 `--read-only`，在可信主目录以只读沙箱运行，不能取得开发工作树。
-3. 在 `workmux dashboard` 的 Agents 标签核对 Codex。派发命令只在开窗后等约 12 秒核对登记和接收，外部命令另有超时。返回任务 ID、轮次、工作区、窗口和窗格。重用相同参数只核对原任务。看到 `running` 后即可切换话题，不用等待 Worker 结束。
+3. 在 `workmux dashboard` 的 Agents 标签核对 Codex。派发命令只在开窗后等约 12 秒核对登记和接收，外部命令另有超时。返回任务 ID、标签、轮次、工作区、窗口和窗格。重用相同参数只核对原任务。看到 `running` 后即可切换话题，不用等待 Worker 结束。
 4. 在原协调员用 `worker status draft-docs` 查询。题目、审批、登录和异常只提示人工查看指定标签页。即使监听器开了代选，也不会对受管 Worker 发键。普通回调只查询状态。
 5. 在 `pending-review` 时用 `worker review draft-docs` 核对来源、轮次和报告。只读任务逐项对照原始材料，独立复现结论。开发任务另查工作树、未跟踪文件、实际差异和测试记录，独立复跑获准的检查。获准提交后用 `worker review draft-docs --commit "$SHA"` 检查提交，再用 `worker verify draft-docs --commit "$SHA" --checks '复跑文档检查通过'` 记录结论。只读任务省略提交。检查说明限 1200 字，避免链接、长标识和原始日志。
 6. `worker cancel draft-docs` 停止本地跟踪与后续确认，保留工作树、人工改动和 Rex 进程。需要中断运行时由用户核实后在对应标签页停止。已入队的消息不能撤回。
@@ -151,6 +151,20 @@ workmux-callback worker verify docs --thread "$ID" --checks '已逐项核实入�
 | `cancelled` | 本地已取消。不得复用该 ID 重启 |
 
 当前适配 Codex CLI 0.180.0 的本地会话记录和 Workmux 0.1.290 的 Agent 文件。需要可读的本地 JSONL。复核和回收要求能核实唯一的用户输入及本轮结束记录，文件超过 4 MiB 或新增输入时会保留现场。停用历史、工具升级、格式不符、超大记录或记录尚未写入时可能无法确认。首次启动超时后继续按原 ID 核对。监听器重启后会补查已接收的回合。投递结果查看 `delivery`，`sending` 长期未变、`unconfirmed` 或 `failed` 时人工核对原协调员，勿盲目重发。`--checks` 是协调员的独立检查记录。命令退出码无法证明检查覆盖够用，仍需审阅实际测试和交付物。
+
+### Worker 标签与找回
+
+派发可读标签需要能写入 `~/.workmux-callback/`，用于跨工作树互斥。Workmux 0.1.290 的 `status --json` 返回 `window_name`。Dashboard 默认列不含该字段，可在 `dashboard.agent_columns` 加入 `window_name`。
+
+两条派发命令都接受可选的 `--title`。例如在绑定的主对话执行 `worker dispatch audit --read-only --session "$SID" --title 'R1 回执诊断' --brief '核对报告字段'`，Rex 显示 `R1 回执诊断 · 只读 · Codex`。开发任务显示「开发」，引擎按实际选择显示 Codex、agy 或 dst。省略简称时用本地任务 ID。
+
+标题由协调员提炼，限 1–28 个汉字、英文字母、数字、普通空格、下划线或连字符。首字符须为汉字、英文字母或数字，末尾不留空格。拒绝控制字符、双向控制、分隔符和疑似敏感值。缺省本地名同样接受敏感检查。不要复制外部标题、正文、评论、路径、凭据或命令。
+
+在 `github take TASK` 后，可用 `github dispatch TASK --session "$SID" --title '工作流' --brief '核对变更范围'`。例如首次审核显示 `PR#8 工作流 · 初审 · Codex`，省略简称时为 `PR#8 · 初审 · Codex`。有已完成的审核记录时显示「复审」，已授权的本人 PR 加 `--fix` 才显示「修复」。Issue 显示 `#编号` 和「分析」或已获批准的「实施」。编号和动作由本地核实，不写进标题。
+
+同一 Rex 会话内重名会追加 ` · 02`、` · 03`。派发、`worker status` 和复核输出分别列出 `label` 和 `id`。只按 ID 操作，重启或换简称重试均保留原名。标题不进入任务输入，不影响分支、目录、授权或审批。旧监听器仍用 `Worker-UUID`。升级后已有标签不变，仍可查询、复核和按原条件回收。新标签在用时保持新版监听，尤其不要在失联时换回带代选的旧版。
+
+开窗结果不明时保留现场，按原 ID 查状态。监听器需确认唯一窗口、窗格、进程和本轮完整输入才能找回 Codex。一次性执行器缺少开窗回执时不启动模型。重名、改名、身份不符或原始回执缺失时不主动关窗。手改标签不能替代接管，接管前须在维护者终端确认 `worker keep TASK` 已生效。
 
 ### Worker 失败诊断
 

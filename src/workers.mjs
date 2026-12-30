@@ -22,6 +22,7 @@ import { checkWorkspace, createWorkspace, worktree } from "./workspace.mjs";
 import { sensitive } from "./prompt.mjs";
 import { hash, evidence } from "./worker-receipt.mjs";
 import { safeFailure, WorkerFailure } from "./worker-failure.mjs";
+import { checkTitle, claimLabel, labelBase, labelVersion, workerLabel } from "./worker-label.mjs";
 
 function owner(expected) {
   checkInbox();
@@ -43,7 +44,7 @@ function owner(expected) {
 function listener(session) {
   const live = read("worker-listener");
   if (live?.session === session && running() && String(live.pid) === readFileSync(lock, "utf8"))
-    return live.pid;
+    return live;
 }
 
 function prompt(t, brief, scope) {
@@ -61,6 +62,19 @@ ${t.agent === "agy" || t.agent === "dst" ? "只使用原生文件读取和搜索
 ${scope ?? ""}${brief}`;
 }
 
+function sameRequest(task, request) {
+  return (
+    (task.agent ?? "codex") === (request.agent ?? "codex") &&
+    task.edit === request.edit &&
+    task.testFile === request.testFile &&
+    task.session === request.session &&
+    task.thread === request.thread &&
+    task.binding === request.binding &&
+    task.sandbox === request.sandbox &&
+    task.briefHash === request.briefHash
+  );
+}
+
 // Reserve before provisioning. A lost response from Rex must never create a second tab.
 export function reserve(id, options, github) {
   const thread = owner(options.thread);
@@ -68,6 +82,7 @@ export function reserve(id, options, github) {
     throw new Error("Headless coordination requires --read-only.");
   if (github ? !uuid.test(id) : !local.test(id))
     throw new Error("Use a short lowercase task name for local dispatch.");
+  if (options.title !== undefined) checkTitle(options.title);
   const { brief } = options;
   if (!brief?.trim() || brief.length > 4000 || sensitive.test(brief))
     throw new Error("Use a short non-sensitive Worker brief.");
@@ -82,51 +97,57 @@ export function reserve(id, options, github) {
     throw new Error("agy and dst require --read-only or an explicit --edit and --test-file.");
   const session = resolveSession(options.session);
   const sandbox = options["read-only"] ? "read-only" : "workspace-write";
-  const existing = worker(id);
-  if (existing) {
-    if (
-      (existing.agent ?? "codex") !== agent ||
-      existing.edit !== edit ||
-      existing.testFile !== testFile ||
-      existing.session !== session ||
-      existing.thread !== thread ||
-      existing.binding !== bindingID() ||
-      existing.sandbox !== sandbox ||
-      existing.briefHash !== hash(brief)
-    )
+  const request = {
+    agent,
+    edit,
+    testFile,
+    session,
+    thread,
+    binding: bindingID(),
+    sandbox,
+    briefHash: hash(brief),
+  };
+  function retry(existing) {
+    if (!existing || !sameRequest(existing, request))
       throw new Error("Worker ID already reserved with different parameters.");
     existing.recheck = Date.now();
     save("worker-change", existing.attempt);
     return { task: existing };
   }
+  const existing = worker(id);
+  if (existing) return retry(existing);
+  if (!github && options.title === undefined) checkTitle(id);
   if (!listener(session)) throw new Error("No live Worker listener for this Rex session.");
   const t = {
     id,
-    agent,
-    edit,
-    testFile,
-    thread,
-    binding: bindingID(),
+    ...request,
     policy: workerPolicy()?.id,
-    session,
-    sandbox,
-    briefHash: hash(brief),
     attempt: randomUUID(),
     stage: "workspace",
   };
-  if (read(id + ".progress") || read(id + ".decision") || read(id + ".runner"))
+  if (read(id + ".progress") || read(id + ".decision") || read(id + ".runner")) {
+    const concurrent = worker(id);
+    if (concurrent) return retry(concurrent);
     throw new Error("Incomplete Worker reservation. Inspect manually.");
+  }
   const review = github?.review && {
     base: run("git", ["rev-parse", "HEAD"]).trim(),
     head: github.review.head,
     promptHash: hash(prompt(t, brief, github.review.scope)),
   };
-  save(id + ".worker", t, true);
+  try {
+    save(id + ".worker", t, true);
+  } catch (error) {
+    // A concurrent dispatch won the task ID. Reapply every identity check.
+    if (error.code === "EEXIST") return retry(worker(id));
+    throw error;
+  }
   return { task: t, fresh: true, review };
 }
 
-export function launch(t, brief, github) {
+export function launch(t, { brief, title }, github) {
   const { id, sandbox, session, thread } = t;
+  let claim;
   try {
     const sha = run("git", ["rev-parse", "HEAD"]).trim();
     t.workspace =
@@ -137,6 +158,11 @@ export function launch(t, brief, github) {
           : createWorkspace("wm-" + id, { sha });
     if (t.edit) developmentBase(t);
     else if (t.workspace.name) checkWorkspace(t, t.workspace.sha);
+    t.stage = "listener";
+    const live = listener(session);
+    if (!live) throw new Error("Worker listener stopped.");
+    if (live.labels === labelVersion)
+      claim = claimLabel(t, labelBase(t, title, github?.source));
     t.stage = "authorization";
     github?.authorize();
     const message = prompt(t, brief, github?.scope);
@@ -148,14 +174,17 @@ export function launch(t, brief, github) {
     }
     t.stage = "listener";
     if (
-      !listener(session) ||
       owner(thread.split(":")[1]) !== thread ||
       bindingID() !== t.binding ||
       read(id + ".decision")
     )
       throw new Error("Worker listener or authorization changed.");
+    const refreshed = listener(session);
+    if (refreshed?.pid !== live.pid || refreshed.labels !== live.labels)
+      throw new Error("Worker listener changed.");
     t.started = Date.now();
-    t.label = "Worker-" + t.attempt;
+    t.label = claim?.label ?? "Worker-" + t.attempt;
+    if (claim) t.labels = labelVersion;
     t.stage = "window";
     save(id + ".worker", t);
     const command =
@@ -189,9 +218,11 @@ export function launch(t, brief, github) {
       program(t.agent),
     );
     if (
-      !/^window:[a-f0-9-]{36}$/.test(created.window_id) ||
+      !created.window_id?.startsWith("window:") ||
+      !uuid.test(created.window_id.slice(7)) ||
       created.block_ids?.length !== 1 ||
-      !/^block:[a-f0-9-]{36}$/.test(created.block_ids[0])
+      !created.block_ids[0]?.startsWith("block:") ||
+      !uuid.test(created.block_ids[0].slice(6))
     )
       throw new Error("Invalid Worker window.");
     t.window = created.window_id;
@@ -203,6 +234,8 @@ export function launch(t, brief, github) {
     throw new Error(`Worker ${id} blocked at ${t.stage}. Inspect worker status before retrying.`, {
       cause: err,
     });
+  } finally {
+    claim?.release();
   }
   save(id + ".worker", t);
   save("worker-change", t.attempt);
@@ -243,7 +276,7 @@ export function summary(t) {
   const progress = observation?.attempt === t.attempt ? observation : undefined;
   const covered =
     !!live &&
-    live === progress?.listener &&
+    live.pid === progress?.listener &&
     progress.at >= (t.recheck ?? 0) &&
     Date.now() - progress.at < 35000;
   const ended = !!progress?.report;
@@ -255,6 +288,7 @@ export function summary(t) {
   const state = decision?.state ?? (ended || covered ? progress.state : "blocked");
   return {
     id: t.id,
+    label: workerLabel(t),
     agent: t.agent ?? "codex",
     attempt: t.attempt,
     workspace: t.workspace,
@@ -277,15 +311,25 @@ export function summary(t) {
 }
 
 export async function waitForWorker(task) {
-  for (let i = 0; task.pane && i < 60; i++) {
+  for (let i = 0; i < 60; i++) {
     const result = summary(task);
+    // A concurrent retry can see the initial ID reservation before the launcher
+    // has chosen a name. Follow only that attempt within the normal wait budget.
+    const preparing = task.recheck && task.stage === "workspace" && !task.workspace && !task.failure;
     if (
+      (!result.pane && !preparing) ||
       !result.listener ||
       result.state !== "blocked" ||
       (result.delivery && result.stage !== "listener")
     )
       return result;
     await delay(200);
+    if (preparing) {
+      const latest = worker(task.id);
+      if (latest?.attempt !== task.attempt || !sameRequest(latest, task))
+        throw new Error("Worker reservation changed during dispatch.");
+      task = { ...latest, recheck: task.recheck };
+    }
   }
   return summary(task);
 }
@@ -335,6 +379,7 @@ export function reviewWorker(id, { request, commit, thread }, source) {
   const { path, name, sha } = t.workspace;
   const review = {
     id,
+    label: workerLabel(t),
     attempt: t.attempt,
     state: p.state,
     source,
@@ -400,7 +445,7 @@ export async function workerCommand(action, id, options) {
   if (["policy", "enable", "disable"].includes(action)) return configureWorker(action, options);
   if (action === "dispatch") {
     const { task, fresh } = reserve(id, options);
-    return waitForWorker(fresh ? launch(task, options.brief) : task);
+    return waitForWorker(fresh ? launch(task, options) : task);
   }
   const terminal =
     ["keep", "cleanup"].includes(action) ||

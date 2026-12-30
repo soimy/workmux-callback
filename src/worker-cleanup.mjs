@@ -5,6 +5,7 @@ import { bindingID, read, save, worker, workerDecision, workerPolicy } from "./w
 import { evidence, registration } from "./worker-receipt.mjs";
 import { checkWorkspace } from "./workspace.mjs";
 import { idleWorker } from "./rex.mjs";
+import { rexSession, windowBlocks, workerLabel, workerWindow } from "./worker-label.mjs";
 
 function audit(t, suffix, state, reason, automatic) {
   const entry = { attempt: t.attempt, state, reason, at: Date.now(), automatic };
@@ -41,21 +42,14 @@ export function resource(t, decision, state) {
 }
 
 function location(t) {
-  const session = JSON.parse(
-    run("rex", ["--autostart=false", "session", "inspect", t.session, "--json"]),
-  );
-  if (session.session_id !== t.session || !Array.isArray(session.windows))
-    throw new Error("Unknown Rex session.");
-  const windows = session.windows.filter((w) =>
-    w.layers.some((l) => l.blocks.some((b) => b.block_id === t.pane)),
-  );
+  const session = rexSession(t.session);
   return {
-    missing: !windows.length,
+    missing: !session.windows.some((w) => windowBlocks(w).includes(t.pane)),
     background:
-      windows.length === 1 &&
-      windows[0].window_id === t.window &&
-      windows[0].label === t.label &&
-      !!session.active_window_id &&
+      workerWindow(t, session) === t.window &&
+      session.active_window_id?.startsWith("window:") &&
+      uuid.test(session.active_window_id.slice(7)) &&
+      session.windows.filter((w) => w.window_id === session.active_window_id).length === 1 &&
       session.active_window_id !== t.window,
   };
 }
@@ -140,7 +134,7 @@ export function cleanup(t, decision, automatic) {
     !p.accepted.instance ||
     !p.accepted.started ||
     p.attempt !== t.attempt ||
-    t.label !== "Worker-" + t.attempt ||
+    !workerLabel(t) ||
     p.window !== t.window ||
     p.pane !== t.pane ||
     !/^session:/.test(t.session) ||

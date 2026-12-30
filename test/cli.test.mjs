@@ -36,6 +36,7 @@ function project(t) {
   mkdirSync(cwd);
   const env = {
     HOME: home,
+    TMPDIR: home,
     PATH: process.env.PATH,
     CODEX_HOME: join(home, "config"),
     CODEX_THREAD_ID: randomUUID(),
@@ -242,7 +243,11 @@ function simulatedTools({ home, env }) {
       if (name === "codex" && args.includes("--help")) return state().old ? "queue" : "queue --resume";
       if (["agy","dsh"].includes(name) && args.includes("--help"))
         return "--conversation --input-format --settings --sandbox --session-id --permission-mode --approval-policy --json";
-      if (name === "rex" && args.includes("inspect")) return json({session_id:SID});
+      if (name === "rex" && args.includes("inspect")) return json({session_id:SID,windows:[]});
+      if (name === "rex" && args.includes("send-key")) {
+        appendFileSync("sent",args.at(-1));
+        return "";
+      }
       if (name === "rex" && args.includes("ls")) return state().gone ? PANE2 : PANE+"\\n"+PANE2;
       if (name === "rex" && args.includes("window")) {
         writeFileSync("forwarded",json(args.slice(args.indexOf("watch"))));
@@ -263,13 +268,25 @@ function simulatedTools({ home, env }) {
         const f = state();
         const pid = one ? f.pid ?? 21 : 22;
         const kind = one && f.kind;
+        if (args.includes("program_status") && f.reserveOnRead) {
+          let reserved;
+          try { reserved = readFileSync("reserved", "utf8") } catch {}
+          if (reserved) {
+            const task={id:"late",attempt:PANE.slice(6),session:SID,pane:PANE,label:"接管 · 开发 · Codex"};
+            writeFileSync(".local/workmux-callback/late.worker",json(task),{mode:0o600});
+          }
+        }
         if (args.includes("program_status")) return json({records:[{
-          app:"codex", owner:{pid}, kind, state:kind==="error" ? "error" : kind ? "blocked" : "working"
+          app:"codex", owner:{pid}, kind, updated_at:"same", state:kind==="error" ? "error" : kind ? "blocked" : "working"
         }]});
         if (args.includes("process")) return json({foreground:{
           name:"codex", cwd:root+(one?"/one":"/two"), pid:one ? f.foreground ?? pid : pid
         }});
         if (args.includes("size")) return json({rows:24});
+        if (args.includes("format") && f.menu) {
+          if (f.reserveOnRead) writeFileSync("reserved", "1");
+          return json({content:"Question 1/1\\n本项目的包管理器是什么？\\n› 1. npm\\n2. yarn\\ntab to add notes · enter to submit answer"});
+        }
         if (args.includes("format")) return json({content:"Would you like to run a command?\\n$ PRIVATE"});
       }
       if (name === "workmux") {
@@ -355,6 +372,28 @@ function callbackProject(t) {
   const collect = (id) => JSON.parse(run(cli, "collect", id));
   return { ...fixture, watch, read, update, observe, queued, batch, collect, logs: () => logs };
 }
+
+test("Worker labels exclude a newly managed pane even during the final choice check", async (t) => {
+  const { run, cwd, env, watch, read, observe, update, collect, batch } = callbackProject(t);
+  mkdirSync(join(cwd, "one"));
+  for (const dir of [cwd, join(cwd, "one")])
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ packageManager: "npm@10.0.0" }));
+  run(cli, "bind");
+  await watch("watch", "--session", env.SID, "--auto-choose");
+  const states = ["working", "working"];
+  const menu = { kind: "question", menu: true };
+  for (const index of [0, 1]) {
+    await observe(states, 0, menu);
+    const [item] = collect(batch(index));
+    assert.equal(item.allowedChoice, 1);
+    if (index === 1) update(states, 0, { ...menu, reserveOnRead: true, quiet: true });
+    run(cli, "advise", item.id, "已核对包管理器", "--choose", "1");
+    assert.equal(read("sent"), "1");
+    if (!index) await observe(states);
+  }
+  assert.ok(read(".local/workmux-callback/late.worker"));
+  assert.match(read("notifications"), /未代选/);
+});
 
 test("dst requires a sustained permission from the same process without screen reads", async (t) => {
   const { run, env, watch, observe, queued, collect, batch, update, logs } = callbackProject(t);
@@ -608,6 +647,14 @@ function workerProject(t) {
     const config=()=>JSON.parse(fs.readFileSync(join(home,"config.json")));
     if(process.env.TERMINAL || config().terminal) Object.defineProperty(process.stdin,"isTTY",{value:true});
     const closed=()=>fs.existsSync(join(home,"closed"));
+    const link=fs.linkSync;
+    fs.linkSync=(src,dest)=>{
+      link(src,dest);
+      if(config().holdLink && dest.endsWith("draft-docs.worker")) {
+        fs.writeFileSync(join(home,"linked"), "");
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,475);
+      }
+    };
     let focused=false;
     const kill=process.kill;
     process.kill=(pid,signal)=>{
@@ -644,19 +691,27 @@ function workerProject(t) {
       const workdir=t?.workspace?.path;
       if(name==="workmux" && args[0]==="status"){
         const a={project_path:root, agent_kind:"codex",pane_id:f.pane, workdir,worktree:t?.workspace?.name||"main",
-          branch:t?.workspace?.name||"main",status:f.status,window_name:t?.label};
+          branch:t?.workspace?.name||"main",status:f.status,window_name:f.agentLabel??t?.label};
         const agents=(!t?.pane&&!f.recovered)||f.missing||closed()?[]:[a];
+        if(f.duplicateAgent) agents.push({...a});
         if(f.sibling) agents.push({...a,pane_id:f.sibling,window_name:"other"});
         return json({context:{backend:"rex",instance:f.instance||"fixture"},scope:{repository:root},agents});
       }
       if(name==="rex"){
         if(args.includes("session")){
           if(f.offline)throw Error("offline");
+          if(f.downgrade && t && !t.label) {
+            const marker=join(folder,"worker-listener");
+            const {session,pid}=JSON.parse(fs.readFileSync(marker));
+            fs.writeFileSync(marker,json({session,pid}));
+          }
           const blocks=f.moved||closed()?[]:[{block_id:f.pane}];
           if(f.sibling)blocks.push({block_id:f.sibling});
           return json({session_id:args.includes("other")?"session:"+f.thread:f.sid,
-            active_window_id:f.focus||focused?f.window:"window:"+f.thread,
-            windows:[{window_id:f.window,label:t?.label,layers:[{blocks}]}]});
+            active_window_id:f.invalidFocus?"unknown":f.focus||focused?f.window:"window:"+f.thread,
+            windows:[{window_id:f.window,label:f.label??t?.label,layers:[{blocks}]},
+              {window_id:"window:"+f.thread,label:"main",layers:[]},
+              ...(f.duplicate?[{window_id:"window:"+f.thread,label:t?.label,layers:[{blocks:[]}]}]:[])]});
         }
         if(args.includes("window")){
           log("launches",args);
@@ -672,6 +727,7 @@ function workerProject(t) {
         }
         if(!args.includes(f.sid))throw Error("wrong session");
         if(args.includes("ls"))return f.moved||closed()?"":f.pane;
+        if(args.includes("send-key"))log("keys",args);
         if(!args.includes(f.pane))throw Error("wrong pane");
         if(args.includes("inspect"))return json({block:{window_id:f.wrongWindow?"window:"+f.thread:f.window}});
         if(f.headless && args.includes("process"))
@@ -908,6 +964,7 @@ test("Worker pins the coordinator, requires fresh receipt and scope, recovers on
   assert.equal((await exit)[0], 0);
   const task = JSON.parse(out);
   assert.equal(task.state, "running");
+  assert.equal(task.label, "draft-docs · 开发 · Codex");
   assert.equal(task.failure, undefined);
   assert.equal(dispatch().attempt, task.attempt);
   assert.equal(lines("launches").length, 1);
@@ -982,6 +1039,206 @@ test("Worker keeps a worktree on uncertain launch and never silently relaunches"
   assert.equal(f.lines("launches").length, 1);
   assert.equal(f.cmd("cancel").state, "cancelled");
   assert.equal(f.dispatch().state, "cancelled");
+});
+
+test("Worker labels bind the first title to the attempt, never to the prompt or checkout", async (t) => {
+  const f = workerProject(t);
+  const stop = await f.start();
+  const title = "R1 回执诊断";
+  const label = title + " · 开发 · Codex";
+  f.update({ failure: true });
+  assert.throws(() => f.dispatch("--title", title), /blocked at window/);
+  const task = f.status();
+  assert.equal(task.label, label);
+  assert.equal(task.workspace.name, "wm-draft-docs");
+  const [call] = f.lines("launches");
+  assert.equal(call[call.indexOf(f.config.sid) + 1], label);
+  assert.ok(call.includes("--focus=false"));
+  assert.ok(!call.at(-1).includes(title));
+  await stop();
+  f.record({ done: true });
+  f.update({ recovered: true, failure: false });
+  await f.start();
+  await until(() => f.progress().report);
+  assert.equal(f.cmd("review").label, label);
+  assert.equal(f.dispatch("--title", "其他标题").label, label);
+  assert.equal(f.dispatch().attempt, task.attempt);
+  assert.equal(f.lines("launches").length, 1);
+  assert.ok(!f.lines("queue")[0].at(-1).includes(title));
+});
+
+test("Worker labels reject unsafe titles before reservation or provisioning", async (t) => {
+  const f = workerProject(t);
+  await f.start();
+  const help = f.run(cli, "--help");
+  assert.match(help, /worker dispatch .*\[--title TITLE\]/);
+  assert.match(help, /github dispatch .*\[--title TITLE\]/);
+  assert.throws(() => f.cmd("status", "--title", "test"), /workmux-callback/);
+  for (const title of ["", "  ", "abc\n", "a\tb", "x\u202ey", "x\u200by", "foo · 02",
+    "PR#7 修复", "a/b", "a\\b", "a|b", "密钥", "ghp_example", "测试sk-example", "ASIA" + "Q".repeat(16), "token x", "题".repeat(29)]) {
+    const result = spawnSync(process.execPath,
+      [cli, "worker", "dispatch", "draft-docs", ...f.args, "--title", title], f.options);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Invalid Worker title/);
+    assert.doesNotMatch(result.stderr, /ghp_example/);
+  }
+  assert.equal(existsSync(join(f.inbox, "draft-docs.worker")), false);
+  assert.throws(() => f.run(cli, "worker", "dispatch", "secret-test", ...f.args),
+    /Invalid Worker title/);
+  assert.equal(f.lines("adds").length + f.lines("launches").length, 0);
+});
+
+test("Worker labels reject an uncertain focus before cleanup", async (t) => {
+  const f = await finishedWorker(t);
+  f.verify();
+  f.update({ invalidFocus: true });
+  f.cleanup();
+  assert.equal(f.lines("closes").length, 0);
+});
+
+test("Worker labels keep a recovered and renamed pane managed across sessions", async (t) => {
+  const { run, cwd, env, watch, observe, queued } = callbackProject(t);
+  mkdirSync(join(cwd, "one"));
+  run(cli, "bind");
+  const task = {
+    id: "recovered", attempt: randomUUID(), session: "session:" + randomUUID(),
+    label: "已领取 · 开发 · Codex",
+  };
+  const progress = { attempt: task.attempt, pane: env.PANE, window: "window:" + randomUUID() };
+  for (const [suffix, data] of [[".worker", task], [".progress", progress]])
+    writeFileSync(join(cwd, ".local/workmux-callback/recovered" + suffix), JSON.stringify(data), { mode: 0o600 });
+  await watch("watch", "--session", env.SID, "--auto-choose");
+  await observe(["working", "working"], 0, { kind: "question", menu: true });
+  assert.equal(queued().length, 0);
+});
+
+test("Worker labels handle a concurrent retry during exclusive link publication", async (t) => {
+  const f = workerProject(t);
+  await f.start();
+  f.update({ failure: true, holdLink: true });
+  const args = [cli, "worker", "dispatch", "draft-docs", ...f.args, "--title"];
+  const proc = spawn(process.execPath, [...args, "首发"], f.options);
+  const ended = once(proc, "close");
+  await until(() => existsSync(join(f.home, "linked")));
+  const retry = spawnSync(process.execPath, [...args, "重试"], f.options);
+  await ended;
+  assert.equal(JSON.parse(retry.stdout || "{}").label, "首发 · 开发 · Codex");
+  assert.equal(f.lines("launches").length, 1);
+});
+
+test("Worker labels reserve concurrent names atomically, honoring existing Rex tabs", async (t) => {
+  const f = workerProject(t);
+  const stop = await f.start();
+  const label = "并发 · 只读 · Codex";
+  f.update({ failure: true, label });
+  const jobs = ["first", "second", "third"];
+  await Promise.all(jobs.map(async (id) => {
+    const proc = spawn(process.execPath,
+      [cli, "worker", "dispatch", id, ...f.args, "--read-only", "--title", "并发"], f.options);
+    assert.equal((await once(proc, "exit"))[0], 1);
+  }));
+  const names = () => jobs.map((id) => JSON.parse(f.run(cli, "worker", "status", id)).label);
+  const allocated = names();
+  assert.deepEqual([...allocated].sort(), ["02", "03", "04"].map((n) => label + " · " + n));
+  await stop();
+  f.update({ label: undefined });
+  await f.start();
+  assert.deepEqual(names(), allocated);
+  assert.equal(f.lines("launches").length, 3);
+});
+
+test("Worker labels on a concurrent retry cannot change the reservation or open a second tab", async (t) => {
+  const f = workerProject(t);
+  await f.start();
+  f.update({ failure: true });
+  const titles = ["命名甲", "命名乙", "命名丙"];
+  const receipts = await Promise.all(titles.map(async (title) => {
+    const proc = spawn(process.execPath,
+      [cli, "worker", "dispatch", "draft-docs", ...f.args, "--title", title], f.options);
+    const output = [];
+    proc.stdout.on("data", (data) => output.push(data));
+    assert.equal((await once(proc, "close"))[0], 1);
+    if (output.length) return JSON.parse(Buffer.concat(output));
+  }));
+  const { attempt, label } = f.status();
+  assert.equal(f.lines("adds").length, 1);
+  assert.equal(f.lines("launches").length, 1);
+  const [call] = f.lines("launches");
+  assert.ok(call.includes(label));
+  assert.ok(call.at(-1).includes(attempt));
+  assert.ok(titles.some((title) => label === title + " · 开发 · Codex"));
+  assert.deepEqual(receipts.filter(Boolean).map((r) => [r.attempt, r.label]),
+    [[attempt, label], [attempt, label]]);
+});
+
+test("Worker labels use the UUID with a legacy listener and remain reviewable after upgrade", async (t) => {
+  const f = workerProject(t);
+  const stop = await f.start();
+  const marker = join(f.inbox, "worker-listener");
+  const { session, pid, labels } = JSON.parse(readFileSync(marker));
+  assert.equal(labels, 1);
+  writeFileSync(marker, JSON.stringify({ session, pid }));
+  const proc = spawn(process.execPath,
+    [cli, "worker", "dispatch", "draft-docs", ...f.args, "--read-only", "--title", "交接"], f.options);
+  const exit = once(proc, "exit");
+  await until(() => f.lines("launches").length);
+  const { attempt, label } = f.status();
+  assert.equal(label, "Worker-" + attempt);
+  assert.ok(f.lines("launches")[0].includes(label));
+  f.record({ done: true });
+  assert.equal((await exit)[0], 0);
+  await stop();
+  await f.start();
+  assert.equal(f.dispatch("--read-only").label, label);
+  assert.equal(f.cmd("review").label, label);
+  assert.equal(f.cmd("verify", "--checks", "Reviewed").state, "completed");
+  assert.equal(f.terminal("cleanup", "draft-docs").resource.state, "cleaned");
+  assert.equal(f.lines("closes").length, 1);
+  assert.equal(f.lines("launches").length, 1);
+});
+
+test("Worker labels stop before opening if the listener changes capability mid-dispatch", async (t) => {
+  const f = workerProject(t);
+  await f.start();
+  f.update({ downgrade: true });
+  assert.throws(() => f.dispatch("--read-only"), /blocked at listener/);
+  assert.equal(f.status().stage, "listener");
+  assert.equal(f.lines("launches").length, 0);
+});
+
+test("Worker labels never select a lost, ambiguous or renamed development pane", async (t) => {
+  const f = workerProject(t);
+  await f.start();
+  f.update({ failure: true });
+  assert.throws(() => f.dispatch(), /blocked at window/);
+  f.record();
+  f.update({ recovered: true, duplicate: true, question: true });
+  await until(() => f.progress().stage === "window");
+  assert.equal(f.progress().accepted, undefined);
+  for (const patch of [
+    { duplicate: false, duplicateAgent: true },
+    { duplicateAgent: false, label: "人工改名" },
+    { agentLabel: "人工改名" },
+  ]) {
+    f.update(patch);
+    await delay(650);
+    assert.equal(f.progress().accepted, undefined);
+    assert.equal(f.lines("queue").length, 0);
+  }
+  f.update({ label: undefined, agentLabel: undefined, question: false });
+  await until(() => f.progress().accepted);
+  f.update({ label: "人工接管", agentLabel: "人工接管", question: true });
+  await until(() => f.progress().stage === "window");
+  assert.equal(f.status().pane, f.config.pane);
+  assert.equal(f.lines("launches").length, 1);
+  assert.ok(f.lines("queue").every((a) => a.at(-1).includes("worker status")));
+  assert.equal(f.lines("keys").length + f.lines("closes").length, 0);
+  // Completion from the already pinned turn remains usable after process exit,
+  // even if Workmux has not yet removed the agent.
+  f.update({ label: undefined, agentLabel: undefined, question: false, old: true });
+  f.record({ done: true });
+  await until(() => f.progress().report);
+  assert.equal(f.status().state, "pending-review");
 });
 
 test("Worker timeout with an empty tab stays blocked, cancellation suppresses late callbacks", async (t) => {
@@ -1130,6 +1387,7 @@ for (const agent of ["agy", "dst"]) {
       const dispatch = () => f.dispatch("--read-only", "--agent", agent);
       const task = dispatch();
       assert.equal(task.agent, agent);
+      assert.equal(task.label, "draft-docs · 只读 · " + agent);
       assert.ok(["running", "pending-review"].includes(task.state));
       await until(() => f.progress().report && f.lines("queue").length);
       assert.equal(dispatch().state, "pending-review");
@@ -1277,12 +1535,15 @@ async function finishedWorker(t, ...flags) {
     f.options,
   );
   const exit = once(child, "exit");
+  let output = "";
+  child.stdout.on("data", (data) => { output += data; });
+  child.stderr.on("data", (data) => { output += data; });
   t.after(() => {
     if (child.exitCode === null) child.kill();
   });
   await until(() => f.lines("launches").length && existsSync(join(f.inbox, "worker-change")));
   f.record({ done: true });
-  assert.equal((await exit)[0], 0);
+  assert.equal((await exit)[0], 0, output);
   await until(() => f.progress().delivery === "queued");
   f.verify = () => f.cmd("verify", "--checks", "Independently compared heading");
   f.cleanup = () => f.terminal("cleanup", "draft-docs").resource;
@@ -1354,6 +1615,18 @@ test("Worker cleanup waits across listener restart and removes only the exact pa
   assert.equal(f.lines("launches").length, 1);
 });
 
+test("Worker labels cannot be substituted in the reservation and the live tab together", async (t) => {
+  const f = await finishedWorker(t);
+  f.verify();
+  const file = join(f.inbox, "draft-docs.worker");
+  const task = JSON.parse(readFileSync(file));
+  task.label = "其他 · 只读 · Codex";
+  writeFileSync(file, JSON.stringify(task));
+  assert.equal(f.status().label, undefined);
+  assert.equal(f.cleanup().reason, "missing-identity");
+  assert.equal(f.lines("closes").length, 0);
+});
+
 test("Worker manual retry handles preflight failure, uncertain close and a replaced process", async (t) => {
   const f = await finishedWorker(t);
   f.verify();
@@ -1384,6 +1657,9 @@ for (const [reason, patch] of [
   ["process-or-input-changed", { input: true }],
   ["process-or-input-changed", { old: true }],
   ["window-or-focus-changed", { focus: true }],
+  ["window-or-focus-changed", { label: "交接" }],
+  ["window-or-focus-changed", { duplicate: true }],
+  ["agent-changed", { agentLabel: "手动改名" }],
   ["window-or-focus-changed", { takeFocus: true }],
   ["owner-changed", { started: "reused" }],
   ["turn-or-evidence-changed", { extra: true }],
@@ -1559,7 +1835,7 @@ test("development refuses a failed test despite a model success claim and preser
   assert.throws(() => f.cmd("verify", "--checks", "Manual"), /evidence/);
 });
 
-for (const action of ["cancel", "keep", "dirty", "late edit", "ambiguous"]) {
+for (const action of ["cancel", "keep", "rename", "dirty", "late edit", "ambiguous"]) {
   test("development leaves the worktree alone after " + action, async (t) => {
     const f = await developmentProject(t, "agy");
     f.env.HOLD = "1";
@@ -1575,6 +1851,7 @@ for (const action of ["cancel", "keep", "dirty", "late edit", "ambiguous"]) {
     const file = join(workspace.path, "value.mjs");
     if (action === "cancel") f.cmd("cancel");
     if (action === "keep") f.terminal("keep", "draft-docs");
+    if (action === "rename") f.update({ label: "维护者接管" });
     if (action === "dirty") writeFileSync(file, "human work");
     writeFileSync(join(f.home, "release"), "");
     await until(() => JSON.parse(readFileSync(join(f.inbox, "draft-docs.runner"))).failed);

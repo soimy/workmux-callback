@@ -30,12 +30,20 @@ export function loadPolicy(kind) {
     return JSON.parse(readFileSync(file(kind), "utf8"));
 }
 
+export function privateDirectory() {
+  if (!privatePath(dir, true)) {
+    mkdirSync(dir, { mode: 0o700, recursive: true });
+    if (!privatePath(dir, true)) throw new Error("Missing private directory.");
+  }
+  return dir;
+}
+
 export function writePolicy(kind, config) {
   if (!config) {
     if (privatePath(dir, true) && privatePath(file(kind))) rmSync(file(kind));
     return;
   }
-  if (!privatePath(dir, true)) mkdirSync(dir, { mode: 0o700 });
+  privateDirectory();
   privatePath(file(kind));
   const temp = join(dir, randomUUID());
   writeFileSync(temp, JSON.stringify(config), { mode: 0o600, flag: "wx" });

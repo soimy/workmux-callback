@@ -1,5 +1,6 @@
 import { headless } from "./headless.mjs";
-import { managedWorkers, observeWorker } from "./worker-watch.mjs";
+import { managedWorkers, observeWorker, ordinaryPane } from "./worker-watch.mjs";
+import { labelVersion } from "./worker-label.mjs";
 import { save } from "./worker-state.mjs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -236,7 +237,10 @@ export function watchAgents(session, thread, { dry, autoChoose, include = [] }) 
       if (reply.choice) {
         let sent = false;
         try {
-          sent = autoChoose && event.allowedChoice != null && choose(event, reply.choice);
+          sent =
+            autoChoose &&
+            event.allowedChoice != null &&
+            choose(event, reply.choice, (a) => ordinaryPane(session, managedWorkers(true))(a));
         } catch {
           log(`choice could not be verified for ${name}`);
         }
@@ -261,27 +265,18 @@ export function watchAgents(session, thread, { dry, autoChoose, include = [] }) 
     const snapshotAt = Date.now();
     const snapshot = agents(session, readers, include);
     refreshDue = Infinity;
-    for (const t of tasks) {
+    // Dispatch may have written a new reservation while Workmux was queried.
+    const latest = dry ? [] : managedWorkers();
+    for (const t of latest) {
       try {
-        const due = observeWorker(
-          t,
-          snapshot.find((a) => (t.pane ? a.pane_id === t.pane : a.window_name === t.label)),
-          thread,
-          session,
-          advisor,
-        );
+        const due = observeWorker(t, snapshot, thread, session, advisor);
         if (due) refreshDue = Math.min(refreshDue, due);
       } catch {
         log("Cannot reconcile Worker. Inspect private state.");
       }
     }
     // A managed pane never falls back to the ordinary auto-choice path.
-    const current = snapshot.filter(
-      (a) =>
-        a.workdir !== process.cwd() &&
-        !/^Worker-[a-f0-9-]{36}$/.test(a.window_name) &&
-        !tasks.some((t) => t.pane === a.pane_id),
-    );
+    const current = snapshot.filter(ordinaryPane(session, latest));
     const active = new Set(current.map((a) => a.pane_id));
     for (const [pane, prev] of seen) {
       if (!active.has(pane)) {
@@ -403,7 +398,7 @@ export function watchAgents(session, thread, { dry, autoChoose, include = [] }) 
     }, 300);
   }
   refresh(true);
-  if (!dry) save("worker-listener", { session, pid: process.pid });
+  if (!dry) save("worker-listener", { session, pid: process.pid, labels: labelVersion });
   let previous;
   setInterval(() => {
     if (Date.now() >= refreshDue) schedule();

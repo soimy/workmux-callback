@@ -170,7 +170,7 @@ export function agents(session, readers, include = []) {
       }
     }
   }
-  return result.map((a) => ({ ...a, session }));
+  return result.map((a) => ({ ...a, session, instance: snapshot.context.instance }));
 }
 
 export function notify(name, body) {

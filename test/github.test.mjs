@@ -31,7 +31,7 @@ function project(t, slug = "example/tool", id = 17) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const fixture = { slug, id, pages: {}, time: start };
   const loader = join(home, "fixture.mjs");
-  const env = { PATH: process.env.PATH, HOME: root, CODEX_THREAD_ID: randomUUID() };
+  const env = { PATH: process.env.PATH, HOME: root, TMPDIR: root, CODEX_THREAD_ID: randomUUID() };
   const options = { cwd: home, env, encoding: "utf8", stdio: "pipe" };
   const git = (...args) => execFileSync("git", args, options);
   git("init", "-q");
@@ -52,7 +52,12 @@ function project(t, slug = "example/tool", id = 17) {
     const exec=cp.execFileSync;
     cp.execFileSync=(name,args,opts)=>{
       if(name==="rex" && f.worker){
-        if(args.includes("inspect"))return JSON.stringify({session_id:f.worker.session,block:{window_id:f.worker.window}});
+        if(args.includes("inspect")){
+          const file=".local/workmux-callback/"+f.worker.id+".worker";
+          const label=fs.existsSync(file)?JSON.parse(fs.readFileSync(file)).label:undefined;
+          return JSON.stringify({session_id:f.worker.session,block:{window_id:f.worker.window},
+            windows:[{window_id:f.worker.window,label,layers:[{blocks:[{block_id:f.worker.pane}]}]}]});
+        }
         if(args.includes("process"))return JSON.stringify({foreground:{name:"codex",cwd:process.cwd(),pid:23}});
         if(args.includes("program_status"))return JSON.stringify({records:[{app:"codex",state:"done",owner:{pid:23}}]});
         if(!args.includes("window"))throw Error("unexpected Rex action");
@@ -81,14 +86,15 @@ function project(t, slug = "example/tool", id = 17) {
           const agents=process.env.HOME+"/.local/state/workmux/agents/";
           fs.mkdirSync(agents,{recursive:true});
           fs.writeFileSync(agents+"rex__"+encodeURIComponent(f.worker.pane)+".json",JSON.stringify({
-            pane_key:{backend:"rex",pane_id:f.worker.pane},workdir:cwd,owner:{pid:23},
+            pane_key:{backend:"rex",pane_id:f.worker.pane,instance:"fixture"},workdir:cwd,owner:{pid:23,started:"123"},
             agent_kind:"codex",agent_session_id:accepted.id
           }));
           // Let the dispatch transaction commit, then run the real listener inspection.
           setImmediate(async()=>{
             const {observeWorker}=await import("${new URL("../src/worker-watch.mjs", import.meta.url).href}");
             const task=JSON.parse(fs.readFileSync(dir+id+".worker"));
-            observeWorker(task,{agent_kind:"codex",pane_id:f.worker.pane,session:task.session,workdir:cwd},
+            observeWorker(task,[{agent_kind:"codex",pane_id:f.worker.pane,session:task.session,
+              window_name:task.label,instance:"fixture",workdir:cwd}],
               task.thread,task.session);
           });
         } else fs.writeFileSync(dir+id+".progress",JSON.stringify({listener:f.worker.pid,attempt,accepted,
@@ -1313,6 +1319,7 @@ function workerListener(p, id) {
   const session = "session:" + randomUUID();
   f.worker = {
     session,
+    labels: 1,
     pid: process.pid,
     id,
     window: "window:" + randomUUID(),
@@ -1345,7 +1352,11 @@ test("Worker GitHub dispatch is claim-only, external review stays read-only and 
   gh("take", id);
   assert.throws(() => gh("dispatch", id, ...args, "--fix"), /permission/);
   assert.equal(calls("window").length, 0);
-  const job = gh("dispatch", id, ...args);
+  assert.throws(() => gh("dispatch", id, ...args, "--title", "#8 修复"), /Invalid Worker title/);
+  const job = gh("dispatch", id, ...args, "--title", "工作流");
+  assert.equal(job.label, "PR#7 工作流 · 初审 · Codex");
+  assert.ok(calls("window")[0].includes(job.label));
+  assert.doesNotMatch(calls("window")[0].at(-1), /工作流/);
   assert.equal(job.sandbox, "read-only");
   assert.equal(job.workspace.path, p.home);
   assert.equal(calls("workmux").length, 0);
@@ -1367,6 +1378,7 @@ test("Worker GitHub dispatch is claim-only, external review stays read-only and 
   pr.head.sha = head;
   assert.throws(() => gh("review", id, "--request", job.attempt), /active Worker review/);
   const review = gh("review", id);
+  assert.equal(review.label, job.label);
   assert.equal(review.source.number, 7);
   assert.equal(review.source.head, head);
   assert.equal(review.state, "pending-review");
@@ -1394,6 +1406,46 @@ test("Worker GitHub dispatch is claim-only, external review stays read-only and 
   assert.equal(calls("post").length, 0);
 });
 
+test("Worker labels distinguish a repeat PR review from a separately authorized fix", (t) => {
+  const p = routedProject(t);
+  const { admin, gh, f, commit, snapshot, comment, poll, task, calls } = p;
+  admin("enable", "--as", me.login, "--actions", "review,fix", "--fix-branch", "7:topic");
+  f.time += 10000;
+  f.remoteHead = commit();
+  snapshot(7, f.remoteHead, me);
+  f.pages["/branches/topic:1"] = {
+    data: { name: "topic", protected: false, commit: { sha: f.remoteHead } },
+  };
+  poll();
+  const first = task(7);
+  gh("take", first.id);
+  gh("finish", first.id, "--result", "Reviewed first revision");
+  f.time += 60000;
+  comment(7, other, 20, (f.time - start) / 1000);
+  poll();
+  const second = task(7);
+  gh("take", second.id);
+  const args = workerListener(p, second.id);
+  const review = gh("dispatch", second.id, ...args);
+  assert.equal(review.label, "PR#7 · 复审 · Codex");
+  assert.equal(review.sandbox, "read-only");
+  assert.throws(() => gh("dispatch", second.id, ...args, "--fix"), /different parameters/);
+  gh("verify", second.id, "--checks", "Verified feedback");
+  gh("finish", second.id, "--result", "Reviewed feedback");
+  f.time += 60000;
+  comment(7, other, 21, (f.time - start) / 1000);
+  poll();
+  const third = task(7);
+  gh("take", third.id);
+  f.worker.id = third.id;
+  const fix = gh("dispatch", third.id, ...args, "--fix", "--title", "边界");
+  assert.equal(fix.label, "PR#7 边界 · 修复 · Codex");
+  assert.equal(fix.workspace.name, "wm-pr-7-" + third.id.slice(0, 12));
+  assert.equal(fix.sandbox, "workspace-write");
+  assert.equal(calls("window").length, 2);
+  assert.doesNotMatch(JSON.stringify(calls("window")), /PRIVATE/);
+});
+
 test("Worker triage cannot develop; approved Issue reuses isolated workspace and verifies only its delivery", (t) => {
   const p = routedProject(t);
   const { gh, f, ticket, task, admin, poll, calls, commit, git } = p;
@@ -1406,7 +1458,9 @@ test("Worker triage cannot develop; approved Issue reuses isolated workspace and
   gh("take", id);
   const args = workerListener(p, id);
   assert.throws(() => gh("dispatch", id, ...args, "--fix"), /Expected a PR/);
-  assert.equal(gh("dispatch", id, ...args).sandbox, "read-only");
+  const triage = gh("dispatch", id, ...args);
+  assert.equal(triage.sandbox, "read-only");
+  assert.equal(triage.label, "#8 · 分析 · Codex");
   assert.equal(calls("workmux").length, 0);
   assert.throws(() => gh("propose", id, "--plan", "Not verified"), /verification/);
   gh("verify", id, "--checks", "Checked issue");
@@ -1417,7 +1471,8 @@ test("Worker triage cannot develop; approved Issue reuses isolated workspace and
   f.pages["/branches/main:1"] = { data: { name: "main", commit: { sha: base } } };
   const { workspace } = gh("workspace", next.id);
   f.worker.id = next.id;
-  const job = gh("dispatch", next.id, ...args);
+  const job = gh("dispatch", next.id, ...args, "--title", "文档");
+  assert.equal(job.label, "#8 文档 · 实施 · Codex");
   assert.equal(job.workspace.path, workspace.path);
   assert.equal(calls("workmux").length, 1);
   assert.ok(calls("window")[1].at(-1).includes(plan.text));

@@ -32,15 +32,15 @@ const help = `workmux-callback · Workmux → Rex → Codex / agy / dst
   watch  --session NAME|ID [--thread ID] [--include agy,dst] [--auto-choose] [--dry-run]
   collect BATCH
   advise TICKET 'ADVICE' [--choose N]
-  worker dispatch NAME --session NAME|ID --brief TEXT [--agent codex|agy|dst] [--read-only]
-  worker dispatch NAME --session NAME|ID --brief TEXT --agent agy|dst --edit FILE --test-file FILE
+  worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] [--agent codex|agy|dst] [--read-only]
+  worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] --agent agy|dst --edit FILE --test-file FILE
   worker status|cancel TASK
   worker review NAME [--commit SHA]
   worker verify NAME --checks TEXT [--commit SHA]
   worker enable [--auto-review] [--auto-cleanup [--delay SECONDS]]
   worker policy|disable
   worker keep|cleanup TASK
-  github dispatch TASK --session NAME|ID --brief TEXT [--fix]
+  github dispatch TASK --session NAME|ID --brief TEXT [--title TITLE] [--fix]
   github review TASK [--commit SHA]
   github verify TASK --checks TEXT [--commit SHA]
   github subscribe OWNER/REPO [--host HOST] [--ignore-author LOGIN] [--ignore-comments LOGIN] [--ignore-bots]
@@ -65,6 +65,9 @@ Use --include to monitor additional agents. Auto-choice and GitHub require Codex
 agy/dst Workers require --read-only or a Codex coordinator and an explicit edit/test pair.
 With a headless coordinator pass --thread ID to local worker commands at a maintainer terminal.
 Worker dispatch requires the bound coordinator and live watch. Reuse the same task ID to inspect.
+TITLE is a local display hint (1–28 Han characters, ASCII letters, digits, spaces, _ or -).
+Omit external text, secrets and GitHub numbers. Retries keep the original label.
+Legacy listeners use Worker-UUID. Use id for all operations, never label.
 Only running or pending-review confirms receipt. Verify separately after independent checks.
 Worker automation is off by default. Local maintainers can opt in for new attempts.
 Review is read-only. Cleanup waits 60 seconds by default and preserves all worktrees.
@@ -144,6 +147,7 @@ async function main() {
       result: { type: "string" },
       review: { type: "string" },
       brief: { type: "string" },
+      title: { type: "string" },
       checks: { type: "string" },
       fix: { type: "boolean" },
       "read-only": { type: "boolean" },
@@ -159,7 +163,7 @@ async function main() {
   if (command === "worker") {
     const [action, id] = args;
     const allowed = {
-      dispatch: ["session", "brief", "read-only", "agent", "edit", "test-file"],
+      dispatch: ["session", "brief", "title", "read-only", "agent", "edit", "test-file"],
       enable: ["auto-review", "auto-cleanup", "delay"],
       disable: [],
       policy: [],
@@ -213,7 +217,7 @@ async function main() {
       reconcile: [],
       approve: ["plan"],
       take: [],
-      dispatch: ["session", "brief", "fix"],
+      dispatch: ["session", "brief", "title", "fix"],
       review: ["commit", "request"],
       verify: ["commit", "checks"],
       workspace: [],

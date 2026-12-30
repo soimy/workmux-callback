@@ -305,6 +305,19 @@ function workerScope(sub, t, fix) {
   );
 }
 
+// Same-head feedback can reopen a completed review without updating previousHead.
+function workerSource(db, t, fix) {
+  const number = positive(t.number);
+  if (t.kind === "issue" && !fix && ["triage", "implement"].includes(t.action))
+    return { number: "#" + number, action: t.action === "implement" ? "实施" : "分析" };
+  if (t.kind === "pr" && t.action === "review")
+    return {
+      number: "PR#" + number,
+      action: fix ? "修复" : history(db, number, "review").length ? "复审" : "初审",
+    };
+  throw new Error("Unknown GitHub Worker action.");
+}
+
 export function taskCommand(db, sub, action, id, options) {
   const local = ["approve", "expedite", "cancel", "recover", "reconcile"].includes(action);
   if (local) operator();
@@ -452,7 +465,8 @@ export function taskCommand(db, sub, action, id, options) {
       const { review } = t.worker;
       if (review && (review.head !== row.head?.sha || !validHead(review.base)))
         throw new Error("Unconfirmed GitHub review target.");
-      const started = launch(task, options.brief, {
+      const started = launch(task, options, {
+        source: workerSource(db, t, options.fix),
         review,
         scope: workerScope(sub, t, options.fix),
         prepare() {

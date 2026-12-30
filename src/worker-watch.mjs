@@ -8,15 +8,17 @@ import { digest } from "./local-policy.mjs";
 import { outcome, receipt, registration, runnerRecord, runnerReport } from "./worker-receipt.mjs";
 import { worktree } from "./workspace.mjs";
 import { diagnose, failure, safeFailure } from "./worker-failure.mjs";
+import { rexSession, windowBlocks, workerWindow } from "./worker-label.mjs";
 
-export function managedWorkers() {
+export function managedWorkers(strict = false) {
   const tasks = [];
   for (const name of readdirSync(inbox)) {
     if (name.endsWith(".worker")) {
       try {
         const t = worker(name.slice(0, -7));
-        if (t?.label) tasks.push(t);
-      } catch {
+        if (t?.label || t?.pane) tasks.push(t);
+      } catch (err) {
+        if (strict) throw err;
         log("Invalid Worker reservation. Inspect private state.");
       }
     }
@@ -28,7 +30,44 @@ function completed({ failure, ...report }) {
   return { state: report.passed ? "pending-review" : "blocked", stage: "done", report, failure };
 }
 
-function inspect(t, agent, progress) {
+// Use every plausible match to EXCLUDE ordinary tickets. Acceptance below
+// requires unique attribution and the original input, never just a name.
+export function ordinaryPane(session, tasks) {
+  const panes = new Set();
+  const windows = new Set();
+  const labels = new Set();
+  const paths = new Set();
+  for (const t of tasks) {
+    if (t.pane) panes.add(t.pane);
+    if (t.workspace?.name) paths.add(t.workspace.path);
+    if (t.session === session && t.label) labels.add(t.label);
+    if (t.window) windows.add(t.window);
+    if (!t.pane) {
+      const progress = read(t.id + ".progress");
+      if (progress?.attempt === t.attempt && progress.pane) {
+        panes.add(progress.pane);
+        windows.add(progress.window);
+      }
+    }
+  }
+  const managedLabel = (name) =>
+    labels.has(name) ||
+    /^Worker-[a-f0-9-]{36}$/i.test(name) ||
+    / · (开发|只读|分析|实施|初审|复审|修复) · (Codex|agy|dst)( · \d+)?$/.test(name);
+  if (labels.size || windows.size) {
+    for (const w of rexSession(session).windows) {
+      if (windows.has(w.window_id) || managedLabel(w.label))
+        for (const id of windowBlocks(w)) panes.add(id);
+    }
+  }
+  return (a) =>
+    a.workdir !== process.cwd() &&
+    !paths.has(a.workdir) &&
+    !panes.has(a.pane_id) &&
+    !managedLabel(a.window_name);
+}
+
+function inspect(t, agents, progress) {
   if (t.agent && t.agent !== "codex") {
     const runner = runnerRecord(t, progress.accepted);
     if (!runner) return { stage: "registration", failure: failure("runner-unconfirmed") };
@@ -43,12 +82,26 @@ function inspect(t, agent, progress) {
     if (!runnerPresent(t, runner.pid)) return { stage: "disconnected" };
     return { state: "running", stage: "working" };
   }
+  // Reconcile only the pinned turn after process exit, even with a stale agent.
   if (progress.accepted) {
     const report = outcome(t, progress.accepted);
     if (report) return completed(report);
   }
-  if (!agent || agent.agent_kind !== "codex")
-    return { stage: progress.accepted ? "disconnected" : "registration" };
+  const pane = t.pane ?? progress.pane;
+  const matches = agents.filter((a) => a.pane_id === pane || a.window_name === t.label);
+  if (!matches.length) return { stage: progress.accepted ? "disconnected" : "registration" };
+  const [agent] = matches;
+  if (
+    matches.length !== 1 ||
+    agent.session !== t.session ||
+    agent.window_name !== t.label ||
+    (pane && pane !== agent.pane_id) ||
+    (progress.pane && progress.pane !== agent.pane_id) ||
+    !agent.pane_id?.startsWith("block:") ||
+    !uuid.test(agent.pane_id.slice(6))
+  )
+    return { stage: "window" };
+  if (agent.agent_kind !== "codex") return { stage: "registration" };
   if (
     agent.workdir !== t.workspace.path ||
     (t.workspace.name &&
@@ -57,22 +110,19 @@ function inspect(t, agent, progress) {
         worktree(t.workspace.name) !== agent.workdir))
   )
     return { stage: "workspace" };
-  if (progress.pane && agent.pane_id !== progress.pane) return { stage: "process" };
+  const target = { ...t, pane: agent.pane_id, window: t.window ?? progress.window };
+  const window = workerWindow(target, rexSession(t.session));
+  if (!window || (progress.window && window !== progress.window)) return { stage: "window" };
   const r = status(agent);
-  if (!Number.isSafeInteger(r?.owner?.pid)) return { stage: "process" };
+  if (!Number.isSafeInteger(r?.owner?.pid) || r.owner.pid <= 1) return { stage: "process" };
   const pid = r.owner.pid;
-  const target = t.pane ? t : { ...t, pane: agent.pane_id };
   const { id, started, instance } = registration(target, pid) ?? {};
-  if (!id) return { stage: "registration" };
+  if (!id || !started || !instance || agent.instance !== instance) return { stage: "registration" };
   if (!progress.accepted) {
     const { block } = JSON.parse(
       run("rex", ["--autostart=false", "block", "inspect", "-s", t.session, target.pane, "--json"]),
     );
-    if (
-      !/^window:[a-f0-9-]{36}$/.test(block.window_id) ||
-      (t.window && block.window_id !== t.window)
-    )
-      return { stage: "window" };
+    if (block.window_id !== window) return { stage: "window" };
     let accepted;
     try {
       accepted = receipt(t, id);
@@ -86,7 +136,14 @@ function inspect(t, agent, progress) {
     const report = outcome(t, accepted);
     if (report) return completed(report);
   }
-  if (progress.accepted.id !== id || progress.accepted.pid !== pid) return { stage: "process" };
+  const accepted = progress.accepted;
+  if (
+    accepted.id !== id ||
+    accepted.pid !== pid ||
+    accepted.started !== started ||
+    accepted.instance !== instance
+  )
+    return { stage: "process" };
   const stage = stateOf(agent, r);
   if (stage === "done" || r.state === "done")
     return { stage: "result", failure: failure("missing-completion") };
@@ -94,7 +151,7 @@ function inspect(t, agent, progress) {
 }
 
 // Only the locked listener writes progress, including during baseline and recovery.
-export function observeWorker(t, agent, thread, session, advisor) {
+export function observeWorker(t, agents, thread, session, advisor) {
   if (t.session !== session || t.thread !== thread || t.binding !== bindingID()) return;
   const decision = workerDecision(t);
   if (decision) {
@@ -106,7 +163,7 @@ export function observeWorker(t, agent, thread, session, advisor) {
   if (t.attempt !== p.attempt || p.report) return;
   let next;
   try {
-    next = inspect(t, agent, p);
+    next = inspect(t, agents, p);
   } catch (error) {
     next = { stage: "inspection", failure: diagnose(error) };
   }

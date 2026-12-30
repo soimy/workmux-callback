@@ -8,7 +8,16 @@ import { loadPolicy, operator, writePolicy } from "./local-policy.mjs";
 export const local = /^[a-z][a-z0-9-]{0,27}$/;
 const file = (key) => join(inbox, key);
 export function read(key) {
-  const stat = lstatSync(file(key), { throwIfNoEntry: false });
+  let stat = lstatSync(file(key), { throwIfNoEntry: false });
+  // An exclusive publisher briefly links a private staging file to the final name.
+  if (key.endsWith(".worker") && stat?.nlink === 2) {
+    const pause = new Int32Array(new SharedArrayBuffer(4));
+    const until = performance.now() + 2000;
+    while (stat?.nlink === 2 && performance.now() < until) {
+      Atomics.wait(pause, 0, 0, 10);
+      stat = lstatSync(file(key), { throwIfNoEntry: false });
+    }
+  }
   if (!stat) return;
   if (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1 || stat.mode & 0o077)
     throw new Error("Unsafe Worker state.");

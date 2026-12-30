@@ -1,5 +1,6 @@
 import { agents, block, run } from "./runtime.mjs";
 import { canChoose, readQuestion, sharedFacts } from "./prompt.mjs";
+import { rexSession, workerWindow } from "./worker-label.mjs";
 
 export function runnerPresent(task, pid) {
   const target = { session: task.session, pane_id: task.pane };
@@ -19,6 +20,7 @@ export function runnerPresent(task, pid) {
   const fg = block(target, "process").foreground;
   return (
     info.block.window_id === task.window &&
+    workerWindow(task, rexSession(task.session)) === task.window &&
     fg?.pid === pid &&
     fg.name === "node" &&
     fg.cwd === process.cwd()
@@ -54,7 +56,7 @@ export function question(agent, kind) {
   return readQuestion(tail.split("\n").slice(-rows).join("\n"), kind);
 }
 
-export function choose(event, choice) {
+export function choose(event, choice, ordinary) {
   if (
     event.agent.agent_kind !== "codex" ||
     event.kind !== "question" ||
@@ -69,7 +71,7 @@ export function choose(event, choice) {
   const record = status(a);
   if (record?.state !== "blocked" || record.kind !== "question") return false;
   const current = question(a, "question");
-  if (!canChoose(event, choice, a, current, status(a), sharedFacts(a))) {
+  if (!canChoose(event, choice, a, current, status(a), sharedFacts(a)) || !ordinary(a)) {
     return false;
   }
   // Codex submits a single numbered question with one digit. Never send Enter.

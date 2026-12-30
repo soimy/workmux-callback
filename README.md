@@ -50,11 +50,13 @@ workmux-callback start --session '<Rex 会话 ID>'
 在已绑定的主 Codex 对话中明确要求“使用 Workmux 编写文档并准备 Draft PR”。协调员确定范围和授权，Worker 在 Rex 后台独立分析、编写、测试。讨论、查询和轻量诊断留在主对话。
 
 ```sh
-workmux-callback worker dispatch draft-docs --session "$SID" --brief '编写快速开始，检查文档示例'
+workmux-callback worker dispatch draft-docs --session "$SID" --title 'R1 快速开始' --brief '编写快速开始，检查文档示例'
 workmux-callback worker status draft-docs
 ```
 
-`draft-docs` 是本次任务 ID。审核或分析加 `--read-only`。看到 `running` 后即可继续使用主对话。回调中的 `pending-review` 表示等待独立复核。遇到 `blocked` 时保留现场，按原 ID 查看 `stage` 和可用的 `failure.stage`、`failure.code`。`delivery` 表示通知投递情况，`resource` 表示资源是否保留。详见[失败诊断](docs/setup.md#worker-失败诊断)。
+Rex 标签和回执的 `label` 显示 `R1 快速开始 · 开发 · Codex`。后续操作用 `id`，这里是 `draft-docs`。`worker dispatch` 与 `github dispatch` 都可省略 `--title`，分别使用本地任务名和核实过的 GitHub 编号。只用协调员提炼的非敏感简称。标题不改变工作树、权限和审批。重试保留原名，旧版监听器使用 `Worker-UUID`。详见[命名与找回](docs/setup.md#worker-标签与找回)。
+
+审核或分析加 `--read-only`。看到 `running` 后即可继续使用主对话。回调中的 `pending-review` 表示等待独立复核。遇到 `blocked` 时保留现场，按原 ID 查看 `stage` 和可用的 `failure.stage`、`failure.code`。`delivery` 表示通知投递情况，`resource` 表示资源是否保留。详见[失败诊断](docs/setup.md#worker-失败诊断)。
 
 GitHub 只读 PR 审核报告可以单独引用本轮派发时核实的完整基线提交号和 PR head。其他长标识仍受过滤，协调员的检查说明也沿用原限制。发布需要另行授权。
 
