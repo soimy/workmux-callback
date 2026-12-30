@@ -44,9 +44,17 @@ function project(t, slug = "example/tool", id = 17) {
     import fs from "node:fs";
     import {pathToFileURL} from "node:url";
     import {randomUUID} from "node:crypto";
+    import {DatabaseSync} from "node:sqlite";
     import {syncBuiltinESMExports} from "node:module";
     const f=JSON.parse(fs.readFileSync("input"));
     Date.now=()=>f.time;
+    const kill=process.kill;
+    process.kill=(pid,signal)=>{
+      if(pid!==23 || signal!==0)return kill(pid,signal);
+      if (f.expireInProbe && --f.expireInProbe === 0) f.time += 86400000;
+      if(f.worker?.live)return true;
+      throw Object.assign(new Error("synthetic exit"),{code:"ESRCH"});
+    };
     if (f.terminal) Object.defineProperty(process.stdin,"isTTY",{value:true});
     const log=(name,args)=>fs.appendFileSync("calls",JSON.stringify([name,...args])+"\\n");
     const exec=cp.execFileSync;
@@ -54,7 +62,7 @@ function project(t, slug = "example/tool", id = 17) {
       if(name==="rex" && f.worker){
         if(args.includes("inspect"))return JSON.stringify({session_id:f.worker.session,block:{window_id:f.worker.window}});
         if(args.includes("process"))return JSON.stringify({foreground:{name:"codex",cwd:process.cwd(),pid:23}});
-        if(args.includes("program_status"))return JSON.stringify({records:[{app:"codex",state:"done",owner:{pid:23}}]});
+        if(args.includes("program_status"))return JSON.stringify({records:[{app:"codex",state:f.worker.live||"done",owner:{pid:23}}]});
         if(!args.includes("window"))throw Error("unexpected Rex action");
         log("window",args);
         const id=f.worker.id;
@@ -81,7 +89,7 @@ function project(t, slug = "example/tool", id = 17) {
           const agents=process.env.HOME+"/.local/state/workmux/agents/";
           fs.mkdirSync(agents,{recursive:true});
           fs.writeFileSync(agents+"rex__"+encodeURIComponent(f.worker.pane)+".json",JSON.stringify({
-            pane_key:{backend:"rex",pane_id:f.worker.pane},workdir:cwd,owner:{pid:23},
+            pane_key:{backend:"rex",pane_id:f.worker.pane,instance:"fixture"},workdir:cwd,owner:{pid:23,started},
             agent_kind:"codex",agent_session_id:accepted.id
           }));
           // Let the dispatch transaction commit, then run the real listener inspection.
@@ -91,7 +99,8 @@ function project(t, slug = "example/tool", id = 17) {
             observeWorker(task,{agent_kind:"codex",pane_id:f.worker.pane,session:task.session,workdir:cwd},
               task.thread,task.session);
           });
-        } else fs.writeFileSync(dir+id+".progress",JSON.stringify({listener:f.worker.pid,attempt,accepted,
+        } else fs.writeFileSync(dir+id+".progress",JSON.stringify({listener:f.worker.pid,attempt,
+          accepted:{...accepted,pid:23},pane:f.worker.pane,window:f.worker.window,
           state:"pending-review",stage:"done",report:{...report,checked:true}}),{mode:0o600});
         if (f.worker.lost) throw new Error("window reply lost");
         return JSON.stringify({window_id:f.worker.window,block_ids:[f.worker.pane]});
@@ -121,10 +130,23 @@ function project(t, slug = "example/tool", id = 17) {
     let baseReads=0;
     cp.spawnSync=(name,args,opts)=>{
       log(name,args);
+      if(name==="codex" && f.probe && args.at(-1).includes("github review")){
+        const db=new DatabaseSync(".local/workmux-callback/github.sqlite");
+        try {
+          db.exec("BEGIN IMMEDIATE; ROLLBACK");
+          log("probe",["unlocked"]);
+        } catch (error) {
+          log("probe",[error.errcode]);
+        } finally {
+          db.close();
+        }
+      }
       if(name==="codex")return {status:f.queueFailure?1:0,stderr:f.warning?"could not resume thread PRIVATE":""};
       if(name!=="gh")throw Error("Unexpected program "+name);
       const url=new URL("https://api.github.com/"+args.at(-1));
       const route=url.pathname==="/user"?"/user":url.pathname.slice(("/repos/"+f.slug).length);
+      if(f.baseChangedInSend && route==="/pulls/7" && ++baseReads===2)
+        exec("git",["-c","user.name=Test","-c","user.email=test@example.org","commit","-q","--allow-empty","-m","new-base"],{stdio:"pipe"});
       if(route==="/branches/main" && ++baseReads===f.expireOnBaseRead)f.time+=86400000;
       if(args.includes("POST")){
         const data=JSON.parse(opts.input);
@@ -863,6 +885,7 @@ function routedProject(t, slug, id) {
     delete env.CODEX_THREAD_ID;
     f.terminal = true;
     try {
+      if (args[0] === "worker") return run(...args);
       return gh(...args);
     } finally {
       env.CODEX_THREAD_ID = thread;
@@ -1065,7 +1088,7 @@ test("task draft, closure, reopen, unknown branch, cancellation and queue recove
   f.queueFailure = false;
   admin("recover", first.id);
   poll();
-  assert.throws(() => gh("take", first.id), /Unknown/);
+  assert.equal(gh("take", first.id).state, "superseded");
   admin("cancel", task(7).id);
   poll();
   assert.equal(task(7).state, "cancelled");
@@ -1428,6 +1451,11 @@ test("Worker triage cannot develop; approved Issue reuses isolated workspace and
   assert.throws(() => publish(sha), /verification/);
   gh("verify", next.id, "--checks", "Checked heading", "--commit", sha);
   assert.throws(() => publish(base), /matching/);
+  f.expireInProbe = 2;
+  assert.throws(() => publish(sha), /expired/);
+  assert.equal(calls("push").length, 0);
+  assert.equal(calls("post").length, 0);
+  delete f.expireInProbe;
   assert.equal(publish(sha).state, "done");
   assert.throws(() => publish(sha), /state/);
   assert.equal(calls("push").length, 1);
@@ -1603,4 +1631,412 @@ test("PR receipts only exempt standalone, dispatch-bound hashes in the exact rea
     check(base, other, false, {promptHash: hash(message.text), head:other});
     check(base, head, false, {promptHash: hash(message.text)});
   `], { cwd: home, env, stdio: "pipe" });
+});
+
+test("R2 keeps active Workers visible after approval and completion, including replacement", (t) => {
+  for (const issue of [false, true]) {
+    const p = lifecycle(t);
+    const item = issue ? p.ticket(7) : p.snapshot(7);
+    p.poll();
+    const { id } = p.startWorker(7);
+    p.gh("verify", id, "--checks", "Checked the original");
+    if (issue) p.gh("propose", id, "--plan", "Initial plan");
+    else p.gh("finish", id, "--result", "Initial review");
+    p.admin("worker", "keep", id);
+    p.f.worker.live = "working";
+    assert.equal(p.task(7).holdsSlot, true);
+    if (issue) item.body = "changed";
+    else item.head.sha = "b".repeat(40);
+    p.poll();
+    assert.equal(p.task(7).previousWorker, true);
+    assert.equal(p.task(7).state, "waiting");
+  }
+});
+
+test("R2 requires fresh evidence before verifying and before external writes", (t) => {
+  for (const change of ["keep", "extra", "head"]) {
+    const p = lifecycle(t);
+    p.snapshot(7);
+    p.poll();
+    const { id, file } = p.startWorker(7);
+    const verify = () => p.gh("verify", id, "--checks", "Independent review");
+    if (change === "keep") {
+      p.admin("worker", "keep", id);
+      assert.throws(verify, /evidence|verification/);
+    } else {
+      verify();
+      const head = p.git("rev-parse", "HEAD");
+      if (change === "extra") {
+        writeFileSync(file, readFileSync(file, "utf8") + '{"type":"extra"}\n');
+        p.f.worker.live = "working";
+      } else p.f.baseChangedInSend = true;
+      assert.throws(() => p.gh("publish", id, "--review", "COMMENT", "--result", "First review"),
+        /base changed|verification|evidence/);
+      if (change === "head") assert.notEqual(p.git("rev-parse", "HEAD"), head);
+    }
+    assert.equal(p.calls("post").length, 0);
+  }
+});
+
+test("R2 does not hide unfinished commands behind report errors or later commands", (t) => {
+  const p = lifecycle(t);
+  for (const n of [7, 8, 9]) p.ticket(n);
+  p.poll();
+  const { id, file, progress } = p.startWorker(7);
+  const initial = JSON.parse(readFileSync(progress, "utf8"));
+  const original = readFileSync(file, "utf8").trimEnd().split("\n").map(JSON.parse);
+  for (const fault of ["started", "incomplete", "directory", "contradiction"]) {
+    const rows = structuredClone(original);
+    const cmd = rows.at(-2).payload.item;
+    if (fault === "started") {
+      const started = structuredClone(rows.at(-2));
+      started.payload.type = "item_started";
+      started.payload.item.status = "inProgress";
+      delete started.payload.item.exit_code;
+      rows.splice(-1, 0, started);
+    } else {
+      if (fault === "directory") cmd.cwd = "file:///wrong";
+      else if (fault === "contradiction") cmd.status = "failed";
+      else delete cmd.exit_code;
+      rows.at(-1).payload.last_agent_message = "Invalid";
+    }
+    writeFileSync(file, rows.map((row) => JSON.stringify(row) + "\n").join(""));
+    const pending = { ...initial, state: "running", stage: "working" };
+    for (const field of ["report", "notified", "reviewRequested"]) delete pending[field];
+    writeFileSync(progress, JSON.stringify(pending));
+    p.inspect(id);
+    p.poll();
+    assert.equal(p.task(7).holdsSlot, true);
+    assert.equal(p.task(9).state, "waiting");
+  }
+});
+
+test("R2 distinguishes cancellation of an exited Worker from an active takeover", (t) => {
+  const p = lifecycle(t);
+  for (const n of [7, 8, 9]) p.ticket(n);
+  p.poll();
+  const { id } = p.startWorker(7);
+  p.gh("verify", id, "--checks", "Independent review");
+  p.admin("cancel", id);
+  p.poll();
+  assert.equal(p.task(9).state, "queued");
+});
+
+test("R2 failed commands with a nonzero exit release capacity even for malformed reports", (t) => {
+  const p = lifecycle(t);
+  for (const n of [7, 8, 9]) p.ticket(n);
+  p.poll();
+  const { file, progress, id } = p.startWorker(7);
+  const rows = readFileSync(file, "utf8").trimEnd().split("\n").map(JSON.parse);
+  const original = JSON.parse(readFileSync(progress, "utf8"));
+  Object.assign(rows.at(-2).payload.item, { status: "failed", exit_code: 1 });
+  for (const report of [rows.at(-1).payload.last_agent_message, "invalid"]) {
+    rows.at(-1).payload.last_agent_message = report;
+    writeFileSync(file, rows.map((row) => JSON.stringify(row) + "\n").join(""));
+    const pending = { ...original, state: "running", stage: "working" };
+    for (const field of ["report", "notified", "reviewRequested"]) delete pending[field];
+    writeFileSync(progress, JSON.stringify(pending));
+    p.inspect(id);
+    assert.equal(p.task(7).execution, "manual");
+    assert.throws(() => p.gh("verify", id, "--checks", "Independent review"), /evidence/);
+  }
+  p.poll();
+  assert.equal(p.task(9).state, "queued");
+});
+
+test("R2 identifies an old queued request after close and reopen", (t) => {
+  const p = lifecycle(t);
+  const issue = p.ticket(7);
+  p.poll();
+  const { id } = p.task(7);
+  issue.state = "closed";
+  p.poll();
+  issue.state = "open";
+  p.poll();
+  assert.notEqual(p.task(7).id, id);
+  assert.equal(p.gh("take", id).state, "superseded");
+});
+
+function lifecycle(t) {
+  const p = routedProject(t);
+  p.commit();
+  p.admin("enable", ...settings, "--minutes", "0", "--parallel", "2");
+  p.admin("worker", "enable", "--auto-review");
+  p.f.time += 5000;
+  const startWorker = (number, passed = true) => {
+    const { id } = p.task(number);
+    p.gh("take", id);
+    const args = workerListener(p, id);
+    p.f.worker.report = { result: "old conclusion", tests: "old evidence", passed };
+    const dispatch = () => p.gh("dispatch", id, ...args);
+    if (passed) dispatch();
+    else assert.throws(dispatch, /blocked/);
+    const { attempt } = p.run("worker", "status", id);
+    const file = readFileSync(join(p.home, id + ".fixture"), "utf8");
+    const progress = join(p.home, ".local/workmux-callback", id + ".progress");
+    return { id, attempt, file, progress, args };
+  };
+  const inspect = (id) => {
+    writeFileSync(join(p.home, "input"), JSON.stringify(p.f));
+    execFileSync(process.execPath, ["--input-type=module", "-e", `
+      import { observeWorker } from "${new URL("../src/worker-watch.mjs", import.meta.url).href}";
+      import { worker } from "${new URL("../src/worker-state.mjs", import.meta.url).href}";
+      const t = worker(process.argv[1]);
+      observeWorker(t, undefined, t.thread, t.session);
+    `, id], { cwd: p.home, env: p.env, stdio: "pipe" });
+  };
+  return { ...p, startWorker, inspect };
+}
+
+test("R2 finished and failed Workers free execution slots without clearing either claim", (t) => {
+  const p = lifecycle(t);
+  p.ticket(7);
+  p.ticket(8);
+  p.ticket(9);
+  p.poll();
+  assert.equal(p.messages().length, 2);
+  const first = p.startWorker(7, false);
+  const second = p.startWorker(8);
+  p.poll();
+  p.poll();
+  assert.equal(p.task(9).state, "queued");
+  assert.equal(p.messages().length, 3);
+  assert.equal(p.task(7).execution, "manual");
+  assert.equal(p.task(8).execution, "pending-review");
+  for (const n of [7, 8]) {
+    assert.equal(p.task(n).state, "claimed");
+    assert.equal(p.task(n).holdsSlot, false);
+  }
+  assert.throws(() => p.gh("finish", first.id, "--result", "discard"), /verification/);
+  assert.throws(() => p.admin("recover", second.id), /reserved/);
+  assert.equal(p.gh("review", second.id, "--request", second.attempt).state, "pending-review");
+  p.gh("verify", second.id, "--checks", "Independent checks");
+  assert.equal(p.task(8).execution, "verified");
+});
+
+test("R2 Issue history stops late callbacks, rejects wrong credentials and leaves new tasks alone", (t) => {
+  const p = lifecycle(t);
+  p.f.probe = true;
+  const issue = p.ticket(9);
+  p.poll();
+  const { id, attempt, args, progress } = p.startWorker(9);
+  const old = readFileSync(progress, "utf8");
+  // SQLite BUSY on a second writer while the observer hands off the notification.
+  assert.deepEqual(p.calls("probe"), [["probe", 5]]);
+  assert.equal(JSON.parse(old).reviewRequested, true);
+  issue.body = "second version";
+  p.poll();
+  const next = p.task(9);
+  assert.notEqual(next.id, id);
+  assert.equal(next.state, "queued");
+  const review = () => p.gh("review", id, "--request", attempt);
+  const stale = review();
+  assert.deepEqual(stale, { state: "superseded", reason: "任务已被替换。停止处理，不采纳本轮结论。" });
+  assert.deepEqual(p.run("worker", "status", id), stale);
+  assert.deepEqual(p.gh("review", id), stale);
+  assert.throws(() => p.gh("review", id, "--request", randomUUID()), /active Worker review/);
+  assert.throws(() => p.gh("review", randomUUID()), /Unknown/);
+  const thread = p.env.CODEX_THREAD_ID;
+  p.env.CODEX_THREAD_ID = randomUUID();
+  assert.throws(review, /coordinator/);
+  p.env.CODEX_THREAD_ID = thread;
+  p.f.pages["/user:1"].data = other;
+  assert.throws(review, /identity/);
+  p.f.pages["/user:1"].data = me;
+  for (const [action, ...opts] of [
+    ["dispatch", ...args], ["verify", "--checks", "checked"], ["finish", "--result", "old"],
+    ["propose", "--plan", "old"], ["workspace"], ["publish", "--result", "old"],
+  ])
+    assert.throws(() => p.gh(action, id, ...opts), /superseded/);
+  for (const action of ["cancel", "recover", "reconcile"])
+    assert.throws(() => p.admin(action, id), /superseded/);
+  for (const action of ["keep", "cleanup"])
+    assert.throws(() => p.admin("worker", action, id), /superseded/);
+  assert.deepEqual(p.task(9), next);
+  assert.equal(p.calls("window").length, 1);
+  assert.equal(p.calls("post").length + p.calls("push").length, 0);
+  const queued = p.calls("codex").length;
+  const early = JSON.parse(old);
+  delete early.report;
+  delete early.notified;
+  delete early.reviewRequested;
+  early.state = "running";
+  early.stage = "working";
+  const bytes = JSON.stringify(early);
+  writeFileSync(progress, bytes);
+  p.inspect(id);
+  assert.equal(readFileSync(progress, "utf8"), bytes);
+  assert.equal(p.calls("codex").length, queued);
+  writeFileSync(progress, old);
+  p.gh("take", next.id);
+  p.commit();
+  assert.throws(review, /base changed/);
+  p.admin("worker", "disable");
+  assert.throws(review, /active Worker review/);
+  p.admin("disable");
+  assert.throws(review, /Inactive/);
+  assert.throws(() => p.run("worker", "status", id), /Inactive/);
+  p.admin("enable", ...settings);
+  assert.throws(review, /Inactive/);
+});
+
+test("R2 old PR execution blocks just its successor until the original receipt is conclusive", (t) => {
+  const p = lifecycle(t);
+  const pr = p.snapshot(7);
+  p.poll();
+  const { id, attempt, file } = p.startWorker(7);
+  const original = readFileSync(file, "utf8");
+  writeFileSync(file, original.replace("old evidence", "different evidence"));
+  pr.head.sha = "b".repeat(40);
+  p.ticket(8);
+  p.ticket(9);
+  p.poll();
+  assert.equal(p.task(7).state, "waiting");
+  assert.equal(p.task(7).previousWorker, true);
+  assert.equal(p.task(8).state, "queued");
+  assert.equal(p.task(9).state, "waiting");
+  writeFileSync(file, original);
+  p.f.worker.live = "working";
+  p.poll();
+  assert.equal(p.task(7).state, "waiting");
+  assert.equal(p.task(9).state, "waiting");
+  p.f.worker.live = "done";
+  p.poll();
+  assert.equal(p.task(7).state, "queued");
+  assert.equal(p.task(9).state, "waiting");
+  const notice = p.gh("review", id, "--request", attempt);
+  assert.equal(notice.state, "superseded");
+  assert.deepEqual(p.run("worker", "status", id), notice);
+  p.poll();
+  assert.equal(p.messages().length, 3);
+});
+
+test("R2 additive migration, interrupted replacement and multi-hop queued callbacks", (t) => {
+  const p = lifecycle(t);
+  const issue = p.ticket(9);
+  p.poll();
+  const old = p.task(9);
+  const db = new DatabaseSync(p.path);
+  t.after(() => db.close());
+  db.exec("DROP TABLE IF EXISTS task_history");
+  const before = readFileSync(p.path);
+  p.gh("preview", ...settings);
+  assert.deepEqual(readFileSync(p.path), before);
+  assert.deepEqual(p.task(9), old);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM task_history").get().n, 0);
+  db.exec(`CREATE TRIGGER interrupt BEFORE UPDATE ON tasks
+    BEGIN SELECT RAISE(ABORT,'interrupted'); END`);
+  issue.body = "new";
+  assert.throws(p.poll, /retry deferred/);
+  db.exec("DROP TRIGGER interrupt");
+  assert.equal(db.prepare("SELECT count(*) AS n FROM task_history").get().n, 0);
+  assert.equal(p.task(9).id, old.id);
+  p.f.time += 90000;
+  p.poll();
+  const second = p.task(9);
+  issue.body = "newer";
+  p.poll();
+  const latest = p.task(9);
+  assert.deepEqual(db.prepare("SELECT id,successor FROM task_history ORDER BY rowid").all()
+    .map(({ id, successor }) => [id, successor]), [[old.id, second.id], [second.id, latest.id]]);
+  for (const obsolete of [old, second]) {
+    const result = p.gh("take", obsolete.id);
+    assert.equal(result.state, "superseded");
+    assert.deepEqual(Object.keys(result).sort(), ["reason", "state"]);
+  }
+  assert.equal(p.gh("take", latest.id).state, "claimed");
+  assert.equal(p.messages().length, 3);
+});
+
+test("R2 take observes a replacement before polling and stale read-only reviews keep the base check", (t) => {
+  const p = lifecycle(t);
+  const issue = p.ticket(10);
+  p.poll();
+  const before = p.task(10);
+  issue.body = "changed before take";
+  assert.equal(p.gh("take", before.id).state, "superseded");
+  assert.equal(p.task(10).state, "waiting");
+  p.poll();
+  const { id, attempt } = p.startWorker(10);
+  issue.body = "changed before review";
+  const review = () => p.gh("review", id, "--request", attempt);
+  assert.throws(review, /changed/);
+  assert.equal(p.task(10).id, id);
+  p.commit();
+  issue.body = "changed before take";
+  assert.throws(review, /base changed/);
+  assert.throws(() => p.gh("verify", id, "--checks", "check"), /base changed/);
+  issue.body = "changed before review";
+  p.poll();
+  assert.throws(review, /base changed/);
+  assert.throws(() => p.run("worker", "status", id), /base changed/);
+});
+
+test("R2 revoked Worker remains held across policy replacement and cannot notify on restart", (t) => {
+  const p = lifecycle(t);
+  const pr = p.snapshot(7);
+  p.poll();
+  const { id, attempt, progress, file } = p.startWorker(7);
+  const running = JSON.parse(readFileSync(progress, "utf8"));
+  delete running.report;
+  delete running.notified;
+  delete running.reviewRequested;
+  running.state = "running";
+  running.stage = "working";
+  const bytes = JSON.stringify(running);
+  writeFileSync(progress, bytes);
+  const queued = p.calls("codex").length;
+  p.admin("disable");
+  p.inspect(id);
+  assert.equal(p.calls("codex").length, queued);
+  assert.equal(readFileSync(progress, "utf8"), bytes);
+  p.admin("enable", ...settings, "--minutes", "0");
+  const receipt = readFileSync(file, "utf8");
+  writeFileSync(file, receipt.trimEnd());
+  pr.head.sha = "b".repeat(40);
+  p.poll();
+  p.poll();
+  const next = p.task(7);
+  assert.notEqual(next.id, id);
+  assert.equal(next.state, "waiting");
+  assert.equal(next.previousWorker, true);
+  assert.throws(() => p.gh("review", id, "--request", attempt), /Inactive/);
+  assert.throws(() => p.run("worker", "status", id), /Inactive/);
+  assert.throws(() => p.gh("recover", next.id), /terminal/);
+  writeFileSync(file, receipt);
+  p.poll();
+  assert.equal(p.task(7).state, "queued");
+  assert.equal(p.messages().length, 2);
+  assert.equal(readFileSync(progress, "utf8"), bytes);
+});
+
+test("R2 unconfirmed, missing and conflicting Worker evidence keeps the execution slot", (t) => {
+  const p = lifecycle(t);
+  p.ticket(7);
+  p.ticket(8);
+  p.ticket(9);
+  p.poll();
+  const { progress, file } = p.startWorker(7);
+  const original = readFileSync(progress, "utf8");
+  const receipt = readFileSync(file, "utf8");
+  const record = JSON.parse(original);
+  for (const invalid of [
+    { ...record, attempt: randomUUID() },
+    { ...record, accepted: { ...record.accepted, turn: randomUUID() } },
+    { ...record, pane: "block:" + randomUUID() },
+    { ...record, stage: "disconnected", state: "blocked" },
+    { ...record, report: undefined },
+  ]) {
+    writeFileSync(progress, JSON.stringify(invalid));
+    p.poll();
+    assert.equal(p.task(7).holdsSlot, true);
+    assert.equal(p.task(9).state, "waiting");
+  }
+  writeFileSync(progress, original);
+  writeFileSync(file, receipt + '{"type":"extra"}\n');
+  p.poll();
+  assert.equal(p.task(9).state, "waiting");
+  writeFileSync(file, receipt);
+  p.poll();
+  assert.equal(p.task(9).state, "queued");
 });

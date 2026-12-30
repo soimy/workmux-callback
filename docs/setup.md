@@ -302,7 +302,7 @@ workmux-callback github tasks
 | `post` | 还需 `review`。仅对他人的 PR 发布 COMMENT 或 REQUEST_CHANGES |
 | `fix` | 还需 `review` 和 `--fix-branch 7:topic,9:other`。维护者逐项确认本人 PR 编号与本人分支。只支持本人拥有的同仓库、可写、未保护且非默认和非目标分支，每个 PR 至多两轮 |
 | `implement` | 还需 `triage`。只允许在维护者确认具体方案后创建开发工作树、推送新分支并开关联 PR |
-| `--minutes`、`--parallel` | 他人 PR 静默时间 0–1440 分钟，默认 60。每仓库 1–8 个在途任务，默认 2 |
+| `--minutes`、`--parallel` | 他人 PR 静默时间 0–1440 分钟，默认 60。每个主 checkout 的执行位上限可设为 1–8，默认 2 |
 
 如需收到本人新 PR 并忽略本人和机器人评论，在**订阅**时使用 `--ignore-comments LOGIN --ignore-bots`。原有 `--ignore-author` 也会过滤开单和新建 PR。协作任务自动忽略已识别的本人和机器人反馈。采集不从作者推断推送人。
 
@@ -310,7 +310,15 @@ workmux-callback github tasks
 
 ### 查看和处理
 
-`github tasks` 显示本地任务 UUID、编号、动作、触发来源、HEAD、剩余毫秒、等待原因和结果。方案与工作区信息仅供本地使用。以下维护命令同样要求普通交互终端。
+`github tasks` 每个编号只显示当前任务。方案与工作区信息仅供本地使用。判断并发时同时看以下字段。
+
+- `state` 显示任务进度。等待领取和领取后尚未交给 Worker 的任务都占用名额。已领取的 `claimed` 仍要由协调员复核和收尾。
+- `holdsSlot` 表示当前任务是否占用执行位。`execution` 为 `pending-review`、`manual` 或 `verified` 时，已核对回合结束和进程状态，分别等待复核、人工处理或后续操作。释放名额不批准结果，不关闭窗格。即使报告失败也要保留现场。
+- `running` 或执行结果不明的 `unconfirmed` 继续占位。若 `previousWorker` 为真，同编号的旧 Worker 还占用一个名额，新任务继续等待。先检查原进程和回执。取消、换号、撤权或重启无法停止外部进程。发布待对账时该目标冻结。
+
+Issue 标题或正文、PR head 等发生变化后，原编号对应的任务 UUID 会被替换。已排队的消息无法撤回。若 `github take`、`github review` 或 `worker status` 返回 `superseded`，只报告旧任务过期，停止处理，不按原请求领取新任务。身份、轮次、授权、只读基线等校验失败时也停止。只读复核先发现目标变化时会拒绝，等轮询更新。升级在原数据库中增建历史表，保留现有待办。升级前已被覆盖的记录无法追补，未知 UUID 按拒绝处理。升级后请在维护窗口协调更新采集器、监听器和 CLI，旧进程仍按旧规则执行。
+
+以下维护命令同样要求普通交互终端。
 
 | 操作 | 用途 |
 | --- | --- |

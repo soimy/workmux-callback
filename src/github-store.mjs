@@ -23,6 +23,31 @@ export function checkStore(create = false) {
   }
 }
 
+export function taskRecord(row) {
+  try {
+    const task = JSON.parse(row.data);
+    if (uuid.test(row.id) && task.id === row.id && task.number === row.number) return task;
+  } catch {
+    // JSON parse errors may contain parts of the saved task.
+  }
+  throw new Error("Invalid GitHub task record.");
+}
+
+export function lookup(db, id, history = false) {
+  if (uuid.test(id)) {
+    const row = db.prepare("SELECT * FROM tasks WHERE id=?").get(id);
+    if (row) return { t: taskRecord(row) };
+    if (history) {
+      const past = db.prepare(`SELECT h.* FROM task_history h WHERE h.id=? AND
+        (EXISTS (SELECT 1 FROM tasks WHERE number=h.number AND id=h.successor) OR
+         EXISTS (SELECT 1 FROM task_history WHERE number=h.number AND id=h.successor))`).get(id);
+      if (past && uuid.test(past.successor) && past.successor !== id)
+        return { t: taskRecord(past), superseded: true };
+    }
+  }
+  throw new Error("Unknown or superseded GitHub task.");
+}
+
 // Read the committed dispatch, never a task description or a claimed report field.
 // The reservation survives a lost window response and rollback of the launch transaction.
 export function reviewCommits(task) {
@@ -39,28 +64,36 @@ export function reviewCommits(task) {
   const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
   const db = new DatabaseSync(storePath, { readOnly: true });
   try {
-    const row = db.prepare("SELECT data FROM tasks WHERE id=?").get(task.id);
-    if (!row || subscription(db).thread !== task.thread) return;
-    const { id, kind, action, head, worker } = JSON.parse(row.data);
-    const refs = worker?.review;
-    if (
-      id === task.id &&
-      kind === "pr" &&
-      action === "review" &&
-      worker?.id === id &&
-      worker.attempt === task.attempt &&
-      worker.sandbox === task.sandbox &&
-      refs &&
-      refs.promptHash === task.promptHash &&
-      validHead(head) &&
-      refs.head === head &&
-      validHead(refs.base) &&
-      refs.base === task.workspace.sha
-    )
-      return [refs.base, head];
+    if (subscription(db).thread !== task.thread) return;
+    const row = db.prepare("SELECT * FROM tasks WHERE id=?").get(task.id);
+    if (row) return storedReviewCommits(task, taskRecord(row));
   } finally {
     db.close();
   }
+}
+
+// A historical reservation can corroborate the end of a turn, never authorize review.
+export function storedReviewCommits(task, { id, kind, action, head, worker }) {
+  const refs = worker?.review;
+  if (
+    task.agent === "codex" &&
+    task.sandbox === "read-only" &&
+    !task.workspace.name &&
+    task.workspace.path === process.cwd() &&
+    id === task.id &&
+    kind === "pr" &&
+    action === "review" &&
+    worker?.id === id &&
+    worker.attempt === task.attempt &&
+    worker.sandbox === task.sandbox &&
+    refs &&
+    refs.promptHash === task.promptHash &&
+    validHead(head) &&
+    refs.head === head &&
+    validHead(refs.base) &&
+    refs.base === task.workspace.sha
+  )
+    return [refs.base, head];
 }
 
 export function load(db, key) {

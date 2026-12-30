@@ -41,7 +41,7 @@ const help = `workmux-callback · Workmux → Rex → Codex / agy / dst
   worker policy|disable
   worker keep|cleanup TASK
   github dispatch TASK --session NAME|ID --brief TEXT [--fix]
-  github review TASK [--commit SHA]
+  github review TASK [--request ATTEMPT] [--commit SHA]
   github verify TASK --checks TEXT [--commit SHA]
   github subscribe OWNER/REPO [--host HOST] [--ignore-author LOGIN] [--ignore-comments LOGIN] [--ignore-bots]
   github status|pause|resume|unsubscribe|route|pending
@@ -70,6 +70,9 @@ Worker automation is off by default. Local maintainers can opt in for new attemp
 Review is read-only. Cleanup waits 60 seconds by default and preserves all worktrees.
 GitHub polling is read-only. Sending alerts requires github route and --deliver.
 Tasks require separate local enablement. Only a maintainer terminal may grant permissions.
+github tasks shows execution, holdsSlot and previousWorker. Confirmed turns free slots before review.
+Stop on superseded from github take, github review or worker status. Never reuse the old result.
+Unconfirmed Workers keep their slot and block the same target. Recovery is maintainer-only.
 LIST is comma-separated: review,post,fix,triage,implement. post and fix require review.
 fix requires --fix-branch N:REF. implement requires triage and approval of a specific plan.
 start opens a background Rex tab. watch stays in the foreground. Stop with Ctrl+C.

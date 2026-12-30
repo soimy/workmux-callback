@@ -38,6 +38,11 @@ function openStore(create, readOnly = false) {
     CREATE TABLE IF NOT EXISTS tasks (
       number INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, data TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS task_history (
+      id TEXT PRIMARY KEY NOT NULL, number INTEGER NOT NULL, successor TEXT UNIQUE NOT NULL,
+      replaced INTEGER NOT NULL, data TEXT NOT NULL, unresolved INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS pending_workers ON task_history(number) WHERE unresolved=1;
     CREATE TABLE IF NOT EXISTS publications (
       number INTEGER, kind TEXT, head TEXT, result TEXT NOT NULL, PRIMARY KEY(number,kind,head)
     );
@@ -162,7 +167,7 @@ const endpoints = {
   open: "pulls",
   closed: "pulls",
 };
-function page(db, sub, policy, source, pr) {
+function page(db, sub, config, source, pr) {
   const key = pr ? "review/" + positive(pr) : source;
   const cursor = load(db, key) ?? {};
   const started =
@@ -193,11 +198,13 @@ function page(db, sub, policy, source, pr) {
     result.next && !(source === "closed" && rows.some((row) => timestamp(row.updated_at) < cutoff));
   atomic(db, () => {
     if (!active(db, sub)) return;
+    // A slow GET can span a policy replacement. Never apply a page under an obsolete grant.
+    const grant = config && policy(sub)?.id === config.id ? config : undefined;
     let duplicates = 0;
     for (const row of rows) {
       if (pulls) {
         if (source === "open" || timestamp(row.updated_at) >= cutoff)
-          savePull(db, sub, row, source, started, now, policy);
+          savePull(db, sub, row, source, started, now, grant);
       } else {
         if (pr) {
           const id = positive(row.id);
@@ -210,12 +217,12 @@ function page(db, sub, policy, source, pr) {
         if (source === "issue" && row.pull_request)
           markPull(db, positive(row.number), timestamp(row.updated_at));
         const event = eventFor(sub, source, row, pr);
-        const duplicate = remember(db, event, now, policy);
+        const duplicate = remember(db, event, now, grant);
         duplicates += duplicate;
-        if (policy && source === "issue" && !row.pull_request)
+        if (grant && source === "issue" && !row.pull_request)
           observe(
             db,
-            policy,
+            grant,
             "issue",
             row,
             event && !duplicate && eventKey(event),
@@ -247,8 +254,8 @@ function page(db, sub, policy, source, pr) {
           RETURNING key,data`,
           )
           .all(pr, started, pr);
-        if (policy)
-          for (const { key, data } of released) feedback(db, policy, JSON.parse(data), key);
+        if (grant)
+          for (const { key, data } of released) feedback(db, grant, JSON.parse(data), key);
       }
       const cache =
         number === 1 && rows.length < 100 && !result.next
@@ -536,7 +543,7 @@ export async function github(action, target, options) {
       return print(batchCommand(db, subscription(db), action, target));
     else if (["preview", "enable", "disable"].includes(action))
       return print(configure(db, action, options));
-    else if (action === "tasks") return print(tasks(db, subscription(db)));
+    else if (action === "tasks") return print(atomic(db, () => tasks(db, subscription(db))));
     else if (target) {
       const result = taskCommand(db, subscription(db), action, target, options);
       if (action !== "dispatch") return print(result);

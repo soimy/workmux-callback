@@ -22,6 +22,7 @@ import { checkWorkspace, createWorkspace, worktree } from "./workspace.mjs";
 import { sensitive } from "./prompt.mjs";
 import { hash, evidence } from "./worker-receipt.mjs";
 import { safeFailure, WorkerFailure } from "./worker-failure.mjs";
+import { checkBase, withGitHubWorker } from "./github-worker.mjs";
 
 function owner(expected) {
   checkInbox();
@@ -277,8 +278,9 @@ export function summary(t) {
 }
 
 export async function waitForWorker(task) {
+  const status = () => withGitHubWorker(task, "status", () => summary(task));
   for (let i = 0; task.pane && i < 60; i++) {
-    const result = summary(task);
+    const result = status();
     if (
       !result.listener ||
       result.state !== "blocked" ||
@@ -287,7 +289,7 @@ export async function waitForWorker(task) {
       return result;
     await delay(200);
   }
-  return summary(task);
+  return status();
 }
 
 export function cancelWorker(id) {
@@ -309,9 +311,9 @@ function checkDelivery(t, commit) {
     if (!run("git", ["diff", "--no-ext-diff", "--name-only", t.workspace.sha, commit]))
       throw new Error("Empty Worker delivery.");
     run("git", ["diff", "--no-ext-diff", "--check", t.workspace.sha, commit]);
-  } else if (commit || run("git", ["rev-parse", "HEAD"]).trim() !== t.workspace.sha) {
+  } else if (t.sandbox !== "read-only") {
     throw new Error("Read-only Worker base changed or unexpected commit.");
-  }
+  } else checkBase(t, commit);
 }
 
 export function requireReview(id, request, thread) {
@@ -320,7 +322,8 @@ export function requireReview(id, request, thread) {
   if (
     workerDecision(t) ||
     takenOver(t) ||
-    p?.state !== "pending-review" ||
+    p?.attempt !== t.attempt ||
+    p.state !== "pending-review" ||
     (request !== undefined &&
       (request !== t.attempt || !p.reviewRequested || !workerPolicy(t)?.review))
   )
@@ -368,7 +371,7 @@ export function verifyWorker(id, { commit, checks, thread }) {
   const result = summary(t);
   if (
     result.state !== "pending-review" ||
-    (t.edit && takenOver(t)) ||
+    takenOver(t) ||
     result.report?.passed !== true ||
     result.report.checked === false ||
     !evidence(t, read(id + ".progress")) ||
@@ -410,12 +413,12 @@ export async function workerCommand(action, id, options) {
     checkInbox();
   }
   const task = current(id, options.thread, terminal && options.thread === undefined);
-  if (action === "status") return summary(task);
-  if (action === "keep" || action === "cleanup") {
+  if (action === "status") return withGitHubWorker(task, action, () => summary(task));
+  if (action === "keep" || action === "cleanup") return withGitHubWorker(task, action, () => {
     if (action === "keep") keep(task, "takeover");
     else cleanup(task, workerDecision(task), false);
     return summary(task);
-  }
+  });
   if (!local.test(id))
     throw new Error("Use github review, github verify or github cancel for GitHub tasks.");
   if (action === "review") return reviewWorker(id, options);
