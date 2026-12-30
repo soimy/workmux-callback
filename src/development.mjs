@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { lstatSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { digest } from "./local-policy.mjs";
@@ -70,7 +71,8 @@ function changedAt(file) {
 // skip-worktree entries. Only plain tracked entries are verifiable here.
 function checkIndex(path, dir, temporary) {
   const index = join(dir, "index");
-  const times = new Map([[index, changedAt(index)], [path, changedAt(path)]]);
+  const times = new Map([index, path, join(path, ".git"), join(dir, "HEAD"),
+    join(dir, "gitdir"), join(dir, "commondir")].map((file) => [file, changedAt(file)]));
   const records = run("git", [
     "-C", path, "ls-files", "-v", "-z", "--cached", "--others", "--directory", "--no-empty-directory",
   ]).split("\0").filter(Boolean);
@@ -155,11 +157,11 @@ function checkLocation(t, commit, active) {
     !branchMatches(common, branch, head)
   )
     throw new Error("Unexpected development worktree or HEAD.");
-  return dir;
+  return { dir, sameHead: () => branchMatches(common, branch, head) };
 }
 
 function checkChanges(t, paths, commit, { temporary, active } = {}) {
-  const dir = checkLocation(t, commit);
+  const { dir, sameHead } = checkLocation(t, commit);
   const { path, sha } = t.workspace;
   const times = t.edits && checkIndex(path, dir, temporary);
   const git = (...args) => run("git", ["-C", path, "--no-optional-locks", ...args]);
@@ -168,16 +170,18 @@ function checkChanges(t, paths, commit, { temporary, active } = {}) {
   if (
     !exactList(
       git(
-        "diff",
+        "-c", "diff.autoRefreshIndex=false", "diff",
         "--no-ext-diff",
         "--no-renames",
         "--ignore-submodules=none",
-        "--name-only",
+        "--no-textconv",
+        "--numstat",
         "-z",
         sha,
         ...(commit ? [commit] : []),
         "--",
-      ),
+      // --name-only includes stat-only changes when auto-refresh is disabled.
+      ).replace(/(^|\0)(?:\d+|-)\t(?:\d+|-)\t/g, "$1"),
       files,
     ) ||
     !exactList(
@@ -190,10 +194,15 @@ function checkChanges(t, paths, commit, { temporary, active } = {}) {
   )
     throw new Error("Unexpected changes in development worktree.");
   if (times) {
-    if (checkLocation(t, commit, active) !== dir)
+    if (checkLocation(t, commit, active).dir !== dir)
       throw new Error("Development worktree changed during verification.");
-    for (const [file, before] of times)
-      if (changedAt(file) !== before) throw new WorkerFailure("replacement-changed");
+    function unchanged() {
+      if (!sameHead()) throw new WorkerFailure("replacement-changed");
+      for (const [file, before] of times)
+        if (changedAt(file) !== before) throw new WorkerFailure("replacement-changed");
+    }
+    unchanged();
+    return unchanged;
   }
 }
 
@@ -263,7 +272,15 @@ function replacement(original, { before, after }) {
   return next;
 }
 
-function writeReplacement(t, file, original, next, active) {
+// Signals raised during synchronous Git and TUI checks are delivered in the poll phase.
+// The first immediate can precede that phase, so cross a full event-loop turn.
+export async function checkInterrupt(signal) {
+  await nextTurn();
+  await nextTurn();
+  if (signal?.aborted) throw new WorkerFailure("inactive");
+}
+
+async function writeReplacement(t, file, original, next, active, signal) {
   const cwd = t.workspace.path;
   const dest = join(cwd, file);
   const temporary = file + "." + randomUUID();
@@ -275,7 +292,11 @@ function writeReplacement(t, file, original, next, active) {
     if (textFile(cwd, file, t.workspace.sha) !== original)
       throw new WorkerFailure("replacement-changed");
     // Finish Git and Rex checks before the last local comparison and rename.
-    active(temporary);
+    const unchanged = active(temporary);
+    if (signal) {
+      await checkInterrupt(signal);
+      unchanged();
+    }
     if (textFile(cwd, temporary) !== next || textFile(cwd, file) !== original)
       throw new WorkerFailure("replacement-changed");
     renameSync(temp, dest);
@@ -310,7 +331,7 @@ export async function develop(t, proposal, active, signal) {
   let hash;
   try {
     const original = developmentBase(t);
-    writeReplacement(t, t.edit, original, replacement(original, proposal), active);
+    await writeReplacement(t, t.edit, original, replacement(original, proposal), active);
     hash = snapshot(t);
   } catch (error) {
     throw error instanceof WorkerFailure ? error : new WorkerFailure("replacement-write");
@@ -319,7 +340,7 @@ export async function develop(t, proposal, active, signal) {
   return testChanges(t, hash, active, signal, snapshot);
 }
 
-function applyEdits(t, edits, active) {
+async function applyEdits(t, edits, active, signal, current) {
   if (!Array.isArray(edits) || edits.length !== t.edits?.length)
     throw new WorkerFailure("proposal-fields");
   for (const [i, edit] of edits.entries()) {
@@ -336,14 +357,20 @@ function applyEdits(t, edits, active) {
   const next = originals.map((original, i) => replacement(original, edits[i]));
   const expected = [...originals];
   const check = (count, temporary) => {
-    checkChanges(t, t.edits.slice(0, count), undefined, { temporary, active });
+    const unchanged = checkChanges(t, t.edits.slice(0, count), undefined, { temporary, active });
     requireContents(t, expected, test);
+    // Repeat only local checks after polling. Another slow callback could mask a pending signal.
+    return () => {
+      current?.();
+      unchanged();
+      requireContents(t, expected, test);
+    };
   };
   for (const [i, file] of t.edits.entries()) {
-    writeReplacement(t, file, originals[i], next[i], (temporary) => {
+    await writeReplacement(t, file, originals[i], next[i], (temporary) => {
       active();
-      check(i, temporary);
-    });
+      return check(i, temporary);
+    }, signal);
     // On a later failure leave earlier edits and any human changes in place.
     expected[i] = next[i];
   }
@@ -352,11 +379,13 @@ function applyEdits(t, edits, active) {
   active();
   if (interactiveSnapshot(t) !== hash) throw new WorkerFailure("replacement-changed");
   active();
-  check();
+  const unchanged = check();
+  await checkInterrupt(signal);
+  unchanged();
   return { hash, check };
 }
 
-export async function developInteractive(t, edits, active, signal) {
+export async function developInteractive(t, edits, active, signal, current) {
   const scope = () => digest([t.workspace, t.edits, t.testFile]);
   const authorized = scope();
   const guard = () => {
@@ -365,14 +394,16 @@ export async function developInteractive(t, edits, active, signal) {
   };
   let applied;
   try {
-    applied = applyEdits(t, edits, guard);
+    applied = await applyEdits(t, edits, guard, signal, current);
   } catch (error) {
     throw error instanceof WorkerFailure ? error : new WorkerFailure("replacement-write");
   }
   const result = await testChanges(t, applied.hash, guard, signal, interactiveSnapshot);
   guard();
   try {
-    applied.check();
+    const unchanged = applied.check();
+    await checkInterrupt(signal);
+    unchanged();
   } catch (error) {
     if (error instanceof WorkerFailure && error.failure.code === "inactive") throw error;
     throw new WorkerFailure("test-changed");
