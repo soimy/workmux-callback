@@ -22,6 +22,11 @@ export function checkOrigin(host, slug) {
     });
 }
 
+export function validHead(sha) {
+  if (typeof sha !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha)) return null;
+  return /^0+$/.test(sha) ? null : sha;
+}
+
 export function positive(value) {
   if (!Number.isSafeInteger(value) || value <= 0) throw new Error("Invalid GitHub object ID.");
   return value;
@@ -34,9 +39,21 @@ export function timestamp(value) {
 }
 
 export function get({ host, slug }, path = "", etag) {
+  return request(host, `repos/${slug}${path}`, etag);
+}
+
+export function viewer({ host }) {
+  const { data, until } = request(host, "user");
+  if (until) throw Object.assign(new Error("GitHub quota exhausted."), { until });
+  if (data?.type !== "User" || !/^[a-z0-9-]+$/i.test(data.login ?? ""))
+    throw new Error("Cannot verify GitHub user.");
+  return { login: data.login.toLowerCase(), id: positive(data.id) };
+}
+
+function request(host, endpoint, etag) {
   const args = ["api", "--hostname", host, "--method", "GET", "--include"];
   if (etag && /^(W\/)?"[\w:-]+"$/.test(etag)) args.push("-H", "If-None-Match: " + etag);
-  const res = spawnSync("gh", [...args, `repos/${slug}${path}`], {
+  const res = spawnSync("gh", [...args, endpoint], {
     timeout: 20000,
     encoding: "utf8",
     maxBuffer: 32 * 1024 * 1024,
@@ -92,7 +109,17 @@ export function identity(config) {
   const { data, until } = get(config);
   if (data?.full_name?.toLowerCase() !== config.slug || (config.id && data.id !== config.id))
     throw Object.assign(new Error("GitHub repository identity changed."), { pause: true });
-  return { id: positive(data.id), until };
+  return { id: positive(data.id), until, repo: data };
+}
+
+export function verifyIssue(sub, row, number) {
+  const root = sub.host === "github.com" ? "https://api.github.com" : `https://${sub.host}/api/v3`;
+  if (
+    row?.number !== number ||
+    row.pull_request ||
+    row.repository_url?.toLowerCase() !== root + "/repos/" + sub.slug
+  )
+    throw new Error("GitHub Issue repository mismatch.");
 }
 
 function objectNumber(url, kind, config) {
@@ -116,13 +143,19 @@ export function eventFor(config, source, row, pr) {
   const author = row.user?.login;
   if (
     (config.ignoreBots && row.user?.type === "Bot") ||
-    (config.ignoreAuthor && author?.toLowerCase() === config.ignoreAuthor)
+    (config.ignoreAuthor && author?.toLowerCase() === config.ignoreAuthor) ||
+    (!opened &&
+      source !== "issue" &&
+      config.ignoreComments &&
+      author?.toLowerCase() === config.ignoreComments)
   )
     return;
   const id = positive(opened ? row.number : row.id);
   const base = `https://${config.host}/${config.slug}`;
   const event = {
     id,
+    authorId: Number.isSafeInteger(row.user?.id) ? positive(row.user.id) : undefined,
+    bot: row.user?.type === "Bot" || undefined,
     at,
     kind: source,
     action: source === "review" ? "submitted" : source === "issue" || opened ? "opened" : "created",

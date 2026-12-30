@@ -158,6 +158,56 @@ workmux-callback github watch --deliver
 - `queued` 仅代表入队，`unconfirmed` 表示唤醒未确认，`unknown` 表示可能已经投递。崩溃遗留的 `sending` 在下一次采集启动时转为 `unknown`。每个订阅只允许一个未确认批次，避免重复唤醒。先对照 `github pending` 和原协调员，已收到则在原目标确认。只有人工确认需要重发时才用 `github retry <批次 UUID>` 将该批次放回待办，下次启用投递时可能再次提醒。旧目标无法接收且决定改投时，先确认新路由，再手动释放旧批次。
 - 遇到限流时查看 `retryAfter`。访问被拒绝、origin 不符或仓库 ID 改变时自动暂停订阅，`watch` 以非零状态退出。检查 `gh` 登录身份、权限和 `origin`，切勿把令牌写入命令输出或提交到项目。长分页、网络故障或 API 快照之间的删除可能导致延迟或漏报。
 
+## GitHub 可选协作任务
+
+任务和只读提醒可以同时运行。安装、升级、`route`、`--deliver` 和本地 `--auto-choose` 都不会开通协作。每个主 checkout 单独配置。请先完成订阅、绑定和 `github route`，核实主目录、GitHub 登录账号、协调员和项目基线可信。需要 `gh` 的当前用户具备该仓库的维护或管理权限。工作树命令还需要支持 `add --headless --json --local --no-hooks --no-file-ops` 的 Workmux。
+
+### 维护者预览和开关
+
+先在本机主目录预览。以下示例只安排私下审核和 Issue 分析。预览以只读方式打开现有 SQLite，执行仓库和当前用户 GET，显示拟用的规则，不保存配置、投递消息或派工。已有配置不受预览影响。
+
+```sh
+workmux-callback github preview --as LOGIN --actions review,triage --minutes 60 --parallel 2
+workmux-callback github tasks
+```
+
+确认后，维护者在 **Codex 之外的本机交互终端** 把 `preview` 替换为 `enable`。按需运行 `github poll --deliver` 或 `github watch --deliver`。普通 `poll` 会持久化任务，不唤醒协调员。运行 `github disable` 撤销本目录协作权限，继续接收原有提醒。停掉整个订阅使用 `github pause`。已发出的请求可能完成。
+
+| 选项 | 范围 |
+| --- | --- |
+| `--as LOGIN` | 核对 `gh` 当前账号及数字 ID，持续检查维护权限。与作者过滤独立 |
+| `--actions` | 逗号分隔。可单独启用 `review` 私下审查 PR、`triage` 私下提出 Issue 方案 |
+| `post` | 还需 `review`。仅对他人的 PR 发布 COMMENT 或 REQUEST_CHANGES |
+| `fix` | 还需 `review` 和 `--fix-branch 7:topic,9:other`。维护者逐项确认本人 PR 编号与本人分支。只支持本人拥有的同仓库、可写、未保护且非默认和非目标分支，每个 PR 至多两轮 |
+| `implement` | 还需 `triage`。只允许在维护者确认具体方案后创建开发工作树、推送新分支并开关联 PR |
+| `--minutes`、`--parallel` | 他人 PR 静默时间 0–1440 分钟，默认 60。每仓库 1–8 个在途任务，默认 2 |
+
+如需收到本人新 PR 并忽略本人和机器人评论，在**订阅**时使用 `--ignore-comments LOGIN --ignore-bots`。原有 `--ignore-author` 也会过滤开单和新建 PR。协作任务自动忽略已识别的本人和机器人反馈。采集不从作者推断推送人。
+
+配置保存在主 checkout 之外的 `~/.workmux-callback/`，目录权限 0700，文件权限 0600。按目录区分并绑定主机、仓库数字 ID、订阅版本和协调员。不要在 Git 仓库内放置该目录。重新启用会替换整份授权。换绑、重设路由、暂停恢复或重新订阅后须重新预览并启用。旧任务不继承新授权，历史提醒不会补派。策略和 Issue 确认不能来自项目文件、GitHub 评论或子会话。同一系统账户内的恶意进程不在隔离范围内。
+
+### 查看和处理
+
+`github tasks` 显示本地任务 UUID、编号、动作、触发来源、HEAD、剩余毫秒、等待原因和结果。方案与工作区信息仅供本地使用。以下维护命令同样要求普通交互终端。
+
+| 操作 | 用途 |
+| --- | --- |
+| `github expedite TASK` | 提前审核等待中的 PR，下轮仍复核最新状态 |
+| `github cancel TASK` | 取消单项，保留人工修改和工作树，不回滚已完成的外部动作 |
+| `github approve TASK --plan HASH` | 阅读私下方案后逐项确认 `plan.hash`。24 小时内有效，按仓库、编号和版本绑定。重提或新证据导致原方案失效时重新确认 |
+| `github recover TASK` | 人工核实原任务已经停止且未发布后，换新编号重新排队。旧编号失效 |
+| `github reconcile TASK` | 仅回读推送或发布结果。未核实时保持冻结，请检查 GitHub，禁止重发 |
+
+新建或变更 HEAD 时按最新观测重新计时。Draft 暂停，Ready 或重新开放后再计时，关闭或合并停止。评论和评审进入上下文，不缩短等待。本人 PR 无静默期。任务与提醒的 `read`、`ack` 相互独立。等待、草稿和待批准状态不占并发位。任务投递失败或唤醒不明时保留现场，先检查原对话。
+
+协调员只按可信 Skill 在主目录领取 `github take TASK`。核对任务、身份、最新远端、可信基线及验证结果，使用以下接口。请勿把外部正文拼入命令。
+
+- `github finish TASK --result TEXT` 记录私下结论。`github propose TASK --plan TEXT` 记录私下方案，内容有实质变化时再次提交。文本限 4000 字符，避免凭据、链接和原始日志。
+- `github workspace TASK` 只为已授权的开发任务创建或核对专用工作树。先从可信来源取得最新默认分支或本人 PR 的提交对象。外部 PR 没有工作树入口，使用无凭据、无生产连接的隔离环境审查。工作树有人工修改就停下，不覆盖、不清理。
+- `github publish TASK --review COMMENT --result TEXT` 发布已核实的意见，也可用 `REQUEST_CHANGES`。不支持批准、合并和关闭。
+- `github publish TASK --commit SHA --result TEXT` 只接受对应工作树已验证、已提交的干净 HEAD。用 GitHub CLI 的凭据通过 HTTPS 推送，拒绝 Git URL 重写。Issue 用 `workmux-issue-N` 新分支，检测到关联 PR、同名分支或不明确状态时停止。本人 PR 只做普通推送并回读反馈。
+- 若已经回读确认推送，状态为 `pushed`，绑定协调员可用不带参数的 `github publish TASK` 继续未发送的 PR 或反馈。状态为 `reconcile` 时只能由维护者先对账。远端变更、权限失效或无法确定结果时交人工核对。
+
 ## 更新或卸载
 
 先停止监听，再回到工具克隆目录。升级可执行 `git pull --ff-only` 和 `node --test`。从每次启动指定目标的旧版升级时，先检查原协调员积压的消息，再在目标主 checkout 执行一次 `bind` 并启动监听。旧提示可能仍由 Codex 交付，已经关闭或过期的票据直接跳过。升级不会接管旧进程、清空队列或继承代选权限。卸载命令只移除指向当前克隆的链接，保留项目和本机的 Workmux hooks。

@@ -66,6 +66,17 @@ workmux-callback github pending
 
 要通知已绑定的协调员，另行执行 `github route` 和 `github watch --deliver`。回调只读，不向 GitHub 写入。详见[操作和限制](docs/setup.md#github-只读回调)。
 
+## 按仓库启用协作任务（可选）
+
+默认只读。在已绑定、已订阅并确认路由的业务主目录，可以先预览策略。
+
+```sh
+workmux-callback github preview --as LOGIN --actions review,triage --minutes 60 --parallel 2
+workmux-callback github tasks
+```
+
+预览不会开启任务。维护者在本机终端单独启用后，监听器按 PR 的最新 HEAD 重新计时，并将 Issue 方案私下交给维护者。对外评审、本人分支修复和 Issue 开发需要分别授权。确认提醒批次不会批准开发。详见[任务授权、撤销和恢复](docs/setup.md#github-可选协作任务)。
+
 ## 开发
 
 ```sh

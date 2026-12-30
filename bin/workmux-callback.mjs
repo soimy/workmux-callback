@@ -23,16 +23,28 @@ const help = `workmux-callback · Workmux → Rex → Codex
   watch  --session NAME|ID [--thread UUID] [--auto-choose] [--dry-run]
   collect BATCH
   advise TICKET 'ADVICE' [--choose N]
-  github subscribe OWNER/REPO [--host HOST] [--ignore-author LOGIN] [--ignore-bots]
+  github subscribe OWNER/REPO [--host HOST] [--ignore-author LOGIN] [--ignore-comments LOGIN] [--ignore-bots]
   github status|pause|resume|unsubscribe|route|pending
   github poll|watch [--deliver]
   github read|ack|retry BATCH
+  github preview|enable --as LOGIN --actions LIST [--minutes 60] [--parallel 2] [--fix-branch N:REF]
+  github disable|tasks
+  github cancel|expedite|recover|reconcile TASK
+  github approve TASK --plan HASH
+  github take|workspace TASK
+  github propose TASK --plan TEXT
+  github finish TASK --result TEXT
+  github publish TASK  (continue a verified push only)
+  github publish TASK --result TEXT (--review COMMENT|REQUEST_CHANGES | --commit SHA)
 
 Run from the primary Git checkout, or pass --repo PATH.
 Only bind/rebind default to CODEX_THREAD_ID. Stop the listener before changing the binding.
 start/watch always use the saved coordinator. --thread only checks the binding.
 Live callbacks use codex queue --resume and can wake the coordinator in the background.
 GitHub polling is read-only. Sending alerts requires github route and --deliver.
+Tasks require separate local enablement. Only a maintainer terminal may grant permissions.
+LIST is comma-separated: review,post,fix,triage,implement. post and fix require review.
+fix requires --fix-branch N:REF. implement requires triage and approval of a specific plan.
 start opens a background Rex tab. watch stays in the foreground. Stop with Ctrl+C.
 Without --auto-choose the listener cannot send keys. --dry-run never queues messages.`;
 
@@ -113,6 +125,16 @@ async function main() {
       choose: { type: "string" },
       host: { type: "string" },
       "ignore-author": { type: "string" },
+      "ignore-comments": { type: "string" },
+      as: { type: "string" },
+      actions: { type: "string" },
+      "fix-branch": { type: "string" },
+      minutes: { type: "string" },
+      parallel: { type: "string" },
+      plan: { type: "string" },
+      result: { type: "string" },
+      review: { type: "string" },
+      commit: { type: "string" },
       "ignore-bots": { type: "boolean" },
       deliver: { type: "boolean" },
       help: { type: "boolean", short: "h" },
@@ -121,17 +143,53 @@ async function main() {
   if (!command || v.help) return process.stdout.write(help + "\n");
   if (command === "github") {
     const [action, target] = args;
-    const options = ["repo"];
-    if (action === "subscribe") options.push("host", "ignore-author", "ignore-bots");
-    if (["poll", "watch"].includes(action)) options.push("deliver");
-    const takesTarget = ["subscribe", "read", "ack", "retry"].includes(action);
+    const settings = ["as", "actions", "minutes", "parallel", "fix-branch"];
+    const commands = {
+      subscribe: ["host", "ignore-author", "ignore-comments", "ignore-bots"],
+      status: [],
+      pause: [],
+      resume: [],
+      unsubscribe: [],
+      route: [],
+      pending: [],
+      poll: ["deliver"],
+      watch: ["deliver"],
+      read: [],
+      ack: [],
+      retry: [],
+      preview: settings,
+      enable: settings,
+      disable: [],
+      tasks: [],
+      cancel: [],
+      expedite: [],
+      recover: [],
+      reconcile: [],
+      approve: ["plan"],
+      take: [],
+      workspace: [],
+      propose: ["plan"],
+      finish: ["result"],
+      publish: ["result", "review", "commit"],
+    };
+    const noTarget = [
+      "status",
+      "pause",
+      "resume",
+      "unsubscribe",
+      "route",
+      "pending",
+      "poll",
+      "watch",
+      "preview",
+      "enable",
+      "disable",
+      "tasks",
+    ];
     if (
-      (!takesTarget &&
-        !["status", "pause", "resume", "unsubscribe", "route", "pending", "poll", "watch"].includes(
-          action,
-        )) ||
-      args.length !== (takesTarget ? 2 : 1) ||
-      Object.keys(v).some((key) => !options.includes(key))
+      !Object.hasOwn(commands, action) ||
+      args.length !== (noTarget.includes(action) ? 1 : 2) ||
+      Object.keys(v).some((key) => key !== "repo" && !commands[action].includes(key))
     )
       throw new Error(help);
     useRepository(v.repo);

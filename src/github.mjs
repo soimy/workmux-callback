@@ -5,13 +5,16 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { checkInbox, coordinator, requireCoordinator } from "./tickets.mjs";
 import { cli, inbox, notify, queue, run, uuid } from "./runtime.mjs";
-import { eventFor, get, identity, positive, timestamp } from "./github-api.mjs";
+import { active, atomic, load, save, subscription } from "./github-store.mjs";
+import { configure, policy } from "./github-policy.mjs";
+import { dispatch, observe, feedback, taskCommand, tasks } from "./github-tasks.mjs";
+import { eventFor, get, identity, positive, timestamp, validHead } from "./github-api.mjs";
 
 const day = 86400000;
 const print = (value) => process.stdout.write(JSON.stringify(value) + "\n");
 const path = join(inbox, "github.sqlite");
 
-function openStore(create) {
+function openStore(create, readOnly = false) {
   checkInbox(create);
   for (const suffix of ["", "-journal", "-wal", "-shm"]) {
     const stat = lstatSync(path + suffix, { throwIfNoEntry: false });
@@ -25,7 +28,8 @@ function openStore(create) {
     )
       throw new Error("Expected a private GitHub state file.");
   }
-  const db = new DatabaseSync(path);
+  const db = new DatabaseSync(path, { readOnly });
+  if (readOnly) return db;
   db.exec(`
     PRAGMA trusted_schema = OFF;
     PRAGMA busy_timeout = 10000;
@@ -44,36 +48,16 @@ function openStore(create) {
       key TEXT PRIMARY KEY, data TEXT NOT NULL, saved INTEGER NOT NULL, waiting INTEGER,
       batch TEXT REFERENCES batches(id)
     );
+    CREATE TABLE IF NOT EXISTS tasks (
+      number INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, data TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS publications (
+      number INTEGER, kind TEXT, head TEXT, result TEXT NOT NULL, PRIMARY KEY(number,kind,head)
+    );
     CREATE INDEX IF NOT EXISTS events_by_batch ON events(batch);
     CREATE INDEX IF NOT EXISTS held_lines ON events(waiting,saved) WHERE waiting IS NOT NULL;
   `);
   return db;
-}
-
-function load(db, key) {
-  const row = db.prepare("SELECT value FROM settings WHERE key=?").get(key);
-  return row && JSON.parse(row.value);
-}
-function save(db, key, value) {
-  db.prepare("INSERT OR REPLACE INTO settings VALUES(?,?)").run(key, JSON.stringify(value));
-}
-function atomic(db, fn) {
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const result = fn();
-    db.exec("COMMIT");
-    return result;
-  } catch (err) {
-    db.exec("ROLLBACK");
-    throw err;
-  }
-}
-
-function subscription(db) {
-  const sub = load(db, "subscription");
-  if (!sub || sub.root !== process.cwd())
-    throw new Error("No matching GitHub subscription for this checkout.");
-  return sub;
 }
 
 function subscribe(db, slug, options) {
@@ -85,9 +69,14 @@ function subscribe(db, slug, options) {
     host: (options.host ?? "github.com").toLowerCase(),
     slug: slug.toLowerCase(),
     ignoreAuthor: options["ignore-author"]?.toLowerCase(),
+    ignoreComments: options["ignore-comments"]?.toLowerCase(),
     ignoreBots: !!options["ignore-bots"],
   };
-  if (config.ignoreAuthor !== undefined && !/^[a-z0-9-]+(\[bot\])?$/.test(config.ignoreAuthor))
+  if (
+    [config.ignoreAuthor, config.ignoreComments].some(
+      (v) => v !== undefined && !/^[a-z0-9-]+(\[bot\])?$/.test(v),
+    )
+  )
     throw new Error("Invalid ignored author.");
   const { id, until } = identity(config);
   atomic(db, () => {
@@ -113,11 +102,6 @@ function subscribe(db, slug, options) {
   });
 }
 
-function active(db, sub) {
-  const current = subscription(db);
-  return current.status === "active" && current.version === sub.version;
-}
-
 function eventKey(event) {
   return [event.kind, event.id, event.action].join("/");
 }
@@ -130,13 +114,14 @@ function markPull(db, number, changed) {
   ).run(number, changed);
 }
 
-function remember(db, event, now) {
+function remember(db, event, now, policy) {
   if (!event) return 0;
   const key = eventKey(event);
   const waiting = event.kind === "line" && event.review ? event.number : null;
   const result = db
     .prepare("INSERT OR IGNORE INTO events(key,data,saved,waiting) VALUES(?,?,?,?)")
     .run(key, JSON.stringify(event), now, waiting);
+  if (result.changes && policy && !waiting) feedback(db, policy, event, key);
   if (result.changes && ["pr-comment", "line"].includes(event.kind))
     markPull(db, event.number, now);
   if (!result.changes && event.kind === "review")
@@ -147,41 +132,35 @@ function remember(db, event, now) {
   return result.changes ? 0 : 1;
 }
 
-function validHead(sha) {
-  if (typeof sha !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha)) return null;
-  return /^0+$/.test(sha) ? null : sha;
-}
-
-function savePull(db, sub, row, source, scan, now) {
+function savePull(db, sub, row, source, scan, now, policy) {
   const n = positive(row.number);
   const head = validHead(row.head?.sha);
   const changed = timestamp(row.updated_at);
   const open = source === "open";
   const previous = db.prepare("SELECT head,active,scan FROM pulls WHERE number=?").get(n);
   const before = open && previous?.active === 0 ? null : validHead(previous?.head);
+  let event;
   if (open) {
     // A PR can move between pages of the same scan, including after a retry.
     if (previous?.active && previous.scan === scan) return;
     if (!previous?.scan && !before && head && row.created_at) {
-      remember(db, eventFor(sub, "pr-opened", row), now);
+      event = eventFor(sub, "pr-opened", row);
     } else if (before && head && before !== head) {
       // The same A -> B transition can recur. Its ID and new head commit atomically.
-      remember(
-        db,
-        {
-          kind: "pr-head",
-          id: randomUUID(),
-          action: "changed",
-          at: now,
-          number: n,
-          before,
-          head,
-          url: `https://${sub.host}/${sub.slug}/pull/${n}`,
-        },
-        now,
-      );
+      event = {
+        kind: "pr-head",
+        id: randomUUID(),
+        action: "changed",
+        at: now,
+        number: n,
+        before,
+        head,
+        url: `https://${sub.host}/${sub.slug}/pull/${n}`,
+      };
     }
   }
+  const fresh = event && !remember(db, event, now);
+  if (policy) observe(db, policy, "pr", row, fresh && eventKey(event), open);
   db.prepare(
     `INSERT INTO pulls(number,head,scan,changed,active) VALUES(?,?,?,?,?)
     ON CONFLICT(number) DO UPDATE SET head=excluded.head,scan=excluded.scan,
@@ -196,11 +175,12 @@ const endpoints = {
   open: "pulls",
   closed: "pulls",
 };
-function page(db, sub, source, pr) {
+function page(db, sub, policy, source, pr) {
   const key = pr ? "review/" + positive(pr) : source;
   const cursor = load(db, key) ?? {};
   const started =
-    cursor.started ?? (source === "open" ? Math.max(Date.now(), (cursor.water ?? 0) + 1) : Date.now());
+    cursor.started ??
+    (source === "open" ? Math.max(Date.now(), (cursor.water ?? 0) + 1) : Date.now());
   const number = cursor.page ?? 1;
   const query = new URLSearchParams({ per_page: 100, page: number });
   const pulls = source === "open" || source === "closed";
@@ -230,7 +210,7 @@ function page(db, sub, source, pr) {
     for (const row of rows) {
       if (pulls) {
         if (source === "open" || timestamp(row.updated_at) >= cutoff)
-          savePull(db, sub, row, source, started, now);
+          savePull(db, sub, row, source, started, now, policy);
       } else {
         if (pr) {
           const id = positive(row.id);
@@ -242,7 +222,18 @@ function page(db, sub, source, pr) {
         }
         if (source === "issue" && row.pull_request)
           markPull(db, positive(row.number), timestamp(row.updated_at));
-        duplicates += remember(db, eventFor(sub, source, row, pr), now);
+        const event = eventFor(sub, source, row, pr);
+        const duplicate = remember(db, event, now, policy);
+        duplicates += duplicate;
+        if (policy && source === "issue" && !row.pull_request)
+          observe(
+            db,
+            policy,
+            "issue",
+            row,
+            event && !duplicate && eventKey(event),
+            row.state === "open",
+          );
       }
     }
     if (duplicates) save(db, "duplicates", (load(db, "duplicates") || 0) + duplicates);
@@ -260,12 +251,17 @@ function page(db, sub, source, pr) {
         db.prepare("UPDATE pulls SET checked=? WHERE number=?").run(started, pr);
         // A draft can be on another page. Lines arriving mid-scan need a known submission
         // or another full scan before they can be grouped with the review.
-        db.prepare(
-          `UPDATE events AS line SET waiting=NULL WHERE waiting=?
+        const released = db
+          .prepare(
+            `UPDATE events AS line SET waiting=NULL WHERE waiting=?
           AND (saved<=? OR EXISTS (SELECT 1 FROM events AS review
             WHERE review.key='review/'||json_extract(line.data,'$.review')||'/submitted'))
-          AND json_extract(line.data,'$.review') NOT IN (SELECT review FROM drafts WHERE number=?)`,
-        ).run(pr, started, pr);
+          AND json_extract(line.data,'$.review') NOT IN (SELECT review FROM drafts WHERE number=?)
+          RETURNING key,data`,
+          )
+          .all(pr, started, pr);
+        if (policy)
+          for (const { key, data } of released) feedback(db, policy, JSON.parse(data), key);
       }
       const cache =
         number === 1 && rows.length < 100 && !result.next
@@ -278,20 +274,22 @@ function page(db, sub, source, pr) {
   return next;
 }
 
-function poll(db, sub) {
+function poll(db, sub, send) {
   let requests = 0;
   const allowed = () => active(db, sub) && !(load(db, "until") > Date.now());
   if (!allowed()) return { requests };
   try {
     requests++;
-    const { until } = identity(sub);
+    const repo = identity(sub);
+    const { until } = repo;
+    const config = policy(sub);
     if (until) save(db, "until", until);
     // Bound each feed so a busy issue stream cannot starve independent reviews.
     for (const source of Object.keys(endpoints)) {
       for (let i = 0; i < 4; i++) {
         if (!allowed()) return { requests };
         requests++;
-        if (!page(db, sub, source)) break;
+        if (!page(db, sub, config, source)) break;
       }
     }
     // Reserve slots for unchanged PRs even while newer PRs keep receiving activity.
@@ -308,7 +306,7 @@ function poll(db, sub) {
     for (const number of [...prs].slice(0, 12)) {
       if (!allowed()) return { requests };
       requests++;
-      page(db, sub, "review", number);
+      page(db, sub, config, "review", number);
     }
     save(db, "failures", 0);
     // Keep the deduplication keys, purge acknowledged detail, never age out pending events.
@@ -316,7 +314,8 @@ function poll(db, sub) {
       `UPDATE events SET data='{}' WHERE data<>'{}' AND batch IN
       (SELECT id FROM batches WHERE status='confirmed' AND created<?)`,
     ).run(Date.now() - 30 * day);
-    return { requests, complete: true };
+    const scheduled = send && config && allowed() ? dispatch(db, sub, config, repo) : undefined;
+    return { requests, complete: true, scheduled };
   } catch (err) {
     atomic(db, () => {
       if (!active(db, sub)) return;
@@ -393,6 +392,7 @@ function status(db) {
     status: sub.status,
     baseline: new Date(sub.baseline).toISOString(),
     routed: routed(sub),
+    taskPolicy: !!policy(sub),
     pending: db
       .prepare("SELECT count(*) AS n FROM events WHERE batch IS NULL AND waiting IS NULL")
       .get().n,
@@ -513,9 +513,14 @@ async function monitor(db, watch, send) {
   claim(db, sub);
   try {
     do {
-      const result = poll(db, sub);
+      const result = poll(db, sub, send);
       if (send && result.complete) deliver(db, sub);
-      print({ ...status(db), requests: result.requests, error: result.error });
+      print({
+        ...status(db),
+        requests: result.requests,
+        scheduled: result.scheduled,
+        error: result.error,
+      });
       if (!watch || (result.error && !active(db, sub))) {
         if (result.error) process.exitCode = 1;
         break;
@@ -530,7 +535,7 @@ async function monitor(db, watch, send) {
 export async function github(action, target, options) {
   if (action === "status" && !lstatSync(path, { throwIfNoEntry: false }))
     return print({ status: "unsubscribed" });
-  const db = openStore(action === "subscribe");
+  const db = openStore(action === "subscribe", action === "preview");
   try {
     if (action === "status" && !load(db, "subscription")) return print({ status: "unsubscribed" });
     if (action === "subscribe") subscribe(db, target, options);
@@ -539,6 +544,10 @@ export async function github(action, target, options) {
     else if (["pause", "resume", "unsubscribe", "route"].includes(action)) control(db, action);
     else if (["read", "ack", "retry"].includes(action))
       return print(batchCommand(db, subscription(db), action, target));
+    else if (["preview", "enable", "disable"].includes(action))
+      return print(configure(db, action, options));
+    else if (action === "tasks") return print(tasks(db, subscription(db)));
+    else if (target) return print(taskCommand(db, subscription(db), action, target, options));
     if (action === "pending")
       return print(
         atomic(db, () => {
