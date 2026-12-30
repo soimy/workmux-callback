@@ -79,6 +79,23 @@ export function choose(event, choice, ordinary) {
   return true;
 }
 
+const channel = "(?:[1-9]?[0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])";
+const rgb = `${channel};${channel};${channel}m`;
+const composerColors = new RegExp(String.raw`^\x1b\[0m(\x1b\[38;2;${rgb}\x1b\[48;2;${rgb})`);
+
+function idleRgbComposer(rows, prompt) {
+  // Only the observed width and footer combinations are known to be idle.
+  const width = { 5: 141, 6: 80 }[rows.length - prompt];
+  const colors = composerColors.exec(rows[prompt - 1])?.[1];
+  if (!width || !colors) return false;
+  const base = `\x1b[0m${colors}`;
+  const edge = `${base}${" ".repeat(width)}\x1b[0m`;
+  const middle =
+    `\x1b[0m\x1b[1m${colors}›${base} ` +
+    `\x1b[0m\x1b[2m${colors}Ask Codex to do anything${base}${" ".repeat(width - 26)}\x1b[0m`;
+  return rows[prompt - 1] === edge && rows[prompt] === middle && rows[prompt + 1] === edge;
+}
+
 // Only the idle composer renders its placeholder dim. Unknown layouts retain the pane.
 export function idleWorker(agent, pid, verifiedAt) {
   const record = block(agent, "program_status").records.find((r) => !r.id && r.app === "codex");
@@ -103,7 +120,8 @@ export function idleWorker(agent, pid, verifiedAt) {
     screen.id == null &&
     prompt > 0 &&
     [4, 5, 6].includes(rows.length - prompt) &&
-    rows[prompt] === "\x1b[0m\x1b[1m›\x1b[0m \x1b[0m\x1b[2mAsk Codex to do anything\x1b[0m" &&
-    [rows[prompt - 1], rows[prompt + 1]].every((row) => row?.includes("────────"))
+    ((rows[prompt] === "\x1b[0m\x1b[1m›\x1b[0m \x1b[0m\x1b[2mAsk Codex to do anything\x1b[0m" &&
+      [rows[prompt - 1], rows[prompt + 1]].every((row) => row?.includes("────────"))) ||
+      idleRgbComposer(rows, prompt))
   );
 }
