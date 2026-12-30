@@ -430,7 +430,7 @@ export function watchAgents(session, thread, { dry, autoChoose, include = [] }) 
         "-e",
         `
       rex.on("terminal.program_status_changed", function(ctx, ev)
-        if ev.record.app == "codex"${include.includes("dst") ? ' or ev.record.app == "dsh-tui"' : ""} then print(ctx.block_id) end
+        if ev.record.app == "codex" or ev.record.app == "antigravity"${include.includes("dst") ? ' or ev.record.app == "dsh-tui"' : ""} then print(ctx.block_id) end
       end)`,
       ],
       { stdio: ["ignore", "pipe", "ignore"] },

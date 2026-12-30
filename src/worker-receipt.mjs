@@ -224,14 +224,15 @@ export function parseReport(message, checked) {
 }
 
 export function nativeReceipt(t, progress) {
+  const wait = t.agent === "agy" && progress.permissionWait;
   if (!t.interactive || !t.window || workerWindow(t, rexSession(t.session)) !== t.window)
-    throw new WorkerFailure("receipt-mismatch");
+    throw new WorkerFailure(wait ? "permission-interrupted" : "receipt-mismatch");
   const primary = run("git", ["rev-parse", "--absolute-git-dir"]).trimEnd();
   const claim = t.edits && read(t.id + ".apply");
   if (claim !== undefined && (!progress.proof || claim?.attempt !== t.attempt || claim.proof !== progress.proof))
     throw new WorkerFailure("receipt-mismatch");
   const turn = t.agent === "agy"
-    ? agyReceipt(t, progress.accepted, !!claim)
+    ? agyReceipt(t, progress.accepted, !!claim, wait)
     : dstReceipt(t, progress, !!claim);
   if (!primaryMatches(primary, t.workspace.sha)) throw new WorkerFailure("workspace-changed");
   if (progress.proof && turn.proof !== progress.proof) throw new WorkerFailure("turn-changed");

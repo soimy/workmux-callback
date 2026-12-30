@@ -16,6 +16,7 @@ import { rexSession, workerWindow } from "./worker-label.mjs";
 import { checkWorkspace, checkWorkspaceLocation } from "./workspace.mjs";
 
 const model = "gemini-4-neon-high";
+const permissionTimeout = 5 * 60 * 1000;
 const deny = ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"];
 const root = join(homedir(), ".gemini/antigravity-cli");
 const hash = (value) => createHash("sha256").update(value).digest("hex");
@@ -97,7 +98,22 @@ function foregroundPID(t) {
   return pid;
 }
 
-function live(t, applied, initial = false) {
+// The permission prompt can precede the hook, log and conversation. Pin the
+// process independently of those later receipts, including across PID reuse.
+function processIdentity(t, pid) {
+  const started = run("ps", ["-p", String(pid), "-o", "lstart="]).trim();
+  requireEvidence(started && !started.includes("\n") && foregroundPID(t) === pid);
+  return digest([t, pid, started]);
+}
+
+function programStatus(t, pid) {
+  const target = { session: t.session, pane_id: t.pane };
+  const osc = unique(block(target, "program_status").records.filter((r) => !r.id && r.app === "antigravity"));
+  requireEvidence(osc.owner?.pid === pid);
+  return osc;
+}
+
+function locate(t, applied, initial, wait) {
   requireEvidence(
     t.interactive === true && t.agent === "agy" && t.model === model && t.effort === "high" &&
     local.test(t.id) && t.sandbox === "read-only" && !t.edit &&
@@ -107,7 +123,7 @@ function live(t, applied, initial = false) {
     t.window?.startsWith("window:") && uuid.test(t.window.slice(7)) &&
     t.pane?.startsWith("block:") && uuid.test(t.pane.slice(6)),
   );
-  const { path, name, sha } = t.workspace;
+  const { sha } = t.workspace;
   try {
     requireEvidence(run("git", ["rev-parse", "HEAD"]).trim() === sha);
     // The caller checks the applied bytes and delivery commit with interactiveSnapshot.
@@ -121,15 +137,34 @@ function live(t, applied, initial = false) {
   const info = JSON.parse(rex("inspect", "-s", t.session, t.pane, "--json"));
   requireEvidence(ids.includes(t.pane) && info.block.window_id === t.window);
 
-  const target = { session: t.session, pane_id: t.pane };
   const pid = foregroundPID(t);
-  const osc = unique(block(target, "program_status").records.filter((r) => !r.id && r.app === "antigravity"));
-  requireEvidence(osc.owner?.pid === pid);
-  // A directory trust prompt can precede Workmux registration and the first user turn.
-  if (initial && osc.state === "blocked" && osc.kind === "permission") {
+  let osc = programStatus(t, pid);
+  if (initial && (wait || (osc.state === "blocked" && osc.kind === "permission"))) {
     requireEvidence(workerWindow(t, rexSession(t.session)) === t.window);
-    throw new WorkerFailure("permission-required");
+    const identity = processIdentity(t, pid);
+    requireEvidence(!wait || (wait.identity === identity && !wait.endedAt &&
+      Number.isSafeInteger(wait.since) && wait.since >= t.started && wait.since <= Date.now() &&
+      wait.deadline === wait.since + permissionTimeout));
+    osc = programStatus(t, pid);
+    const permission = osc.state === "blocked" && osc.kind === "permission";
+    requireEvidence(permission || ["working", "done"].includes(osc.state));
+    // Never read a late transcript as a first receipt, even after a restart.
+    if (permission || (wait && Date.now() >= wait.deadline)) return { permission: identity };
   }
+  return { pid, osc };
+}
+
+function live(t, applied, initial = false, wait) {
+  let source;
+  try {
+    source = locate(t, applied, initial, wait);
+  } catch (error) {
+    if (wait) throw new WorkerFailure("permission-interrupted");
+    throw error;
+  }
+  if (source.permission) return source;
+  const { pid, osc } = source;
+  const { path, name } = t.workspace;
 
   const snapshot = JSON.parse(run("workmux", ["status", "--json"]));
   const matches = snapshot.agents.filter((a) => a.pane_id === t.pane);
@@ -330,10 +365,16 @@ function transcript(t, text, done, applied) {
 }
 
 // Re-read the same PID's original files. The caller validates the message before publishing.
-export function agyReceipt(t, accepted, applied = false) {
+export function agyReceipt(t, accepted, applied = false, wait) {
   if (t.edits !== undefined) validateEdits(t.edits, t.testFile);
   requireEvidence(applied === false || (applied === true && accepted && t.edits));
-  const { status, sessions, ...owner } = live(t, applied, !accepted);
+  requireEvidence(!wait || !accepted, "permission-interrupted");
+  const source = live(t, applied, !accepted, wait);
+  if (source.permission) {
+    const since = wait?.since ?? Date.now();
+    return { permissionWait: wait ?? { identity: source.permission, since, deadline: since + permissionTimeout } };
+  }
+  const { status, sessions, ...owner } = source;
   requireEvidence(!applied || status === "done", "turn-changed");
   requireEvidence(!accepted || owner.pid === accepted.pid);
   const { id, database, log, info } = files(owner.pid, t.started);
@@ -359,7 +400,9 @@ export function agyReceipt(t, accepted, applied = false) {
     requireEvidence(isDeepStrictEqual(live(t, applied), { ...owner, status, sessions }));
     requireEvidence(fingerprint(files(owner.pid, t.started)) === identity && foregroundPID(t) === owner.pid);
   }
-  requireEvidence(workerWindow(t, rexSession(t.session)) === t.window);
+  if (wait) requireEvidence(processIdentity(t, owner.pid) === wait.identity, "permission-interrupted");
+  requireEvidence(workerWindow(t, rexSession(t.session)) === t.window,
+    wait ? "permission-interrupted" : "receipt-mismatch");
   requireEvidence(lstatSync(log).ctimeMs === info.ctimeMs && lstatSync(path).ctimeMs === st.ctimeMs,
     "record-incomplete");
   const original = Object.fromEntries(Object.entries(t).filter(([key, value]) =>

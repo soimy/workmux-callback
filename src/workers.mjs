@@ -155,7 +155,7 @@ export function reserve(id, options, github) {
   }
   const existing = worker(id);
   if (existing) return retry(existing);
-  if (!github && options.title === undefined) checkTitle(id);
+  if (!github) checkTitle(id);
   const live = listener(session);
   if (!live) throw new Error("No live Worker listener for this Rex session.");
   if (request.interactive && (live.labels !== labelVersion || live.interactive !== 1 || (edits && live.edits !== 1)))
@@ -317,6 +317,18 @@ function displayReport(t, progress, verified = false) {
   };
 }
 
+function permissionStatus(t, wait) {
+  const { since, deadline, endedAt, first, timeout } = wait;
+  if (!Number.isSafeInteger(since) || since < t.started || !Number.isSafeInteger(deadline) ||
+      deadline <= since || (endedAt !== undefined && (!Number.isSafeInteger(endedAt) || endedAt < since))) return;
+  const delivery = (v) => ["sending", "sent", "failed"].includes(v) ? v : undefined;
+  return {
+    since, deadline, elapsedMs: Math.max(0, (endedAt ?? Date.now()) - since),
+    handedBack: endedAt !== undefined,
+    first: delivery(first), timeout: delivery(timeout),
+  };
+}
+
 export function summary(t) {
   const observation = read(t.id + ".progress");
   const decision = workerDecision(t);
@@ -328,6 +340,8 @@ export function summary(t) {
     progress.at >= (t.recheck ?? 0) &&
     Date.now() - progress.at < 35000;
   const ended = !!progress?.report;
+  const wait = t.interactive && t.agent === "agy" && !decision && !progress?.accepted && progress?.permissionWait;
+  const retained = wait && takenOver(t);
   // A live TUI can acquire another user turn after the listener has saved a report.
   // Redact stale evidence in this view without changing the listener's receipt.
   if (t.interactive && !decision && (
@@ -344,7 +358,8 @@ export function summary(t) {
   let stage = progress?.stage ?? t.stage;
   if (live && !t.pane && !progress?.pane && t.stage === "window" && stage === "registration")
     stage = "window";
-  else if (!ended && (!live || (progress && !covered))) stage = "listener";
+  else if (retained) stage = "retained";
+  else if (!ended && !wait?.endedAt && (!live || (progress && !covered))) stage = "listener";
   const state = decision?.state ?? (ended || covered ? progress.state : "blocked");
   return {
     id: t.id,
@@ -364,7 +379,9 @@ export function summary(t) {
     listener: !!live,
     state,
     stage: decision?.state ?? stage,
-    failure: state === "blocked" ? safeFailure(t.failure ?? progress?.failure) : undefined,
+    failure: retained ? failure("inactive") :
+      state === "blocked" ? safeFailure(t.failure ?? progress?.failure) : undefined,
+    permissionWait: wait && !retained ? permissionStatus(t, wait) : undefined,
     delivery: progress?.delivery,
     reviewRequested: progress?.reviewRequested,
     resource: resource(t, decision, state),
@@ -385,7 +402,7 @@ export async function waitForWorker(task) {
       (!result.pane && !preparing) ||
       !result.listener ||
       result.state !== "blocked" ||
-      (result.delivery && result.stage !== "listener")
+      ((result.permissionWait || result.delivery) && result.stage !== "listener")
     )
       return result;
     await delay(200);

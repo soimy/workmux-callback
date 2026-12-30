@@ -13,7 +13,8 @@ description: Connect a main Codex conversation to Workmux agents in Rex on macOS
 - 本地 `worker dispatch NAME --session "$SID" --brief TEXT` 默认启动原生 Codex，也可加 `--agent codex`。不传 `--interactive`、`--headless`、`--model` 或 `--effort`。开发用专用工作树，审核加 `--read-only` 在可信主目录运行。
 - 选 `--agent agy` 或 `--agent dst` 时必须显式选择 `--interactive` 或 `--headless`。旧命令缺少执行模式时按用户要求迁移，不默认补选一次性执行。Workmux 的 `add --headless` 只准备工作树，和 Worker 的执行方式无关。
 - 交互任务先确认监听器支持原生派发，在独立工作树核对已提交的 HEAD、原生会话、首题、进程和有效权限。保持原窗格和会话，接管或追加输入后停止验收原轮次。审核和修改沿用各引擎的模型与等级要求。
-  - agy 必须加 `--model gemini-4-neon-high`，可加 `--effort high` 断言模型变体。核实模型名称，不能独立证明推理强度。指定已跟踪的小文本文件，要求 `read_file` 读取全文。启动时出现 `init` 阶段的 `permission-required`，请维护者查看原标签页的权限请求，不能据此确认接收或代为批准。
+  - agy 必须加 `--model gemini-4-neon-high`，可加 `--effort high` 断言模型变体。核实模型名称，不能独立证明推理强度。指定已跟踪的小文本文件，要求 `read_file` 读取全文。
+  - agy 启动报 `init/permission-required` 时，仅用 `worker status TASK` 简报任务、标签、工作树和 `permissionWait.elapsedMs`。请维护者在原页核实权限请求，勿推断为目录信任、发键、代批或改设置。首次和超时各至多提醒本机一次。人工同意后只等原轮次重新核实进程、目录、首题、模型和权限。暂定 5 分钟内未确认接收会交还维护者。遇到 `permission-timeout`、`permission-interrupted`、拒绝、接管或取消，停止跟进并保留现场，不重试、不沿用迟到回执验收。
   - dst 使用 dsh-tui 0.22.2 的全局入口和完整 profile 包、dsh 0.4.0-rc.2。可选 `--model deepseek-flash|deepseek-v4-pro`、`--effort off|low|high|max`，默认 deepseek-flash、max。指定非隐藏普通文本的相对路径，勿用 `@`。已有标准登录文件时由 DSH 直接读取，macOS 沙箱禁止写原 `~/.dsh`。不要读取、复制或修改凭据。
 - 只读审核加 `--interactive --read-only`。保持工作树干净，独立重读依据，复核和验收不传 `--commit`。
 - 交互修改限本地，要求监听器支持 `edits: 1`。用 `--interactive --agent agy|dst --edit FILE [--edit FILE ...] --test-file test/NAME.test.mjs`，不传 `--read-only`。事先核准一至四个不同的已跟踪普通文件和一个独立测试。模型只读，须逐个成功读取目标并按授权顺序各提议一处精确替换。

@@ -1,7 +1,8 @@
 import { readdirSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { cli, inbox, log, notify, queue, run, uuid } from "./runtime.mjs";
 import { runnerPresent, status } from "./rex.mjs";
-import { stateOf } from "./prompt.mjs";
+import { sensitive, stateOf } from "./prompt.mjs";
 import { bindingID, read, save, worker, workerDecision, workerPolicy } from "./worker-state.mjs";
 import { cleanup, takenOver } from "./worker-cleanup.mjs";
 import { digest } from "./local-policy.mjs";
@@ -10,7 +11,7 @@ import {
 } from "./worker-receipt.mjs";
 import { worktree } from "./workspace.mjs";
 import { diagnose, failure, safeFailure } from "./worker-failure.mjs";
-import { rexSession, windowBlocks, workerWindow } from "./worker-label.mjs";
+import { checkTitle, rexSession, windowBlocks, workerWindow } from "./worker-label.mjs";
 import { withGitHubWorker } from "./github-worker.mjs";
 
 export function managedWorkers(strict = false) {
@@ -74,7 +75,12 @@ function inspect(t, agents, progress) {
   if (t.interactive) {
     if (takenOver(t)) return { stage: "retained", failure: failure("inactive") };
     if (!t.pane) return { stage: "registration" };
-    const { accepted, proof, state, message } = nativeReceipt(t, progress);
+    const { accepted, proof, state, message, permissionWait } = nativeReceipt(t, progress);
+    if (permissionWait || (progress.permissionWait && Date.now() >= progress.permissionWait.deadline)) {
+      progress.permissionWait ??= permissionWait;
+      return { stage: "permission", failure: failure("permission-required") };
+    }
+    delete progress.permissionWait;
     progress.window = t.window;
     progress.pane = t.pane;
     progress.accepted = accepted;
@@ -176,6 +182,45 @@ export function observeWorker(t, agents, thread, session, advisor) {
   return withGitHubWorker(t, "observe", () => observeCurrent(t, agents, thread, advisor));
 }
 
+function activeWait(t) {
+  return bindingID() === t.binding && isDeepStrictEqual(worker(t.id), t) &&
+    !read(t.id + ".intent") && !workerDecision(t);
+}
+
+// Receipt files can lag the operator's decision. Keep the original deadline
+// during that gap. Only a fresh observation of the pinned owner can alert.
+function permissionPhase(wait, next, now) {
+  if (!wait) return;
+  if (next.stage === "permission") {
+    if (now < wait.deadline) return "first";
+    wait.endedAt = now;
+    next.stage = "permission-timeout";
+    next.failure = failure("permission-timeout");
+    return "timeout";
+  }
+  if (now >= wait.deadline || ["permission-interrupted", "turn-changed"].includes(next.failure?.code)) {
+    wait.endedAt = now;
+    next.stage = "retained";
+    if (next.failure?.code !== "turn-changed") next.failure = failure("permission-interrupted");
+  }
+}
+
+function remind(t, wait, phase) {
+  const seconds = Math.floor(((wait.endedAt ?? Date.now()) - wait.since) / 1000);
+  const action = phase === "first" ? "请维护者在原标签页核实" : "已超时，交还维护者处理";
+  // Only the claimed label and validated Git worktree name go to notification
+  // center. The absolute path stays in local status. Never forward OSC text.
+  let task = "Worker";
+  try {
+    checkTitle(t.id);
+    task = `任务 ${t.id} · 工作树 ${t.workspace.name}`;
+  } catch {
+    // Older reservations could supply a safe title independently of the ID.
+  }
+  const label = sensitive.test(t.label) ? "agy" : t.label;
+  return notify(label, `${task} · 权限等待 ${seconds} 秒，${action}。`) ? "sent" : "failed";
+}
+
 function observeCurrent(t, agents, thread, advisor) {
   const decision = workerDecision(t);
   if (decision) {
@@ -185,6 +230,8 @@ function observeCurrent(t, agents, thread, advisor) {
   const key = t.id + ".progress";
   const p = read(key) ?? { attempt: t.attempt };
   if (t.attempt !== p.attempt || (t.interactive && p.failure?.code === "turn-changed")) return;
+  const previousWait = p.permissionWait;
+  if (previousWait && (previousWait.endedAt || !activeWait(t))) return;
   if (p.report) {
     if (!t.edits || p.state !== "pending-apply" || read(t.id + ".tested") === undefined) return;
     delete p.report;
@@ -197,19 +244,28 @@ function observeCurrent(t, agents, thread, advisor) {
     if (t.interactive && next.failure.code === "turn-changed") next.stage = "receipt";
   }
   const now = Date.now();
+  const wait = p.permissionWait;
+  const guard = previousWait || wait;
+  const phase = permissionPhase(wait, next, now);
   if (p.stage !== next.stage) p.since = now;
   Object.assign(p, { state: "blocked", at: now, listener: process.pid, failure: undefined }, next);
   // Workmux can publish done a little before Codex flushes the final record.
   const settling = ["result", "inspection"].includes(p.stage) && now - p.since < 3000;
   const stamp = next.stamp ?? true;
   p.notified ??= {};
+  const local = phase && !wait[phase];
+  const due = wait && !wait.endedAt ? wait.deadline : undefined;
+  // Headless advice would issue a second local notification for the same wait.
+  const statusOnly = !advisor && (phase || wait?.endedAt);
   const alert =
-    (p.accepted || p.stage === "failed" || p.failure?.code === "permission-required") &&
+    (p.accepted || p.stage === "failed" || statusOnly) &&
     p.stage !== "working" &&
     !settling &&
     p.notified[p.stage] !== stamp;
-  if (read(t.id + ".decision")) return;
+  if (guard ? !activeWait(t) : read(t.id + ".decision")) return;
   // Persist before queueing. An interruption here is uncertain, never an automatic retry.
+  if (wait) delete p.reviewRequested;
+  if (local) wait[phase] = "sending";
   if (alert) {
     p.notified[p.stage] = stamp;
     if (!advisor && p.state === "pending-review" && workerPolicy(t)?.review && !takenOver(t))
@@ -217,9 +273,15 @@ function observeCurrent(t, agents, thread, advisor) {
     p.delivery = "sending";
   }
   save(key, p);
-  if (!alert) return;
+  if (local) {
+    if (!activeWait(t)) return;
+    wait[phase] = remind(t, wait, phase);
+    save(key, p);
+  }
+  if (!alert || (guard && !activeWait(t))) return due;
   const label = p.state === "pending-review" ? "本轮结束，待复核" :
-    p.state === "pending-apply" ? "提案待人工核对" : "需要人工检查";
+    p.state === "pending-apply" ? "提案待人工核对" :
+    wait?.endedAt ? "启动受阻，交还维护者" : "需要人工检查";
   if (advisor) {
     advisor(
       "Worker",
@@ -239,5 +301,6 @@ function observeCurrent(t, agents, thread, advisor) {
   );
   save(key, p);
   log(`${p.delivery} Worker ${t.id} ${p.stage}`);
-  if (p.delivery !== "queued") notify("Worker", "协调员投递未确认，请查看 Worker 状态。");
+  if (!phase && p.delivery !== "queued") notify("Worker", "协调员投递未确认，请查看 Worker 状态。");
+  return due;
 }

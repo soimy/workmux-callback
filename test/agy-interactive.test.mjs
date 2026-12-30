@@ -64,6 +64,21 @@ function replacements() {
     const f = config();
     const { session, pane, window, status, pid, path } = f;
     const json = JSON.stringify;
+    if (name === "ps" && json(args) === json(["-p", String(pid), "-o", "lstart="])) {
+      if (f.keepDuringCheck) {
+        fs.writeFileSync(join(root, ".local/workmux-callback/audit.intent"), json({
+          attempt: f.keepDuringCheck, state: "retained", reason: "takeover",
+        }), { mode: 0o600 });
+      }
+      return f.processStart ?? "Thu Dec 31 00:01:02 2026\n";
+    }
+    if (name === "/usr/bin/osascript" && args.at(-3) === "--") {
+      const progress = JSON.parse(fs.readFileSync(join(root, ".local/workmux-callback/audit.progress")));
+      log("atNotification", progress.permissionWait ?? null);
+      log("notifications", args.slice(-2));
+      if (f.notificationError) throw Error("Synthetic notification error");
+      return "";
+    }
     if (name === "codex" && args.includes("--help")) return "queue --resume";
     if (name === "workmux" && args[0] === "add") {
       log("adds", args);
@@ -116,7 +131,7 @@ function replacements() {
   cp.spawnSync = (name, args) => {
     if (name !== "codex" || args[0] !== "queue") throw Error("Unexpected spawn");
     log("queue", args);
-    return { status: 0, stderr: "" };
+    return { status: config().queueError ? 1 : 0, stderr: "" };
   };
   cp.spawn = (name, args, opts) => {
     if (name === "/usr/bin/sandbox-exec" && opts.cwd === config().path && args.at(-1) === "test/guide.test.mjs") {
@@ -127,6 +142,7 @@ function replacements() {
       return spawn(process.execPath, args.slice(node + 1), opts);
     }
     if (name !== "rex" || !args.includes("do")) throw Error("Unexpected spawn");
+    log("listeners", args.at(-1));
     const stdout = new (require("node:stream").PassThrough)();
     setInterval(() => stdout.write("event\n"), 100);
     return { stdout, on() {}, kill() {} };
@@ -237,7 +253,17 @@ test("native agy dispatch advertises the exact model and rejects unproved combin
   assert.equal(f.lines("adds").length, 0);
 });
 
-async function dispatch(t, { effort = [], automatic = false, edit = false } = {}) {
+test("explicit agy labels cannot hide credential-shaped IDs in permission notices", (t) => {
+  const f = project(t);
+  assert.throws(() => f.run("worker", "dispatch", "sk-private", ...f.args, ...flags,
+    "--title", "review"), /Invalid Worker title/);
+  assert.equal(f.state("sk-private.worker"), false);
+  assert.equal(f.lines("notifications").length, 0);
+});
+
+const permission = { state: "blocked", kind: "permission", message: "Trust Folder PRIVATE" };
+
+async function dispatch(t, { effort = [], automatic = false, edit = false, waiting = false } = {}) {
   const f = project(t);
   if (automatic) f.terminal("enable", "--auto-review", "--auto-cleanup", "--delay", "1");
   const stop = await f.start();
@@ -298,9 +324,14 @@ async function dispatch(t, { effort = [], automatic = false, edit = false } = {}
   ];
   const record = (values) => writeFileSync(f.transcript, values.map((r) => JSON.stringify(r) + "\n").join(""));
   record(rows.slice(0, 3));
-  f.update({ label: task.label });
-  assert.equal((await exit)[0], 0, "dispatch did not confirm receipt");
-  assert.equal(JSON.parse(output).state, "running");
+  f.update({ label: task.label, ...(waiting ? { noAgent: true, osc: permission } : {}) });
+  assert.equal((await exit)[0], waiting ? 1 : 0, "unexpected dispatch exit");
+  const initial = JSON.parse(output);
+  if (waiting) {
+    await stop();
+    return { ...f, task, registration, init, rows, record, initial };
+  }
+  assert.equal(initial.state, "running");
   record(rows);
   f.update({ status: "done" });
   await until(() => state("audit.progress")?.delivery === "queued");
@@ -324,6 +355,8 @@ test("native agy running, pending review, restart, verify and retain the same TU
   assert.ok(command.at(-1).endsWith(f.args.at(-1)));
   const status = f.cmd("status");
   assert.equal(status.state, "pending-review");
+  assert.equal(status.permissionWait, undefined);
+  assert.deepEqual(f.lines("notifications"), []);
   assert.equal(status.label, task.label);
   assert.equal(status.interactive, true);
   assert.equal(status.model, model);
@@ -351,18 +384,233 @@ test("native agy running, pending review, restart, verify and retain the same TU
 
 // Re-run one listener observation without a saved receipt. This exercises the first
 // observation on restart, independently of the prefix and proof checks on review.
-function observe(f, reset = true) {
+function observe(f, reset = true, now, advisor = false) {
   const watcher = pathToFileURL(resolve(import.meta.dirname, "../src/worker-watch.mjs")).href;
   const state = pathToFileURL(resolve(import.meta.dirname, "../src/worker-state.mjs")).href;
   if (reset) rmSync(join(f.inbox, "audit.progress"), { force: true });
   execFileSync(process.execPath, ["--input-type=module", "-e", `
     import { observeWorker } from "${watcher}";
     import { worker } from "${state}";
+    if (${now} !== undefined) Date.now = () => ${now};
     const task = worker("audit");
-    observeWorker(task, [], task.thread, task.session);
+    const advisor = () => { throw Error("Unexpected advice request"); };
+    observeWorker(task, [], task.thread, task.session, ${advisor} ? advisor : undefined);
   `], f.opts);
   return f.state("audit.progress");
 }
+
+test("native agy permission wait has one local reminder per phase, including after restart and timeout", async (t) => {
+  const f = await dispatch(t, { waiting: true, edit: true, automatic: true });
+  const { initial, task } = f;
+  assert.equal(initial.state, "blocked");
+  assert.deepEqual(initial.failure, { stage: "init", code: "permission-required" });
+  assert.equal(initial.label, task.label);
+  assert.equal(initial.workspace.path, f.config.path);
+  assert.equal(initial.permissionWait.handedBack, false);
+  assert.match(f.lines("listeners")[0], /ev\.record\.app == "antigravity"/);
+  assert.equal(f.lines("notifications").length, 1);
+  const { since, deadline, elapsedMs } = initial.permissionWait;
+  assert.ok(since >= task.started && elapsedMs >= 0);
+  assert.equal(deadline - since, 300000);
+  const stop = await f.start();
+  assert.equal(f.cmd("status").permissionWait.since, since);
+  assert.throws(() => f.cmd("apply"));
+  await stop();
+  assert.equal(observe(f, false, deadline - 1).failure.code, "permission-required");
+  assert.equal(f.lines("notifications").length, 1);
+  const expired = observe(f, false, deadline);
+  assert.deepEqual(expired.failure, { stage: "init", code: "permission-timeout" });
+  assert.equal(expired.accepted, undefined);
+  assert.equal(expired.reviewRequested, undefined);
+  const status = f.cmd("status");
+  assert.equal(status.state, "blocked");
+  assert.equal(status.permissionWait.handedBack, true);
+  assert.equal(status.permissionWait.elapsedMs, 300000);
+  assert.equal(status.permissionWait.timeout, "sent");
+  assert.equal(status.permissionWait.first, "sent");
+  f.record(f.rows);
+  f.update({ noAgent: false, osc: {}, status: "done" });
+  await f.start();
+  assert.equal(f.cmd("status").failure.code, "permission-timeout");
+  assert.throws(() => f.cmd("dispatch", ...f.args, ...editFlags),
+    (error) => JSON.parse(error.stdout).failure.code === "permission-timeout");
+  assert.throws(() => f.cmd("apply"));
+  assert.throws(() => f.cmd("verify", "--checks", "Too late"));
+  assert.equal(f.state("audit.apply"), false);
+  assert.equal(f.state("audit.decision"), false);
+  assert.equal(f.git("-C", f.config.path, "status", "--porcelain"), "");
+  const local = f.lines("notifications");
+  assert.equal(local.length, 2);
+  const [first, timeout] = f.lines("atNotification");
+  assert.equal(first.first, "sending");
+  assert.equal(timeout.timeout, "sending");
+  for (const parts of local) {
+    const text = parts.join(" ");
+    assert.ok(text.includes(task.label) && text.includes(task.workspace.name));
+    assert.match(text, /权限.*\d+ 秒/);
+  }
+  assert.match(local[1].join(" "), /超时.*维护者/);
+  const messages = f.lines("queue").map((args) => args.at(-1));
+  assert.equal(messages.length, 2);
+  for (const message of messages) {
+    assert.match(message, /worker status audit.*只读/);
+    assert.doesNotMatch(message, /--request|开发 · agy|wm-audit/);
+  }
+  assert.doesNotMatch(JSON.stringify([local, messages, status, expired]), /PRIVATE|Trust Folder|read_file|touch injected/);
+  assert.ok(!JSON.stringify([local, messages]).includes(f.config.path));
+  assert.equal(f.lines("launches").length, 1);
+  assert.deepEqual(f.lines("unexpected"), []);
+});
+
+test("native agy permission wait only resumes with the original verified turn and effective permissions", async (t) => {
+  const f = await dispatch(t, { waiting: true, automatic: true });
+  const { deadline, since } = f.initial.permissionWait;
+  f.update({ osc: {} });
+  const registering = observe(f, false);
+  assert.equal(registering.permissionWait.since, since);
+  assert.equal(registering.accepted, undefined);
+  f.update({ noAgent: false });
+  writeFileSync(f.log, f.init.replace("request-review", "always-proceed"));
+  assert.equal(observe(f, false).failure.code, "unsafe-mode");
+  writeFileSync(f.log, f.init);
+  const [user, ...rest] = f.rows;
+  f.record([{ ...user, content: user.content.replace("guide.md", "other.md") }, ...rest]);
+  assert.equal(observe(f, false).failure.code, "receipt-mismatch");
+  assert.equal(f.state("audit.progress").accepted, undefined);
+  f.record(f.rows.slice(0, 3));
+  const running = observe(f, false, deadline - 1);
+  assert.equal(running.state, "running");
+  assert.equal(running.permissionWait, undefined);
+  assert.equal(running.attempt, f.task.attempt);
+  f.record(f.rows);
+  f.update({ status: "done" });
+  const ready = observe(f, false, deadline + 1);
+  assert.equal(ready.state, "pending-review");
+  assert.deepEqual(f.cmd("review", "--request", f.task.attempt).report, report);
+  assert.equal(f.cmd("verify", "--checks", "Reviewed original guide").state, "completed");
+  assert.equal(f.lines("notifications").length, 1);
+  assert.equal(f.lines("queue").length, 2);
+  assert.equal(f.lines("launches").length, 1);
+  assert.deepEqual(f.lines("unexpected"), []);
+});
+
+test("native agy permission wait hands back on refusal or loss of the claimed Rex tab", async (t) => {
+  const f = await dispatch(t);
+  const original = structuredClone(f.config);
+  for (const patch of [
+    { osc: { state: "error", message: "PRIVATE refusal" } }, { osc: { state: "idle" } },
+    { foreground: { name: "zsh" } }, { foreground: { cwd: f.cwd } },
+    { rexLabel: "renamed" }, { duplicateLabel: randomUUID() }, { rexPane: "block:" + randomUUID() },
+    { osc: { ...permission, owner: { pid: 44 } } },
+  ]) {
+    f.update({ osc: permission });
+    const { deadline } = observe(f).permissionWait;
+    const count = f.lines("notifications").length;
+    f.update(patch);
+    const stopped = observe(f, false, deadline);
+    assert.equal(stopped.state, "blocked");
+    assert.equal(stopped.failure.code, "permission-interrupted");
+    assert.equal(stopped.stage, "retained");
+    assert.equal(stopped.accepted, undefined);
+    for (const key of Object.keys(patch)) delete f.config[key];
+    f.update({ ...original, osc: {} });
+    assert.deepEqual(observe(f, false, deadline + 1), stopped);
+    assert.equal(f.lines("notifications").length, count);
+    assert.throws(() => f.cmd("review"));
+  }
+  assert.equal(f.lines("launches").length, 1);
+  assert.doesNotMatch(JSON.stringify([f.lines("notifications"), f.lines("queue")]), /PRIVATE/);
+  assert.deepEqual(f.lines("unexpected"), []);
+});
+
+for (const action of ["keep", "cancel"]) {
+  test("native agy permission wait stops after " + action + " even on listener restart", async (t) => {
+    const f = await dispatch(t, { waiting: true, edit: true });
+    const result = action === "keep" ? f.terminal("keep", "audit") : f.cmd("cancel");
+    assert.equal(result.permissionWait, undefined);
+    if (action === "keep") assert.equal(result.resource.reason, "takeover");
+    else assert.equal(result.state, "cancelled");
+    const before = f.state("audit.progress");
+    assert.deepEqual(observe(f, false, before.permissionWait.deadline), before);
+    f.record(f.rows);
+    f.update({ noAgent: false, osc: {}, status: "done" });
+    await f.start();
+    assert.throws(() => f.cmd("apply"));
+    assert.throws(() => f.cmd("review"));
+    assert.equal(f.state("audit.apply"), false);
+    assert.deepEqual(f.state("audit.progress"), before);
+    assert.equal(f.lines("notifications").length, 1);
+    assert.equal(f.lines("queue").length, 1);
+    assert.equal(f.lines("launches").length, 1);
+    assert.deepEqual(f.lines("unexpected"), []);
+  });
+}
+
+test("native agy permission wait does not retry a failed notice or accept late approval on restart", async (t) => {
+  const f = await dispatch(t);
+  f.update({ osc: permission, noAgent: true, notificationError: true, queueError: true });
+  const wait = observe(f).permissionWait;
+  assert.equal(wait.first, "failed");
+  assert.equal(observe(f, false).delivery, "failed");
+  assert.equal(f.lines("notifications").length, 1);
+  f.update({ osc: {}, noAgent: false });
+  const expired = observe(f, false, wait.deadline);
+  assert.equal(expired.failure.code, "permission-timeout");
+  assert.equal(expired.permissionWait.timeout, "failed");
+  f.update({ notificationError: false, queueError: false });
+  assert.deepEqual(observe(f, false), expired);
+  assert.equal(f.lines("notifications").length, 2);
+  assert.throws(() => f.cmd("review"));
+  assert.deepEqual(f.lines("unexpected"), []);
+});
+
+test("native agy permission wait preserves uncertain delivery and rechecks takeover before reminders", async (t) => {
+  const f = await dispatch(t, { waiting: true });
+  const p = f.state("audit.progress");
+  p.permissionWait.first = "sending";
+  p.delivery = "sending";
+  writeFileSync(join(f.inbox, "audit.progress"), JSON.stringify(p));
+  assert.equal(observe(f, false).permissionWait.first, "sending");
+  f.update({ keepDuringCheck: p.attempt });
+  assert.equal(observe(f, false, p.permissionWait.deadline).permissionWait.timeout, undefined);
+  assert.equal(f.cmd("status").resource.reason, "takeover");
+  assert.equal(f.lines("queue").length, 1);
+  assert.equal(f.lines("notifications").length, 1);
+  assert.deepEqual(f.lines("unexpected"), []);
+});
+
+test("native agy permission wait sends only fixed local reminders under an advisor", async (t) => {
+  const f = await dispatch(t);
+  const queued = f.lines("queue").length;
+  f.update({ noAgent: true, osc: permission });
+  const first = observe(f, true, Date.now(), true);
+  assert.equal(first.permissionWait.first, "sent");
+  const timeout = observe(f, false, first.permissionWait.deadline, true);
+  assert.equal(timeout.permissionWait.timeout, "sent");
+  assert.equal(f.lines("notifications").length, 2);
+  assert.equal(f.lines("queue").length, queued);
+  assert.deepEqual(f.lines("unexpected"), []);
+});
+
+test("native agy permission wait binds the original process before the first receipt", async (t) => {
+  const f = await dispatch(t);
+  f.update({ noAgent: true, osc: permission });
+  const hook = JSON.parse(readFileSync(f.registration));
+  const pid = f.config.pid;
+  for (const patch of [{ pid: pid + 1 }, { processStart: "Thu Dec 31 00:02:03 2026" }]) {
+    f.update({ pid, processStart: undefined, noAgent: true, osc: permission });
+    assert.equal(observe(f).failure.code, "permission-required");
+    f.update({ ...patch, noAgent: false, osc: {} });
+    writeFileSync(f.registration, JSON.stringify({ ...hook, owner: { ...hook.owner, pid: f.config.pid } }));
+    const replaced = observe(f, false);
+    assert.equal(replaced.state, "blocked");
+    assert.equal(replaced.accepted, undefined);
+    assert.equal(replaced.report, undefined);
+    writeFileSync(f.registration, JSON.stringify(hook));
+    f.update({ pid, processStart: undefined });
+    assert.equal(observe(f, false).state, "blocked");
+  }
+});
 
 test("native agy allows optional opaque thinking only on planner responses", async (t) => {
   const f = await dispatch(t);

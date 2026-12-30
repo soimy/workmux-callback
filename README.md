@@ -83,6 +83,8 @@ workmux-callback worker dispatch audit-dst --session "$SID" --agent dst --intera
   --model deepseek-flash --effort max --brief '读取 README.md，核对快速开始'
 ```
 
+原生 agy 启动时出现 `init/permission-required`，请维护者在原 Rex 标签页核实权限请求。用 `worker status TASK` 查看任务、标签、工作树和 `permissionWait.elapsedMs`。首次等待和超时各尝试一次本机通知。等待期限暂定 5 分钟，届时仍未核实接收就交还维护者，保留现场，不发键、代批或重派。详见[权限等待](docs/setup.md#agy-启动权限等待)。
+
 如需[交互式受限修改](docs/setup.md#交互式受限修改)，先确认监听器支持 `edits: 1`。每个已跟踪的普通文件单独传一次 `--edit`，另指定一个测试文件，省略 `--read-only`。
 
 ```sh

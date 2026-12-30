@@ -8,7 +8,10 @@ for (const [stage, codes] of Object.entries({
   report: ["invalid-json", "invalid-fields", "too-long", "sensitive-content", "reported-failure"],
   command: ["command-failed", "command-directory", "command-incomplete"],
   engine: ["engine-launch", "engine-exit", "engine-input", "engine-aborted"],
-  init: ["invalid-init", "wrong-directory", "wrong-session", "unsafe-mode", "missing-init", "permission-required"],
+  init: [
+    "invalid-init", "wrong-directory", "wrong-session", "unsafe-mode", "missing-init",
+    "permission-required", "permission-timeout", "permission-interrupted",
+  ],
   tool: ["tool-denied", "tool-failed", "tool-mismatch", "tool-incomplete"],
   protocol: [
     "event-invalid", "event-truncated", "event-error", "event-limit", "unexpected-event",

@@ -124,7 +124,16 @@ workmux-callback worker dispatch audit-dst --session "$SID" --agent dst --intera
 
 - 先核对 agy 登录、`--prompt-interactive`、Workmux 登记、Rex 程序状态和 `lsof`。必须显式指定 `gemini-4-neon-high`。可选 `--effort high` 只核对 High 变体，派发器不会向 agy 1.6.6 另传等级。工具核对后端选择和实际模型，不能独立度量推理强度。
 - 会话采用 plan 模式、沙箱和 `request-review`，拒绝命令、写文件、URL 访问与执行、MCP。至少要有一次 `read_file`，按调用顺序核对绝对路径、时间、行数和已跟踪普通文本文件的完整原文。请在说明里指定小文件，避免要求分段读取、搜索或运行测试。
-- 新工作树可能在 Workmux 登记前停在目录信任提示。看到 `failure.stage=init`、`failure.code=permission-required` 时，请维护者本人在原标签页核实权限请求，不自动批准或重派。只有进程、有效权限、完整首题和模型可核对后才确认接收。
+
+#### agy 启动权限等待
+
+新工作树可能在 Workmux 登记和首题回执之前出现权限提示。Rex 的 `blocked/permission` 只能证明有权限请求，无法确定是不是 Trust Folder。看到 `blocked` 和 `init/permission-required`，请维护者本人核对原标签页、请求内容和目录。监听器不读屏、不发键、不改信任设置，也不代批工具权限。
+
+用 `workmux-callback worker status audit-agy` 查询原任务。按 `id`、`label`、`workspace.name` 和 `workspace.path` 定位。首次核实后，`permissionWait.since` 和 `deadline` 给出起止时间戳，`elapsedMs` 给出已等时长，单位均为毫秒。启动等待暂定 **5 分钟**，沿用本地事件有效期，尚待真实启动耗时校准。派发命令返回受阻不会重置期限。
+
+- 首次等待和超时各尝试一次本机通知，包含任务名、Rex 标签、工作树名和等待秒数。本地新任务即使指定标题也会校验任务 ID，旧 ID 不符合显示规则时隐藏任务和工作树名。分阶段查看 `permissionWait.first` 和 `permissionWait.timeout`。发送前持久记录 `sending`，中断后结果不明，`failed` 表示调用失败，`sent` 只表示系统调用成功。重启不补发已尝试的通知。绑定 Codex 的 `delivery` 单独记录只读状态查询回调，不携带题面、标签或路径。建议模式的权限等待只发本机通知。
+- 人工同意后，原轮次须在期限内核实 Rex 唯一标签、窗口、窗格、目录、原进程及启动时间（需要 `ps`）、Workmux 登记、有效权限、模型和完整首题。确认接收后结束计时。交互修改仍须等 `pending-apply`，单独核对后才能显式申请应用。
+- 拒绝后如进程退出、界面报错或归属无法核实，按 `init/permission-interrupted` 保留现场，不从屏幕文字推断拒绝。到期仍未核实接收时，监听器复查原进程和标签，按 `init/permission-timeout` 交还维护者。两者均为 `blocked`，`permissionWait.handedBack=true`，迟到的回执不能继续验收。维护者接管或取消跟踪也会停止后续提醒。不要重新开窗、自动重派或回写旧状态。
 
 #### dst 的安装、认证与读取范围
 
@@ -277,7 +286,7 @@ workmux-callback worker verify docs --thread "$ID" --checks '已逐项核实入�
 | `receipt` | `receipt-missing`、`receipt-mismatch`、`runner-unconfirmed` 需核对目录、输入、进程及轮次。`record-unreadable`、`record-incomplete`、`missing-completion`、`turn-changed` 需核对本轮记录的完整性和后续输入 |
 | `report` | `invalid-json`、`invalid-fields`、`too-long`、`sensitive-content` 分别表示格式、必需字段、单项长度和敏感过滤未通过。`reported-failure` 表示 Worker 自报失败 |
 | `command` | `command-directory`、`command-incomplete`、`command-failed` 分别核对最后一条命令的执行目录、结束记录和退出状态 |
-| `engine`、`init` | `engine-launch`、`engine-input`、`engine-exit`、`engine-aborted` 对应启动、输入、退出及中断。`missing-init`、`invalid-init`、`wrong-directory`、`wrong-session`、`unsafe-mode` 需核对引擎初始化、身份和权限。原生 agy 的 `permission-required` 提示维护者查看原标签页的权限请求，尚不能确认接收 |
+| `engine`、`init` | `engine-launch`、`engine-input`、`engine-exit`、`engine-aborted` 对应启动、输入、退出及中断。`missing-init`、`invalid-init`、`wrong-directory`、`wrong-session`、`unsafe-mode` 需核对引擎初始化、身份和权限。原生 agy 的 `permission-required`、`permission-timeout`、`permission-interrupted` 见[启动权限等待](#agy-启动权限等待) |
 | `tool` | `tool-denied` 表示工具或调用方式不允许。`tool-failed`、`tool-mismatch`、`tool-incomplete` 分别表示工具出错、配对不符或结果缺失 |
 | `protocol` | `event-invalid`、`event-error`、`event-truncated`、`event-limit`、`unexpected-event` 表示事件无法解析、报错、截断、超限或顺序及类型异常。`missing-start`、`missing-final`、`invalid-final` 表示回合起止证据不足 |
 | `proposal`、`replacement` | `proposal-json`、`proposal-fields` 对应提案解析和字段。`replacement-not-unique` 表示原文未命中或命中多处。`replacement-invalid`、`replacement-changed`、`replacement-write` 对应替换内容无效、目标变化或写入未确认 |
