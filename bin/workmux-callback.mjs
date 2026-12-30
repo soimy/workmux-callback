@@ -33,8 +33,13 @@ const help = `workmux-callback · Workmux → Rex → Codex
   advise TICKET 'ADVICE' [--choose N]
   worker dispatch NAME --session NAME|ID --brief TEXT [--read-only]
   worker status|cancel TASK
+  worker review NAME [--commit SHA]
   worker verify NAME --checks TEXT [--commit SHA]
+  worker enable [--auto-review] [--auto-cleanup [--delay SECONDS]]
+  worker policy|disable
+  worker keep|cleanup TASK
   github dispatch TASK --session NAME|ID --brief TEXT [--fix]
+  github review TASK [--commit SHA]
   github verify TASK --checks TEXT [--commit SHA]
   github subscribe OWNER/REPO [--host HOST] [--ignore-author LOGIN] [--ignore-comments LOGIN] [--ignore-bots]
   github status|pause|resume|unsubscribe|route|pending
@@ -56,6 +61,8 @@ start/watch always use the saved coordinator. --thread only checks the binding.
 Live callbacks use codex queue --resume and can wake the coordinator in the background.
 Worker dispatch requires the bound coordinator and live watch. Reuse the same task ID to inspect.
 Only running or pending-review confirms receipt. Verify separately after independent checks.
+Worker automation is off by default. Local maintainers can opt in for new attempts.
+Review is read-only. Cleanup waits 60 seconds by default and preserves all worktrees.
 GitHub polling is read-only. Sending alerts requires github route and --deliver.
 Tasks require separate local enablement. Only a maintainer terminal may grant permissions.
 LIST is comma-separated: review,post,fix,triage,implement. post and fix require review.
@@ -106,6 +113,10 @@ async function main() {
       thread: { type: "string" },
       "dry-run": { type: "boolean" },
       "auto-choose": { type: "boolean" },
+      "auto-review": { type: "boolean" },
+      "auto-cleanup": { type: "boolean" },
+      delay: { type: "string" },
+      request: { type: "string" },
       choose: { type: "string" },
       host: { type: "string" },
       "ignore-author": { type: "string" },
@@ -133,12 +144,18 @@ async function main() {
     const [action, id] = args;
     const allowed = {
       dispatch: ["session", "brief", "read-only"],
+      enable: ["auto-review", "auto-cleanup", "delay"],
+      disable: [],
+      policy: [],
+      keep: [],
+      cleanup: [],
+      review: ["commit", "request"],
       status: [],
       cancel: [],
       verify: ["commit", "checks"],
     };
     if (
-      args.length !== 2 ||
+      args.length !== (["policy", "enable", "disable"].includes(action) ? 1 : 2) ||
       !Object.hasOwn(allowed, action) ||
       Object.keys(v).some((key) => key !== "repo" && !allowed[action].includes(key))
     )
@@ -176,6 +193,7 @@ async function main() {
       approve: ["plan"],
       take: [],
       dispatch: ["session", "brief", "fix"],
+      review: ["commit", "request"],
       verify: ["commit", "checks"],
       workspace: [],
       propose: ["plan"],

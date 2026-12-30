@@ -64,3 +64,32 @@ export function choose(event, choice) {
   run("rex", ["--autostart=false", "send-key", "-s", a.session, "-b", a.pane_id, String(choice)]);
   return true;
 }
+
+// Only the idle composer renders its placeholder dim. Unknown layouts retain the pane.
+export function idleWorker(agent, pid, verifiedAt) {
+  const record = block(agent, "program_status").records.find((r) => !r.id && r.app === "codex");
+  const { child, foreground } = block(agent, "process");
+  if (
+    record?.state !== "done" ||
+    record.owner?.pid !== pid ||
+    !(Date.parse(record.updated_at) <= verifiedAt) ||
+    ![child, foreground].every(
+      (p) =>
+        p?.name === "codex" &&
+        p.pid === pid &&
+        p.user_id === process.getuid() &&
+        p.cwd === agent.workdir,
+    )
+  )
+    return false;
+  const screen = block(agent, "format", { format: "vt", trim: true, max_bytes: 65536 });
+  const rows = screen.content?.split(/\r?\n/);
+  const prompt = rows?.findLastIndex((row) => row.includes("›"));
+  return (
+    screen.id == null &&
+    prompt > 0 &&
+    [4, 5, 6].includes(rows.length - prompt) &&
+    rows[prompt] === "\x1b[0m\x1b[1m›\x1b[0m \x1b[0m\x1b[2mAsk Codex to do anything\x1b[0m" &&
+    [rows[prompt - 1], rows[prompt + 1]].every((row) => row?.includes("────────"))
+  );
+}

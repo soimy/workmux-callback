@@ -82,8 +82,8 @@ workmux-callback start --session "$SID"
 1. 选择一个新的本地 ID，首字符为小写字母，后接小写字母、数字或连字符，最多 28 个字符。ID 和任务说明不要含隐私。说明限 4000 字符，会作为独立参数传入 Codex，可能出现在进程列表、Rex 和本机会话记录中。
 2. 开发使用 `worker dispatch draft-docs --session "$SID" --brief '编写快速开始并验证示例'`。从主目录已提交的 HEAD 创建 `wm-draft-docs`，保留本地未提交的修改。审核、分析使用不同 ID 并加 `--read-only`，在可信主目录以只读沙箱运行，不能取得开发工作树。
 3. 在 `workmux dashboard` 的 Agents 标签核对 Codex。派发命令只在开窗后等约 12 秒核对登记和接收，外部命令另有超时。返回任务 ID、轮次、工作区、窗口和窗格。重用相同参数只核对原任务。看到 `running` 后即可切换话题，不用等待 Worker 结束。
-4. 在原协调员用 `worker status draft-docs` 查询。题目、审批、登录和异常只提示人工查看指定标签页。即使监听器开了代选，也不会对受管 Worker 发键。Worker 回调只通知查看状态，不能自动提交、确认或发布。
-5. Worker 按启动提示返回包含 `result`、`tests`、布尔值 `passed` 的 JSON。请在工作树中独立核对改动、复跑检查、审阅结果，再按授权提交。开发任务执行 `worker verify draft-docs --commit "$SHA" --checks '复跑文档检查通过'`。只读任务省略提交，检查报告与来源。检查说明限 1200 字，避免链接、长标识和原始日志。
+4. 在原协调员用 `worker status draft-docs` 查询。题目、审批、登录和异常只提示人工查看指定标签页。即使监听器开了代选，也不会对受管 Worker 发键。普通回调只查询状态。
+5. 在 `pending-review` 时用 `worker review draft-docs` 核对来源、轮次和报告。只读任务逐项对照原始材料，独立复现结论。开发任务另查工作树、未跟踪文件、实际差异和测试记录，独立复跑获准的检查。获准提交后用 `worker review draft-docs --commit "$SHA"` 检查提交，再用 `worker verify draft-docs --commit "$SHA" --checks '复跑文档检查通过'` 记录结论。只读任务省略提交。检查说明限 1200 字，避免链接、长标识和原始日志。
 6. `worker cancel draft-docs` 停止本地跟踪与后续确认，保留工作树、人工改动和 Rex 进程。需要中断运行时由用户核实后在对应标签页停止。已入队的消息不能撤回。
 
 | 状态 | 核对方法 |
@@ -94,7 +94,30 @@ workmux-callback start --session "$SID"
 | `completed` | 协调员另行复核并记录检查。仍需单独处理获准的对外动作 |
 | `cancelled` | 本地已取消。不得复用该 ID 重启 |
 
-当前适配 Codex CLI 0.180.0 的本地会话记录和 Workmux 0.1.290 的 Agent 文件。需要可读的本地 JSONL。停用历史、工具升级、格式不符、超大记录或记录尚未写入时可能无法确认。首次启动超时后继续按原 ID 核对。监听器重启后会补查已接收的回合。投递结果查看 `delivery`，`sending` 长期未变、`unconfirmed` 或 `failed` 时人工核对原协调员，勿盲目重发。`--checks` 是协调员的独立检查记录。命令退出码无法证明检查覆盖够用，仍需审阅实际测试和交付物。
+当前适配 Codex CLI 0.180.0 的本地会话记录和 Workmux 0.1.290 的 Agent 文件。需要可读的本地 JSONL。复核和回收要求能核实唯一的用户输入及本轮结束记录，文件超过 4 MiB 或新增输入时会保留现场。停用历史、工具升级、格式不符、超大记录或记录尚未写入时可能无法确认。首次启动超时后继续按原 ID 核对。监听器重启后会补查已接收的回合。投递结果查看 `delivery`，`sending` 长期未变、`unconfirmed` 或 `failed` 时人工核对原协调员，勿盲目重发。`--checks` 是协调员的独立检查记录。命令退出码无法证明检查覆盖够用，仍需审阅实际测试和交付物。
+
+### 复核与回收策略
+
+两项策略默认关闭，分别选用。维护者在 **Codex 外的本机终端**、已绑定的主 checkout 下执行。配置位于 `~/.workmux-callback/`，按仓库路径和绑定隔离。启用会替换该仓库的旧设置，只适用于此后新派发的任务。禁用、换绑或重新启用都会使原授权失效。业务仓库无需增加 hooks。
+
+```sh
+workmux-callback worker enable --auto-review --auto-cleanup --delay 60
+workmux-callback worker policy
+workmux-callback worker disable
+```
+
+- `--auto-review` 仅在报告待复核时向原协调员排入一次独立的只读复核请求。请求内的 `--request` 绑定派发轮次，消费时重新检查授权。原有只读通知仍只查状态。复核不代替 `verify`，没有提交、推送、审批或发布权限。输出中的报告和测试说明都要独立核实，缺证据时停在待复核，说明缺口。
+- `--auto-cleanup` 使用正式监听器，从成功 `verify` 起等待指定秒数，默认 60，范围 1 至 86400。监听器重启会继续按原截止时间核对。手动清理可提前执行。只回收专属 Codex 窗格，保留同页其他窗格、主 checkout、工作树、分支、提交和任务结果。
+
+以下命令均接受本地名称或 GitHub 任务 UUID。接管和手动清理只在本机维护者终端执行。
+
+| 命令 | 用途 |
+| --- | --- |
+| `worker status TASK` | 在原协调员或维护者终端查看任务 `state`、报告和单独的 `resource`。待清理时 `due` 为毫秒时间戳 |
+| `worker keep TASK` | **先执行再接管**，确认 `retained`。此轮不再自动复核或清理，不能撤回已经发出的关闭操作 |
+| `worker cleanup TASK` | 立即核对已复核任务并尝试回收。未启用自动回收时也可手动执行。同一命令可重查结果 |
+
+`pending` 等待期限，`cleaned` 已查明窗格、原进程及 Agent 均消失。出现 `retained` 查看 `reason`。未复核、失败、取消、接管、目标窗口处于前台、输入或进程变化、开发工作树有修改、无法证明归属时保留现场。无法识别 Codex 的空输入提示也会保留。关闭前检查出错为 `failed`，修复后可手动重试。已登记关闭意图但尚未确认结果为 `unconfirmed`，再次调用只回读，绝不重复关闭。不要按目录、分支或进程年龄清理，也不要重新派发或重复发布。
 
 ## 合并和过期
 
@@ -235,7 +258,7 @@ workmux-callback github tasks
 
 只有维护者批准的 Issue 实施任务和显式 `--fix` 且符合本人分支策略的 PR 可使用开发工作树。已有 `github workspace` 工作树须干净且基线相符。该命令仍可单独用于无界面准备，不代表已派发。
 
-用 `worker status TASK` 查看，复核后使用 `github verify TASK --checks TEXT`，开发任务同时传入 `--commit SHA`。已派发的任务完成复核后才可单独 `finish`、`propose` 或按原权限 `publish`。校验、推送和回读分别执行。只有维护者可用 `github cancel TASK` 取消，保留进程和文件。准备失败时，只有确认尚未尝试开窗的预留才允许维护者用 `github recover` 换新编号重排。开窗结果不明时只核对原编号。
+用 `worker status TASK` 查看，复核用 `github review TASK` 重查授权和最新目标，确认后使用 `github verify TASK --checks TEXT`，开发任务同时传入 `--commit SHA`。已派发的任务完成复核后才可单独 `finish`、`propose` 或按原权限 `publish`。校验、推送和回读分别执行。只有维护者可用 `github cancel TASK` 取消，保留进程和文件。准备失败时，只有确认尚未尝试开窗的预留才允许维护者用 `github recover` 换新编号重排。开窗结果不明时只核对原编号。
 
 ## 更新或卸载
 

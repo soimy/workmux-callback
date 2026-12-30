@@ -56,6 +56,8 @@ workmux-callback worker status draft-docs
 
 `draft-docs` 是本次任务 ID。审核或分析加 `--read-only`。看到 `running` 后即可继续使用主对话。回调中的 `pending-review` 表示等待独立复核。遇到 `blocked` 时按 ID 查原因，保留现场。发布需要另行授权。详见[派发、复核和取消](docs/setup.md#派发与复核-worker)。
 
+协调员用 `worker review draft-docs` 核对本轮证据，另行 `verify` 才记录完成。默认只通知并保留窗格。维护者可在 Codex 外的本机终端按仓库启用 `workmux-callback worker enable --auto-review --auto-cleanup`。新任务完成复核后默认等 60 秒，只回收本轮专属窗格，保留报告、主目录和开发工作树。接管前用 `worker keep TASK`，详见[复核与回收策略](docs/setup.md#复核与回收策略)。
+
 ## 使用边界
 
 - 每个业务仓库绑定一个主对话和一个 Rex 会话。支持 Git 登记的仓内、仓外 worktree，无需把工具代码复制进项目。

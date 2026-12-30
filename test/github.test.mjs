@@ -42,6 +42,8 @@ function project(t, slug = "example/tool", id = 17) {
     `
     import cp from "node:child_process";
     import fs from "node:fs";
+    import {pathToFileURL} from "node:url";
+    import {randomUUID} from "node:crypto";
     import {syncBuiltinESMExports} from "node:module";
     const f=JSON.parse(fs.readFileSync("input"));
     Date.now=()=>f.time;
@@ -55,9 +57,24 @@ function project(t, slug = "example/tool", id = 17) {
         log("window",args);
         const id=f.worker.id;
         const dir=".local/workmux-callback/";
-        const {attempt}=JSON.parse(fs.readFileSync(dir+id+".worker"));
-        fs.writeFileSync(dir+id+".progress",JSON.stringify({listener:f.worker.pid,attempt,
-          state:"pending-review",stage:"done",report:{result:"Notes",tests:"Reviewed",passed:true,checked:true}}),{mode:0o600});
+        const {attempt,started,workspace,sandbox}=JSON.parse(fs.readFileSync(dir+id+".worker"));
+        const date=new Date(started), pad=n=>String(n).padStart(2,"0");
+        const folder=[process.env.HOME,".codex","sessions",date.getFullYear(),pad(date.getMonth()+1),pad(date.getDate())].join("/");
+        fs.mkdirSync(folder,{recursive:true});
+        const accepted={id:randomUUID(),turn:randomUUID()};
+        const report={result:"Notes",tests:"Reviewed",passed:true};
+        const cwd=workspace.path, turn_id=accepted.turn;
+        const event=(item)=>({type:"event_msg",payload:{type:"item_completed",thread_id:accepted.id,turn_id,item}});
+        const rows=[
+          {type:"session_meta",payload:{id:accepted.id,cwd,timestamp:date.toISOString()}},
+          {type:"turn_context",payload:{cwd,turn_id,approval_policy:"never",sandbox_policy:{type:sandbox}}},
+          event({type:"UserMessage",content:[{type:"text",text:args.at(-1)}]}),
+          event({type:"CommandExecution",cwd:pathToFileURL(cwd).href,status:"completed",exit_code:0}),
+          {type:"event_msg",payload:{type:"task_complete",turn_id,last_agent_message:JSON.stringify(report)}}
+        ];
+        fs.writeFileSync(folder+"/rollout-test-"+accepted.id+".jsonl",rows.map(r=>JSON.stringify(r)+"\\n").join(""));
+        fs.writeFileSync(dir+id+".progress",JSON.stringify({listener:f.worker.pid,attempt,accepted,
+          state:"pending-review",stage:"done",report:{...report,checked:true}}),{mode:0o600});
         return JSON.stringify({window_id:f.worker.window,block_ids:[f.worker.pane]});
       }
       if(name==="workmux"){
@@ -1307,6 +1324,22 @@ test("Worker GitHub dispatch is claim-only, external review stays read-only and 
   assert.ok(calls("window")[0].includes("read-only"));
   assert.doesNotMatch(calls("window")[0].at(-1), /PRIVATE/);
   assert.equal(run("worker", "status", id).state, "pending-review");
+  assert.throws(() => run("worker", "review", id), /github review/);
+  const beforeReview = task(7);
+  const requests = calls("gh").length;
+  const pr = f.pages["/pulls/7:1"].data;
+  pr.head.sha = "c".repeat(40);
+  assert.throws(() => gh("review", id, "--request", randomUUID()), /active Worker review/);
+  assert.equal(calls("gh").length, requests);
+  assert.deepEqual(task(7), beforeReview);
+  assert.throws(() => gh("review", id), /changed/);
+  assert.deepEqual(task(7), beforeReview);
+  pr.head.sha = head;
+  assert.throws(() => gh("review", id, "--request", job.attempt), /active Worker review/);
+  const review = gh("review", id);
+  assert.equal(review.source.number, 7);
+  assert.equal(review.source.head, head);
+  assert.equal(review.state, "pending-review");
   assert.throws(() => run("worker", "verify", id, "--checks", "checked"), /github verify/);
   assert.throws(() => admin("recover", id), /reserved/);
   const publish = () =>
@@ -1325,6 +1358,7 @@ test("Worker GitHub dispatch is claim-only, external review stays read-only and 
   assert.throws(publish,/decision/);
   writeFileSync(path+".decision",decision);
   admin("disable");
+  assert.throws(() => gh("review", id), /Inactive/);
   assert.throws(publish, /Inactive/);
   assert.throws(() => gh("dispatch", id, ...args), /Inactive/);
   assert.equal(calls("post").length, 0);

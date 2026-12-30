@@ -31,7 +31,7 @@ export function registration(task, pid) {
     a.agent_kind === "codex" &&
     uuid.test(a.agent_session_id)
   )
-    return a.agent_session_id;
+    return { id: a.agent_session_id, started: a.owner.started, instance: a.pane_key.instance };
 }
 
 function rollout(task, id) {
@@ -55,7 +55,8 @@ function rollout(task, id) {
 }
 
 // Bound reads even when the Worker has produced a long tool transcript.
-function records(file, tail) {
+function records(file, part) {
+  const tail = part === "tail";
   const fd = openSync(file, "r");
   try {
     const { size } = fstatSync(fd);
@@ -63,7 +64,12 @@ function records(file, tail) {
     const start = tail ? size - buf.length : 0;
     const count = readSync(fd, buf, 0, buf.length, start);
     const lines = buf.toString("utf8", 0, count).split("\n");
-    return lines.slice(start ? 1 : 0, -1).map((line) => JSON.parse(line));
+    if (part === "complete" && (count !== size || lines.at(-1))) return [];
+    try {
+      return lines.slice(start ? 1 : 0, -1).map((line) => JSON.parse(line));
+    } catch {
+      throw new Error("Unreadable Worker session record.");
+    }
   } finally {
     closeSync(fd);
   }
@@ -71,14 +77,18 @@ function records(file, tail) {
 
 export function receipt(task, id) {
   const file = rollout(task, id);
-  if (!file) return;
-  const items = records(file, false);
+  if (file) return matchReceipt(task, id, records(file, "head"));
+}
+
+function matchReceipt(task, id, items) {
   const meta = items[0]?.payload;
   const turn = items.find((r) => r.type === "turn_context")?.payload;
-  const msg = items.find(
+  const messages = items.filter(
     (r) => r.type === "event_msg" && r.payload.item?.type === "UserMessage",
-  )?.payload;
+  );
+  const msg = messages[0]?.payload;
   if (
+    messages.length !== 1 ||
     items[0]?.type !== "session_meta" ||
     meta.id !== id ||
     meta.cwd !== task.workspace.path ||
@@ -93,6 +103,10 @@ export function receipt(task, id) {
     msg.turn_id !== turn.turn_id ||
     msg.item.content?.length !== 1 ||
     msg.item.content[0].type !== "text" ||
+    typeof msg.item.content[0].text !== "string" ||
+    !msg.item.content[0].text.startsWith(
+      `[Workmux Worker ${task.id} / ${task.attempt}] ${task.sandbox}\n`,
+    ) ||
     hash(msg.item.content[0].text) !== task.promptHash
   )
     return;
@@ -102,11 +116,25 @@ export function receipt(task, id) {
 export function outcome(task, accepted) {
   const file = rollout(task, accepted.id);
   if (!file) return;
-  const events = records(file, true).filter(
-    (r) => r.type === "event_msg" && r.payload.turn_id === accepted.turn,
-  );
+  // The tail can signal completion, but long output may hide a failed command.
+  if (
+    !records(file, "tail").some(
+      (r) =>
+        r.type === "event_msg" &&
+        r.payload.turn_id === accepted.turn &&
+        r.payload.type === "task_complete",
+    )
+  )
+    return;
+  return verifiedReport(task, accepted, file) ?? { passed: false };
+}
+
+function verifiedReport(task, accepted, file) {
+  const items = records(file, "complete");
+  if (matchReceipt(task, accepted.id, items)?.turn !== accepted.turn) return;
+  const events = items.filter((r) => r.type === "event_msg" && r.payload.turn_id === accepted.turn);
   const end = events.find((r) => r.payload.type === "task_complete")?.payload;
-  if (!end) return;
+  if (!end || items.at(-1)?.payload !== end) return;
   try {
     const last = events.findLast(
       (r) => r.payload.type === "item_completed" && r.payload.item?.type === "CommandExecution",
@@ -128,4 +156,24 @@ export function outcome(task, accepted) {
     // Free text is not verification evidence.
   }
   return { passed: false };
+}
+
+export function evidence(t, p) {
+  const a = p?.accepted;
+  if (
+    p?.attempt !== t.attempt ||
+    p.state !== "pending-review" ||
+    !p.report?.passed ||
+    !uuid.test(a?.id) ||
+    !uuid.test(a.turn)
+  )
+    return false;
+  const file = rollout(t, a.id);
+  const report = file && verifiedReport(t, a, file);
+  return (
+    report?.passed &&
+    report.result === p.report.result &&
+    report.tests === p.report.tests &&
+    report.checked === p.report.checked
+  );
 }
