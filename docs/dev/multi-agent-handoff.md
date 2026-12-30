@@ -4,8 +4,16 @@
 
 ## 当前接手点
 
-- [PR-A #7](https://github.com/soimy/workmux-callback/pull/7) 位于 `.worktrees/development-workers` 的 `feat/development-workers`，目标为 [#4](https://github.com/soimy/workmux-callback/pull/4) 的 `feat/multi-agent`。初版 `745150e` 已同步 #4 的 `7993ce6`，包含主干 `71f9223`。独立子代理双向核对了两个分支的补丁，本轮审核通过。合并后 `node --test` 99 项全部通过。隔离 Rex 与真实 Workmux 两条开发任务均再次验收通过。
-- 可用 `gh pr view feat/development-workers` 核对当前 PR 和基线。优先处理 #4，合并后核对 #7 的目标和差异，避免重复引入 #4。保留并行变更。下一项是获准环境的真实模型验收，之后再推进 PR-B。
+[PR #4](https://github.com/soimy/workmux-callback/pull/4) 与 [PR-A #7](https://github.com/soimy/workmux-callback/pull/7) 已合入 `main`，对应 `781c594` 和 `09565a7`。本仓库已部署工作流用于开发与验收。接下来用本次配置 PR 验证真实 GitHub 回调，再验证已登录 agy 和 dst 的读文件、提案质量、失败退出、可见通知和并发，之后推进 PR-B。
+
+### 本仓库工作流
+
+- 从主 checkout 使用 Workmux。根目录 `.workmux.yaml` 指定 `main`、`.worktrees/`、Codex 主窗格和 25% 辅助窗格。本项目仅需 Node 标准库，不运行安装钩子或复制本地状态。受管 Worker 的目录、基线和权限仍由派发命令单独控制。
+- 开发配置分支为 `feat/workmux-workflow`。在配置 PR 合并前，主目录保有相同的未跟踪部署副本。更新主目录前先比较本地文件、配置分支和远端版本。若远端已跟踪且三者一致，先把部署副本移至 `.local/` 的新备份名，再快进更新。若有差异，保留双方并人工核对。
+- 2026-12-30 本机验收使用已安装的 `09565a7`。在仓库专用 Rex 会话中，`Workmux-Callbacks` 监听 Codex、agy 和 dst，`Workmux-GitHub` 运行 `github watch --deliver`。两者均在后台，主对话身份固定。不要仅凭标签名识别进程或重新绑定。停止时核对主目录、会话和目标后，在对应窗口按 Ctrl+C。重启前先查监听状态，沿用现有绑定和订阅。
+- 维护者已在本机启用新 Worker 自动复核，关闭自动清理和代选。GitHub 过滤机器人和本人评论，保留本人新 PR。策略含 `review,post,triage,implement`，外部 PR 静默 60 分钟，并发 2，本人分支未启用 `fix`。对外评审只适用于他人的 PR，Issue 开发须逐案确认方案。这里记录的是验收时的配置，实际权限以本机有效策略为准。换绑、重设路由或恢复订阅后须重新核对授权。
+- 先用 `workmux-callback doctor --session "$SID" --include agy,dst` 核对明确指定的会话，再查 `worker policy`、`github status` 和 `github tasks`。在主目录用已安装的 CLI 派发，在隔离工作树中运行 `node --test` 和 `git diff --check`。开发中的 CLI 先用临时 HOME 与独立 Rex 验证，不对日常会话注入测试。详见[接入指南](../setup.md)。
+- 独立子代理审核通过。真实 Workmux 在临时仓库的非主分支上正确选用主干、创建工作树且未执行安装钩子。隔离 Rex 和代理替身验证了双窗格与原焦点。仓库专用 Rex 后台运行 99 项测试全部通过。真实 GitHub 首轮采集 8 次请求无错误，随后核对采集器与监听器的进程、工作目录和绑定。采集成功或 `queued` 均不能证明主对话已收到消息。
 
 ## #4 首轮记录
 
