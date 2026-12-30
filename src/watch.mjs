@@ -29,6 +29,14 @@ export function watchAgents(session, thread, { dry, autoChoose }) {
       rmSync(join(inbox, id + ext), { force: true });
     }
   }
+  function invalidate(id, event) {
+    if (event.kind === "permission") {
+      log(
+        event.collected ? "permission closed after collect" : "permission invalidated before collect",
+      );
+    }
+    remove(id);
+  }
   let wake;
   function closeWake() {
     if (!wake) return;
@@ -147,7 +155,7 @@ export function watchAgents(session, thread, { dry, autoChoose }) {
       const name = event.agent.worktree;
       const now = Date.now();
       if (now >= event.ticket.expires) {
-        remove(id);
+        invalidate(id, event);
         continue;
       }
       if (!event.collected || !existsSync(file)) {
@@ -191,15 +199,16 @@ export function watchAgents(session, thread, { dry, autoChoose }) {
   }
 
   let starting = false;
-  let cleanupDue = Infinity;
+  let refreshDue = Infinity;
   function refresh(baseline = false) {
     const tasks = dry ? [] : managedWorkers();
     starting = tasks.some((t) => Date.now() - t.started < 15000);
     const readers = new Set(
       tasks.filter((t) => t.sandbox === "read-only").map((t) => t.pane ?? t.label),
     );
+    const snapshotAt = Date.now();
     const snapshot = agents(session, readers);
-    cleanupDue = Infinity;
+    refreshDue = Infinity;
     for (const t of tasks) {
       try {
         const due = observeWorker(
@@ -208,7 +217,7 @@ export function watchAgents(session, thread, { dry, autoChoose }) {
           thread,
           session,
         );
-        if (due) cleanupDue = Math.min(cleanupDue, due);
+        if (due) refreshDue = Math.min(refreshDue, due);
       } catch {
         log("Cannot reconcile Worker. Inspect private state.");
       }
@@ -221,14 +230,15 @@ export function watchAgents(session, thread, { dry, autoChoose }) {
         !tasks.some((t) => t.pane === a.pane_id),
     );
     const active = new Set(current.map((a) => a.pane_id));
-    for (const pane of seen.keys()) {
+    for (const [pane, prev] of seen) {
       if (!active.has(pane)) {
+        if (prev.due) log("permission cancelled before queue");
         seen.delete(pane);
       }
     }
     for (const [id, event] of pending) {
       if (!active.has(event.agent.pane_id)) {
-        remove(id);
+        invalidate(id, event);
       }
     }
     for (const agent of current) {
@@ -241,16 +251,37 @@ export function watchAgents(session, thread, { dry, autoChoose }) {
         log(`no Rex status for ${agent.worktree}`);
       }
       const kind = stateOf(agent, r);
-      if (prev?.kind === kind && (kind !== "question" || prev.stamp === r?.updated_at)) {
+      const pid = r?.owner?.pid;
+      const wasWaiting = prev?.kind === "permission" && prev.workdir === agent.workdir;
+      const continuing = kind === "permission" && wasWaiting && prev.pid === pid;
+      if (prev?.due && !continuing) log("permission cancelled before queue");
+      if (continuing) {
+        prev.status = agent.status;
+        if (!prev.due) continue;
+        if (snapshotAt < prev.due) {
+          refreshDue = Math.min(refreshDue, prev.due);
+          continue;
+        }
+      } else if (
+        kind !== "permission" &&
+        prev?.kind === kind &&
+        (kind !== "question" || prev.stamp === r?.updated_at)
+      ) {
         continue;
       }
-      const next = { kind, stamp: r?.updated_at };
+      const next = {
+        kind,
+        stamp: r?.updated_at,
+        pid,
+        workdir: agent.workdir,
+        status: agent.status,
+      };
       seen.set(pane, next);
       if (baseline || (!prev && kind === "done")) {
         continue;
       }
       let q;
-      if (!dry && r && ["question", "permission", "done"].includes(kind)) {
+      if (!dry && r && (kind === "question" || kind === "done" || continuing)) {
         try {
           q = question(agent, kind);
         } catch {
@@ -263,10 +294,27 @@ export function watchAgents(session, thread, { dry, autoChoose }) {
       }
       for (const [id, event] of pending) {
         if (event.agent.pane_id === pane) {
-          remove(id);
+          invalidate(id, event);
         }
       }
-      if (kind !== "working") {
+      // A missing Rex record alone cannot prove that an already reported wait ended.
+      if (
+        !r &&
+        wasWaiting &&
+        !prev.due &&
+        (kind === "permission" || (kind === "working" && prev.status === agent.status))
+      ) {
+        next.kind = "permission";
+        next.pid = prev.pid;
+        continue;
+      }
+      // Keep unconfirmed waits out of pending, even when another pane already queued a batch.
+      if (kind === "permission" && !continuing) {
+        if (Number.isSafeInteger(pid) && pid > 0) {
+          next.due = Date.now() + 10000;
+          refreshDue = Math.min(refreshDue, next.due);
+        }
+      } else if (kind !== "working") {
         dispatch(agent, kind === "done" && q ? "follow-up" : kind, r, q);
       }
     }
@@ -291,15 +339,15 @@ export function watchAgents(session, thread, { dry, autoChoose }) {
     }, 300);
   }
   refresh(true);
-  if (!dry) {
-    save("worker-listener", { session, pid: process.pid });
-    let previous;
-    setInterval(() => {
-      const stamp = statSync(join(inbox, "worker-change"), { throwIfNoEntry: false })?.mtimeMs;
-      if (starting || stamp !== previous || Date.now() >= cleanupDue) schedule();
-      previous = stamp;
-    }, 800);
-  }
+  if (!dry) save("worker-listener", { session, pid: process.pid });
+  let previous;
+  setInterval(() => {
+    if (Date.now() >= refreshDue) schedule();
+    if (dry) return;
+    const stamp = statSync(join(inbox, "worker-change"), { throwIfNoEntry: false })?.mtimeMs;
+    if (starting || stamp !== previous) schedule();
+    previous = stamp;
+  }, 800);
   if (existsSync(state)) {
     const fallback = () => log("Workmux file watcher unavailable, using periodic checks");
     try {

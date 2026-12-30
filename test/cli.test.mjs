@@ -240,17 +240,29 @@ function simulatedTools({ home, env }) {
       }
       if (name === "codex" && args.includes("--help")) return state().old ? "queue" : "queue --resume";
       if (name === "rex" && args.includes("inspect")) return json({session_id:SID});
-      if (name === "rex" && args.includes("ls")) return PANE+"\\n"+PANE2;
+      if (name === "rex" && args.includes("ls")) return state().gone ? PANE2 : PANE+"\\n"+PANE2;
       if (name === "rex" && args.includes("window")) {
         writeFileSync("forwarded",json(args.slice(args.indexOf("watch"))));
         return json({block_ids:[PANE]});
       }
       if (name === "rex" && args.includes("capture")) return "ready · simulated";
-      if (name === "rex" && args.includes("program_status")) return '{"records":[]}';
-      if (name === "rex" && args.includes("process")) return '{}';
+      if (name === "rex" && args.includes("call")) {
+        const one = args.includes(PANE);
+        const f = state();
+        const pid = one ? f.pid ?? 21 : 22;
+        const kind = one && f.kind;
+        if (args.includes("program_status")) return json({records:[{
+          app:"codex", owner:{pid}, kind, state:kind==="error" ? "error" : kind ? "blocked" : "working"
+        }]});
+        if (args.includes("process")) return json({foreground:{
+          name:"codex", cwd:root+(one?"/one":"/two"), pid:one ? f.foreground ?? pid : pid
+        }});
+        if (args.includes("size")) return json({rows:24});
+        if (args.includes("format")) return json({content:"Would you like to run a command?\\n$ PRIVATE"});
+      }
       if (name === "workmux") {
         const snapshot = state();
-        writeFileSync("observed", json(snapshot.status));
+        queueMicrotask(() => writeFileSync("observed", String(snapshot.step)));
         return json({context:{backend:"rex"},scope:{repository:root},
           agents:["one","two"].map((worktree,i)=>({worktree,workdir:root+"/"+worktree,
             agent_kind:"codex",project_path:root,pane_id:[PANE,PANE2][i],status:snapshot.status[i]}))});
@@ -270,7 +282,7 @@ function simulatedTools({ home, env }) {
     cp.spawn = (name,args) => {
       if (name !== "rex" || !args.includes("do")) throw Error("unexpected listener");
       const stdout = new PassThrough();
-      setInterval(()=>stdout.write(PANE+"\\n"),80);
+      setInterval(()=>{ if (!state().quiet) stdout.write(PANE+"\\n"); },80);
       return {stdout, on(){},kill(){}};
     };
     syncBuiltinESMExports();
@@ -279,15 +291,15 @@ function simulatedTools({ home, env }) {
   env.NODE_OPTIONS = "--import=" + pathToFileURL(loader).href;
 }
 
-test("start pins A across caller changes, coalesces events and skips stale or replaced tickets", async (t) => {
+function callbackProject(t) {
   const fixture = project(t);
-  const { run, cwd, env, options } = fixture;
+  const { run, cwd, options } = fixture;
   simulatedTools(fixture);
-  const a = env.CODEX_THREAD_ID;
-  const b = randomUUID();
   let time = Date.now();
-  const update = (status, flags = {}) => {
-    writeFileSync(join(cwd, "next"), JSON.stringify({ time, status, ...flags }));
+  let step = 0;
+  const update = (status, ms = 0, flags = {}) => {
+    time += ms;
+    writeFileSync(join(cwd, "next"), JSON.stringify({ time, status, step: ++step, ...flags }));
     renameSync(join(cwd, "next"), join(cwd, "fixture"));
   };
   const read = (file) => (existsSync(join(cwd, file)) ? readFileSync(join(cwd, file), "utf8") : "");
@@ -301,48 +313,158 @@ test("start pins A across caller changes, coalesces events and skips stale or re
     const message = queued()[i].at(-1);
     return message.match(/ collect ([0-9a-f-]{36}) /)[1];
   };
-  const start = (...args) => run(cli, "start", "--session", env.SID, ...args);
   update(["working", "working"]);
+  let logs = "";
+  const watch = async (...args) => {
+    const watcher = spawn(process.execPath, [cli, ...args], options);
+    const exited = once(watcher, "exit");
+    const stop = async () => {
+      if (watcher.exitCode === null && !watcher.signalCode) watcher.kill();
+      await exited;
+    };
+    t.after(stop);
+    watcher.stderr.on("data", (data) => {
+      logs += data;
+    });
+    await until(() => logs.includes("ready ·"), () => logs);
+    return stop;
+  };
+  const observe = async (...args) => {
+    update(...args);
+    await until(() => read("observed") === String(step), () => logs);
+  };
+  const collect = (id) => JSON.parse(run(cli, "collect", id));
+  return { ...fixture, watch, read, update, observe, queued, batch, collect, logs: () => logs };
+}
+
+test("short permission waits never wake the coordinator or join an open batch", async (t) => {
+  const { run, env, watch, observe, queued, collect, batch, logs } = callbackProject(t);
+  run(cli, "bind");
+  await watch("watch", "--session", env.SID);
+  for (const ms of [5340, 3660]) {
+    await observe(["waiting", "working"]);
+    await observe(["working", "working"], ms);
+    assert.equal(queued().length, 0);
+  }
+  await observe(["waiting", "working"]);
+  await observe(["waiting", "working"], 10000, { gone: true });
+  assert.equal(queued().length, 0);
+  assert.match(logs(), /permission cancelled before queue/);
+  await observe(["working", "done"]);
+  await observe(["waiting", "done"]);
+  assert.deepEqual(collect(batch(0)).map((i) => i.kind), ["done"]);
+  await observe(["done", "done"], 5000);
+  assert.deepEqual(collect(batch(1)).map((i) => i.kind), ["done"]);
+  assert.equal(queued().length, 2);
+});
+
+test("only a verified process can finish its permission wait, independently per pane", async (t) => {
+  const { run, env, watch, observe, queued, collect, batch, logs, read } = callbackProject(t);
+  run(cli, "bind");
+  await watch("watch", "--session", env.SID, "--auto-choose");
+  await observe(["waiting", "waiting"]);
+  await observe(["waiting", "waiting"], 9999);
+  assert.equal(queued().length, 0);
+  await observe(["waiting", "waiting"], 1, { pid: 23 });
+  assert.deepEqual(collect(batch(0)).map((i) => i.worktree), ["two"]);
+  await observe(["waiting", "waiting"], 10000, { pid: 23, foreground: 24 });
+  assert.equal(queued().length, 1);
+  await observe(["waiting", "waiting"], 0, { pid: 24 });
+  await observe(["waiting", "waiting"], 10000, { pid: 24 });
+  const [item] = collect(batch(1));
+  assert.equal(item.worktree, "one");
+  assert.equal(item.kind, "permission");
+  assert.equal(item.allowedChoice, null);
+  assert.throws(() => run(cli, "advise", item.id, "请核对", "--choose", "1"), /not offered/);
+  await observe(["waiting", "waiting"], 11000, { pid: 24 });
+  assert.equal(queued().length, 2);
+  await observe(["waiting", "waiting"], 0, { pid: 24, foreground: 25 });
+  await observe(["waiting", "waiting"], 0, { pid: 24 });
+  await observe(["waiting", "waiting"], 10000, { pid: 24 });
+  assert.equal(queued().length, 2);
+  await observe(["working", "working"]);
+  assert.throws(() => run(cli, "advise", item.id, "请核对"), /Ticket is closed/);
+  assert.match(logs(), /permission closed after collect/);
+  assert.doesNotMatch(logs(), /PRIVATE|Would you like/);
+  assert.equal(read("notifications"), "");
+});
+
+test("a quiet Rex stream still triggers a fresh check and recovery before collect returns empty", async (t) => {
+  const { run, env, watch, observe, queued, collect, batch, logs } = callbackProject(t);
+  run(cli, "bind");
+  await watch("watch", "--session", env.SID);
+  const working = ["working", "working"];
+  await observe(working, 0, { kind: "permission" });
+  await observe(working, 10000, { kind: "permission", quiet: true });
+  assert.equal(queued().length, 1);
+  await observe(working);
+  assert.deepEqual(collect(batch(0)), []);
+  assert.match(logs(), /permission invalidated before collect/);
+  assert.equal(queued().length, 1);
+});
+
+test("a missed Rex-only permission status closes the ticket without repeating the wake", async (t) => {
+  const { run, env, watch, observe, queued, collect, batch } = callbackProject(t);
+  run(cli, "bind");
+  await watch("watch", "--session", env.SID);
+  const working = ["working", "working"];
+  const blocked = { kind: "permission" };
+  await observe(working, 0, blocked);
+  await observe(working, 10000, blocked);
+  const [item] = collect(batch(0));
+  await observe(working, 0, { ...blocked, foreground: 24 });
+  assert.throws(() => run(cli, "advise", item.id, "请核对"), /Ticket is closed/);
+  await observe(working, 0, blocked);
+  await observe(working, 10000, blocked);
+  assert.equal(queued().length, 1);
+  await observe(working);
+  await observe(working, 0, blocked);
+  await observe(working, 10000, blocked);
+  assert.equal(queued().length, 2);
+});
+
+test("questions, auth and errors replace a permission candidate without delay", async (t) => {
+  const { run, env, watch, observe, queued, collect, batch } = callbackProject(t);
+  run(cli, "bind");
+  await watch("watch", "--session", env.SID);
+  for (const kind of ["question", "auth", "error"]) {
+    await observe(["waiting", "working"]);
+    const count = queued().length;
+    await observe(["waiting", "working"], 500, { kind });
+    assert.equal(queued().length, count + 1);
+    assert.deepEqual(collect(batch(count)).map((i) => i.kind), [kind]);
+  }
+});
+
+test("start pins A across caller changes, coalesces events and skips stale or replaced tickets", async (t) => {
+  const { run, cwd, env, read, update, observe, watch, logs, queued, batch, collect } =
+    callbackProject(t);
+  const a = env.CODEX_THREAD_ID;
+  const b = randomUUID();
+  const start = (...args) => run(cli, "start", "--session", env.SID, ...args);
   run(cli, "doctor", "--session", env.SID);
   assert.equal(existsSync(join(cwd, ".local")), false);
   assert.throws(() => start(), /No coordinator/);
   run(cli, "bind");
   env.CODEX_THREAD_ID = b;
   assert.throws(() => start("--thread", b), /Wrong coordinator/);
-  update(["working", "working"], { old: true });
+  update(["working", "working"], 0, { old: true });
   assert.throws(() => start(), /--resume/);
   update(["working", "working"]);
   start();
   const forwarded = JSON.parse(read("forwarded"));
   assert.deepEqual(forwarded, ["watch", "--session", env.SID, "--thread", a]);
-  const watcher = spawn(process.execPath, [cli, ...forwarded], options);
-  const exited = once(watcher, "exit");
-  t.after(async () => {
-    if (watcher.exitCode === null && !watcher.signalCode) watcher.kill();
-    await exited;
-  });
-  let logs = "";
-  watcher.stderr.on("data", (data) => {
-    logs += data;
-  });
-  async function until(condition) {
-    for (let i = 0; i < 100; i++) {
-      if (condition()) return;
-      await delay(50);
-    }
-    assert.fail(logs);
-  }
-  await until(() => logs.includes("ready ·"));
-  assert.match(logs, /notify only/);
+  const stop = await watch(...forwarded);
+  assert.match(logs(), /notify only/);
   assert.throws(() => run(cli, "rebind"), /already running/);
-  update(["waiting", "done"], { warn: true });
+  await observe(["waiting", "working"]);
+  await observe(["waiting", "done"], 10000, { warn: true });
   await until(() => read("notifications").includes("唤醒未确认"));
   assert.equal(queued().length, 1);
   assert.deepEqual(queued()[0].slice(0, -1), ["queue", "--thread", a, "--resume", "--message"]);
-  assert.doesNotMatch(logs, /PRIVATE/);
+  assert.doesNotMatch(logs(), /PRIVATE/);
   assert.doesNotMatch(read("notifications"), /PRIVATE/);
   assert.doesNotMatch(queued()[0].at(-1), /工作区 one|工作区 two/);
-  const collect = (id) => JSON.parse(run(cli, "collect", id));
   const first = batch(0);
   assert.throws(() => collect(first), /Wrong coordinator/);
   const file = join(cwd, ".local/workmux-callback/coordinator.json");
@@ -361,30 +483,27 @@ test("start pins A across caller changes, coalesces events and skips stale or re
   run(cli, "advise", items[0].id, "请人工复核");
   assert.match(read("notifications"), /请人工复核/);
   assert.throws(() => run(cli, "advise", items[0].id, "重复建议"), /closed/);
-  update(["done", "waiting"]);
-  await until(() => queued().length === 2);
-  update(["working", "waiting"]);
-  await until(() => read("observed") === JSON.stringify(["working", "waiting"]));
+  await observe(["done", "waiting"]);
+  assert.equal(queued().length, 2);
+  await observe(["working", "waiting"], 10000);
   assert.deepEqual(
     collect(batch(1)).map((i) => i.worktree),
     ["two"],
   );
-  update(["waiting", "working"]);
-  await until(() => queued().length === 3);
-  time += 300001;
-  update(["waiting", "working"]);
+  await observe(["waiting", "working"]);
+  await observe(["waiting", "working"], 10000);
+  assert.equal(queued().length, 3);
+  update(["waiting", "working"], 300001);
   assert.deepEqual(collect(batch(2)), []);
-  update(["done", "working"], { fail: true });
+  update(["done", "working"], 0, { fail: true });
   await until(() => read("notifications").includes("投递未确认"));
   assert.equal(queued().length, 4);
   assert.deepEqual(collect(batch(3)), []);
-  update(["waiting", "working"]);
-  await until(() => queued().length === 5);
-  time += 240000;
-  update(["waiting", "done"]);
-  await until(() => read("observed") === JSON.stringify(["waiting", "done"]));
-  time += 60001;
-  update(["done", "done"]);
+  await observe(["waiting", "working"]);
+  await observe(["waiting", "working"], 10000);
+  assert.equal(queued().length, 5);
+  await observe(["waiting", "done"], 240000);
+  update(["done", "done"], 60001);
   await until(() => queued().length === 6);
   assert.deepEqual(collect(batch(4)), []);
   assert.deepEqual(
@@ -393,8 +512,7 @@ test("start pins A across caller changes, coalesces events and skips stale or re
       .sort(),
     ["one", "two"],
   );
-  watcher.kill();
-  await exited;
+  await stop();
   run(cli, "rebind", "--thread", b);
 });
 
