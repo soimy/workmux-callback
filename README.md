@@ -74,6 +74,8 @@ workmux-callback worker dispatch review-dst --agent dst --read-only --session "$
 
 派发前需要正式监听器。agy 通过 Workmux 上报工作与结束，dst 通过 Rex 上报完成、提问和审批等状态。二者都不读屏、不代选。后台的 dst 使用 DSH 原生 headless，独立于 dsh-tui 配置。
 
+一次性 Worker 只容许已配对且成功的 DSH 只读工具结果截断观测正文。调用参数、错误或结束状态不明时任务受阻。agy 仅在本机证实缺少文件且同轮改读成功时允许一次纠错。详见[事件核对](docs/setup.md#一次性-worker-事件核对)。
+
 绑定的 Codex 还可以指定一个已有文件和一项已有 Node 测试。agy 或 dst 只提出替换内容，本地程序在专用工作树应用并测试。请先阅读[授权范围与限制](docs/setup.md#多引擎接入与限制)。
 
 ```sh
@@ -113,6 +115,8 @@ workmux-callback github tasks
 ```
 
 预览不会开启任务。维护者在本机终端单独启用后，监听器按 PR 的最新 HEAD 重新计时，并将 Issue 方案私下交给维护者。对外评审、本人分支修复和 Issue 开发需要分别授权。确认提醒批次不会批准开发。详见[任务授权、撤销和恢复](docs/setup.md#github-可选协作任务)。
+
+`github tasks` 分别显示领取状态和执行位。Worker 已确认结束后，待复核和待人工处理的任务仍保留，其他任务可以使用空出的名额。若原 Worker 是否结束还不明确，同一目标的新版本也会等待。旧回调返回 `superseded` 时立即停止，不沿用旧结论。
 
 ## 开发
 

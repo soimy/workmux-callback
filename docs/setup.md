@@ -131,6 +131,12 @@ workmux-callback worker verify docs --thread "$ID" --checks '已逐项核实入�
 
 **排障**。使用 `agy --help` 和 `dsh --profile headless --help` 检查接口。本机验证的 dst 0.22.2 的 `dst run` 会拒绝 DSH 0.4.0-rc.2，因此后台直接调用 `dsh`。DSH headless 的登录条件与 TUI 不同，确保 Rex 启动环境已经安全提供所需认证，禁止将密钥写入任务、参数或仓库。若出现 `blocked`、`failed` 或未确认通知，检查后台可执行路径、凭据、工作目录、会话占用和版本。勿自动重发。恢复 Codex 时停止监听并使用 `rebind --agent codex --thread "$CODEX_ID"`。
 
+### 一次性 Worker 事件核对
+
+- **dst** 使用 DSH 的 `--json` 事件。大文件无需按固定行数分段。只有已配对的 `read`、`glob`、`grep` 明确成功、没有错误，且能确定仅结果正文被截断时才继续。这项兼容只适用于中间观测输出。单字段上限 8 KiB，单事件上限 32 KiB（含换行），最终回答另行校验。参数、标识或回合状态被截断，或仅剩事件类型时仍会停止。
+- **agy** 按会话、步骤编号、工具名及参数配对。一次性任务允许 `read_file` 在同轮纠正一次路径。程序先独立核对缺失的本地文件，再检查新步骤已读到另一个普通文件。两次都必须位于工作树内，路径不能带隐藏组件或符号链接。权限错误、连续缺失、仅读取空结果或没有后续成功读取时停止。遇错请保留现场并按原 ID 查 `worker status TASK`。
+- 两者都要求最终状态成功且进程正常退出。任务能否交付还需核对报告和对应的测试证据。只读建议协调员仍禁止任何工具调用。
+
 ## 派发与复核 Worker
 
 先用本版本启动正式监听，确认 Workmux 的 Codex hooks 已由你审核。派发必须从绑定协调员执行，使用同一个主目录、`CODEX_HOME`、Workmux 状态目录和 Rex 服务。只使用可信主干、Git 配置、工具路径及 Codex 配置。GitHub 采集和通知仍可独立运行，后台 Worker 需要 Rex。
@@ -182,7 +188,7 @@ workmux-callback worker verify docs --thread "$ID" --checks '已逐项核实入�
 | `test` | `test-launch`、`test-failed`、`test-unconfirmed`、`test-changed` 分别表示沙箱启动异常、非零退出、未取得正常退出码和测试后内容核验失败。检查工作树中可能已写入的修改 |
 | `worker` | `inactive`、`workspace-changed`、`unconfirmed` 表示执行条件失效、工作区变化或原因无法确认。保留现场并人工核实 |
 
-诊断只提供固定阶段和原因码。请在原环境核对证据，勿复制终端历史、工具参数、模型原文或异常堆栈。工具错误和截断事件仍会中止执行。禁止据失败码绕过检查、重新开窗或放宽权限。
+诊断只提供固定阶段和原因码。请在原环境核对证据，勿复制终端历史、工具参数、模型原文或异常堆栈。未经核实的工具错误及[无法确认仅截断正文的事件](#一次性-worker-事件核对)仍会中止执行。禁止据失败码绕过检查、重新开窗或放宽权限。
 
 ### 复核与回收策略
 
@@ -316,7 +322,7 @@ workmux-callback github tasks
 | `post` | 还需 `review`。仅对他人的 PR 发布 COMMENT 或 REQUEST_CHANGES |
 | `fix` | 还需 `review` 和 `--fix-branch 7:topic,9:other`。维护者逐项确认本人 PR 编号与本人分支。只支持本人拥有的同仓库、可写、未保护且非默认和非目标分支，每个 PR 至多两轮 |
 | `implement` | 还需 `triage`。只允许在维护者确认具体方案后创建开发工作树、推送新分支并开关联 PR |
-| `--minutes`、`--parallel` | 他人 PR 静默时间 0–1440 分钟，默认 60。每仓库 1–8 个在途任务，默认 2 |
+| `--minutes`、`--parallel` | 他人 PR 静默时间 0–1440 分钟，默认 60。每个主 checkout 的执行位上限可设为 1–8，默认 2 |
 
 如需收到本人新 PR 并忽略本人和机器人评论，在**订阅**时使用 `--ignore-comments LOGIN --ignore-bots`。原有 `--ignore-author` 也会过滤开单和新建 PR。协作任务自动忽略已识别的本人和机器人反馈。采集不从作者推断推送人。
 
@@ -324,7 +330,15 @@ workmux-callback github tasks
 
 ### 查看和处理
 
-`github tasks` 显示本地任务 UUID、编号、动作、触发来源、HEAD、剩余毫秒、等待原因和结果。方案与工作区信息仅供本地使用。以下维护命令同样要求普通交互终端。
+`github tasks` 每个编号只显示当前任务。方案与工作区信息仅供本地使用。判断并发时同时看以下字段。
+
+- `state` 显示任务进度。等待领取和领取后尚未交给 Worker 的任务都占用名额。已领取的 `claimed` 仍要由协调员复核和收尾。
+- `holdsSlot` 表示当前任务是否占用执行位。`execution` 为 `pending-review`、`manual` 或 `verified` 时，已核对回合结束和进程状态，分别等待复核、人工处理或后续操作。释放名额不批准结果，不关闭窗格。即使报告失败也要保留现场。
+- `running` 或执行结果不明的 `unconfirmed` 继续占位。若 `previousWorker` 为真，同编号的旧 Worker 还占用一个名额，新任务继续等待。先检查原进程和回执。取消、换号、撤权或重启无法停止外部进程。发布待对账时该目标冻结。
+
+Issue 标题或正文、PR head 等发生变化后，原编号对应的任务 UUID 会被替换。已排队的消息无法撤回。若 `github take`、`github review` 或 `worker status` 返回 `superseded`，只报告旧任务过期，停止处理，不按原请求领取新任务。身份、轮次、授权、只读基线等校验失败时也停止。只读复核先发现目标变化时会拒绝，等轮询更新。升级在原数据库中增建历史表，保留现有待办。升级前已被覆盖的记录无法追补，未知 UUID 按拒绝处理。升级后请在维护窗口协调更新采集器、监听器和 CLI，旧进程仍按旧规则执行。
+
+以下维护命令同样要求普通交互终端。
 
 | 操作 | 用途 |
 | --- | --- |

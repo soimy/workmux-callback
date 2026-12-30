@@ -16,7 +16,7 @@ import { digest } from "./local-policy.mjs";
 import { read } from "./worker-state.mjs";
 import { validSession } from "./headless.mjs";
 import { sensitive } from "./prompt.mjs";
-import { reviewCommits } from "./github-store.mjs";
+import { reviewCommits, storedReviewCommits } from "./github-store.mjs";
 import { failure, safeFailure, WorkerFailure } from "./worker-failure.mjs";
 
 export const hash = (text) => createHash("sha256").update(text).digest("hex");
@@ -87,7 +87,7 @@ export function receipt(task, id) {
   if (match) return { id, turn: match.turn };
 }
 
-function matchReceipt(task, id, items) {
+function matchReceipt(task, id, items, reservation) {
   const meta = items[0]?.payload;
   const turn = items.find((r) => r.type === "turn_context")?.payload;
   const messages = items.filter(
@@ -117,7 +117,9 @@ function matchReceipt(task, id, items) {
     hash(msg.item.content[0].text) !== task.promptHash
   )
     return;
-  const commits = task.prReview === true ? reviewCommits(task) : [];
+  let commits = [];
+  if (task.prReview === true)
+    commits = reservation ? storedReviewCommits(task, reservation) : reviewCommits(task);
   if (commits) return { turn: turn.turn_id, commits };
 }
 
@@ -139,27 +141,77 @@ export function outcome(task, accepted) {
   return verifiedReport(task, accepted, file);
 }
 
-function verifiedReport(task, accepted, file) {
+function terminalCommand(item) {
+  return Number.isInteger(item.exit_code) &&
+    (item.status === "completed" || (item.status === "failed" && item.exit_code !== 0));
+}
+
+function verifiedReport(task, accepted, file, reservation) {
   const items = records(file, "complete");
   if (!items.length) return rejected("record-incomplete");
-  const match = matchReceipt(task, accepted.id, items);
+  const match = matchReceipt(task, accepted.id, items, reservation);
   if (!match || match.turn !== accepted.turn) return rejected("receipt-mismatch");
   const events = items.filter((r) => r.type === "event_msg" && r.payload.turn_id === accepted.turn);
   const end = events.find((r) => r.payload.type === "task_complete")?.payload;
   if (!end || items.at(-1)?.payload !== end) return rejected("turn-changed");
+  if (reservation) {
+    // Slot accounting must not depend on whether the final prose parsed.
+    const open = new Set();
+    for (const { payload: { type, item } } of events) {
+      if (item?.type !== "CommandExecution") continue;
+      if (type === "item_started") {
+        if (!item.id || open.has(item.id)) return rejected("command-incomplete");
+        open.add(item.id);
+      } else if (type === "item_completed") {
+        if (!terminalCommand(item))
+          return rejected("command-incomplete");
+        open.delete(item.id);
+      }
+    }
+    if (open.size) return rejected("command-incomplete");
+  }
   const last = events.findLast(
     (r) => r.payload.type === "item_completed" && r.payload.item?.type === "CommandExecution",
   )?.payload.item;
   let commandError;
   if (last) {
     if (last.cwd !== pathToFileURL(task.workspace.path).href) commandError = "command-directory";
-    else if (last.status !== "completed" || !Number.isInteger(last.exit_code))
-      commandError = "command-incomplete";
+    else if (!terminalCommand(last)) commandError = "command-incomplete";
     else if (last.exit_code !== 0) commandError = "command-failed";
   }
+  if (reservation && commandError === "command-directory") return rejected("command-directory");
   const report = validateReport(end.last_agent_message, last && !commandError, match.commits);
   if (commandError && report.checked === false) report.failure = failure(commandError);
   return report;
+}
+
+// Execution accounting only. Never return a report or accept a receipt failure as a failed job.
+export function endedTurn(task, p, reservation, retired) {
+  const a = p?.accepted;
+  if (
+    p?.attempt !== task.attempt ||
+    !uuid.test(a?.id) ||
+    !uuid.test(a.turn) ||
+    !Number.isSafeInteger(a.pid) ||
+    a.pid <= 1 ||
+    !!reservation.worker.review !== (task.prReview === true)
+  )
+    return false;
+  const file = rollout(task, a.id);
+  const report = file && verifiedReport(task, a, file, reservation);
+  if (!report || report.failure?.stage === "receipt" || ["command-incomplete", "command-directory"].includes(report.failure?.code))
+    return false;
+  // The observer stops writing when a task is replaced. The accepted turn may finish later.
+  if (retired && !p.report && p.stage !== "done" && ["running", "blocked"].includes(p.state))
+    return true;
+  return (
+    p.stage === "done" &&
+    p.state === (report.passed ? "pending-review" : "blocked") &&
+    (!p.failure ||
+      (p.failure.stage === report.failure?.stage && (p.failure.code === report.failure?.code ||
+        (p.failure.code === "command-incomplete" && report.failure?.code === "command-failed")))) &&
+    ["passed", "result", "tests", "checked"].every((key) => report[key] === p.report?.[key])
+  );
 }
 
 export function parseReport(message, checked) {
