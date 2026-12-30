@@ -75,6 +75,27 @@ workmux-callback start --session "$SID"
 
 停止时在对应的 `Workmux-Callbacks` 标签中按 `Ctrl+C`。重启只需执行 `start`。要更换协调员，先停止监听，在新主对话执行 `workmux-callback rebind` 或在终端执行 `workmux-callback rebind --thread '<新主 Codex UUID>'`，再启动。监听中拒绝换绑。更换目标不会迁移原会话的消息。
 
+## 派发与复核 Worker
+
+先用本版本启动正式监听，确认 Workmux 的 Codex hooks 已由你审核。派发必须从绑定协调员执行，使用同一个主目录、`CODEX_HOME`、Workmux 状态目录和 Rex 服务。只使用可信主干、Git 配置、工具路径及 Codex 配置。GitHub 采集和通知仍可独立运行，后台 Worker 需要 Rex。
+
+1. 选择一个新的本地 ID，首字符为小写字母，后接小写字母、数字或连字符，最多 28 个字符。ID 和任务说明不要含隐私。说明限 4000 字符，会作为独立参数传入 Codex，可能出现在进程列表、Rex 和本机会话记录中。
+2. 开发使用 `worker dispatch draft-docs --session "$SID" --brief '编写快速开始并验证示例'`。从主目录已提交的 HEAD 创建 `wm-draft-docs`，保留本地未提交的修改。审核、分析使用不同 ID 并加 `--read-only`，在可信主目录以只读沙箱运行，不能取得开发工作树。
+3. 在 `workmux dashboard` 的 Agents 标签核对 Codex。派发命令只在开窗后等约 12 秒核对登记和接收，外部命令另有超时。返回任务 ID、轮次、工作区、窗口和窗格。重用相同参数只核对原任务。看到 `running` 后即可切换话题，不用等待 Worker 结束。
+4. 在原协调员用 `worker status draft-docs` 查询。题目、审批、登录和异常只提示人工查看指定标签页。即使监听器开了代选，也不会对受管 Worker 发键。Worker 回调只通知查看状态，不能自动提交、确认或发布。
+5. Worker 按启动提示返回包含 `result`、`tests`、布尔值 `passed` 的 JSON。请在工作树中独立核对改动、复跑检查、审阅结果，再按授权提交。开发任务执行 `worker verify draft-docs --commit "$SHA" --checks '复跑文档检查通过'`。只读任务省略提交，检查报告与来源。检查说明限 1200 字，避免链接、长标识和原始日志。
+6. `worker cancel draft-docs` 停止本地跟踪与后续确认，保留工作树、人工改动和 Rex 进程。需要中断运行时由用户核实后在对应标签页停止。已入队的消息不能撤回。
+
+| 状态 | 核对方法 |
+| --- | --- |
+| `running` | 监听器已核实本轮接收。状态反映最近一次观测 |
+| `blocked` | 按 `stage` 排查。检查 `authorization` 的本地许可与有效期，`listener` 的版本、会话及 PID，`workspace` 的分支、基线和本地修改，`window` 的创建结果，`registration` 的 Workmux hooks，`process` 的前台进程，`receipt` 的输入与沙箱，`result` 或 `done` 的回合记录和验证结果。检查启动信任提示或登录状态。勿自动重投、改用主会话代做或覆盖现场 |
+| `pending-review` | 回合已结束，报告待核实。没有提交、存在未提交变更、无实际差异、缺少成功的最后一条本目录命令记录或报告失败，开发任务都无法通过复核 |
+| `completed` | 协调员另行复核并记录检查。仍需单独处理获准的对外动作 |
+| `cancelled` | 本地已取消。不得复用该 ID 重启 |
+
+当前适配 Codex CLI 0.180.0 的本地会话记录和 Workmux 0.1.290 的 Agent 文件。需要可读的本地 JSONL。停用历史、工具升级、格式不符、超大记录或记录尚未写入时可能无法确认。首次启动超时后继续按原 ID 核对。监听器重启后会补查已接收的回合。投递结果查看 `delivery`，`sending` 长期未变、`unconfirmed` 或 `failed` 时人工核对原协调员，勿盲目重发。`--checks` 是协调员的独立检查记录。命令退出码无法证明检查覆盖够用，仍需审阅实际测试和交付物。
+
 ## 合并和过期
 
 协调员收到的消息只包含固定说明和领取批次号。它在主 checkout 调用 `workmux-callback collect <批次 UUID>` 一次，取得仍有效的事件。领取之前的新事件合并到当前批次，同一窗格的状态改变会撤销前一条。已领取、已关闭或无有效事件的批次返回空数组，跳过即可。请勿从其他对话代领或翻查旧文件。
@@ -207,6 +228,14 @@ workmux-callback github tasks
 - `github publish TASK --review COMMENT --result TEXT` 发布已核实的意见，也可用 `REQUEST_CHANGES`。不支持批准、合并和关闭。
 - `github publish TASK --commit SHA --result TEXT` 只接受对应工作树已验证、已提交的干净 HEAD。用 GitHub CLI 的凭据通过 HTTPS 推送，拒绝 Git URL 重写。Issue 用 `workmux-issue-N` 新分支，检测到关联 PR、同名分支或不明确状态时停止。本人 PR 只做普通推送并回读反馈。
 - 若已经回读确认推送，状态为 `pushed`，绑定协调员可用不带参数的 `github publish TASK` 继续未发送的 PR 或反馈。状态为 `reconcile` 时只能由维护者先对账。远端变更、权限失效或无法确定结果时交人工核对。
+
+### GitHub 任务派发
+
+协调员在 `github take TASK` 后使用 `github dispatch TASK --session "$SID" --brief '核对问题并提供证据'`。只读提醒和批次号没有此权限。PR 审核与 Issue 分析默认只读，只在可信主目录做静态核对，禁止执行外部代码。外部 PR 不检出，不加载其配置。若需执行外部代码，须另有无凭据、无生产连接的隔离环境，条件不足就报告受阻。
+
+只有维护者批准的 Issue 实施任务和显式 `--fix` 且符合本人分支策略的 PR 可使用开发工作树。已有 `github workspace` 工作树须干净且基线相符。该命令仍可单独用于无界面准备，不代表已派发。
+
+用 `worker status TASK` 查看，复核后使用 `github verify TASK --checks TEXT`，开发任务同时传入 `--commit SHA`。已派发的任务完成复核后才可单独 `finish`、`propose` 或按原权限 `publish`。校验、推送和回读分别执行。只有维护者可用 `github cancel TASK` 取消，保留进程和文件。准备失败时，只有确认尚未尝试开窗的预留才允许维护者用 `github recover` 换新编号重排。开窗结果不明时只核对原编号。
 
 ## 更新或卸载
 

@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
@@ -64,7 +65,7 @@ export function resolveSession(target) {
   return session_id;
 }
 
-export function scopedAgents(snapshot, blocks, repo, linked) {
+export function scopedAgents(snapshot, blocks, repo, linked, readers = new Set()) {
   if (
     snapshot.context?.backend !== "rex" ||
     snapshot.scope?.repository !== repo ||
@@ -79,12 +80,13 @@ export function scopedAgents(snapshot, blocks, repo, linked) {
       a.project_path === repo &&
       /^block:[a-f0-9-]{36}$/.test(a.pane_id) &&
       /^[\w][\w.-]{0,119}$/.test(a.worktree) &&
-      a.workdir !== repo &&
-      linked.has(a.workdir),
+      (a.workdir === repo
+        ? readers.has(a.pane_id) || readers.has(a.window_name)
+        : linked.has(a.workdir)),
   );
 }
 
-export function agents(session) {
+export function agents(session, readers) {
   const ids = run("rex", [
     "--autostart=false",
     "block",
@@ -100,6 +102,7 @@ export function agents(session) {
     new Set(ids.trim().split("\n")),
     process.cwd(),
     new Set(worktrees().slice(1)),
+    readers,
   ).map((a) => ({
     ...a,
     session,
@@ -124,4 +127,41 @@ export function notify(name, body) {
     log("macOS notification failed");
     return false;
   }
+}
+
+export function background(session, label, cwd, command) {
+  // Preserve CLI locations without persisting the caller's full environment in Rex.
+  const search = process.env.PATH.split(":").filter(isAbsolute);
+  const paths = new Set([dirname(process.execPath)]);
+  for (const name of ["rex", "workmux", "codex", "git"]) {
+    const dir = search.find((p) => existsSync(join(p, name)));
+    if (!dir) throw new Error("Missing executable: " + name);
+    paths.add(dir);
+  }
+  const env = ["REX_SERVER", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "CODEX_HOME"]
+    .filter((key) => process.env[key])
+    .flatMap((key) => ["--env", key]);
+  return JSON.parse(
+    run("rex", [
+      "--autostart=false",
+      "window",
+      "new",
+      "-s",
+      session,
+      label,
+      "--focus=false",
+      "--json",
+      "-c",
+      cwd,
+      "--shell=none",
+      "--env",
+      "PATH=" +
+        [...search.filter((dir) => paths.has(dir)), "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(
+          ":",
+        ),
+      ...env,
+      "--",
+      ...command,
+    ]),
+  );
 }

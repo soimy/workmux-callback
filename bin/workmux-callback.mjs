@@ -1,9 +1,17 @@
 #!/usr/bin/env node
 import { existsSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
-import { agents, entry, log, resolveSession, run, state, useRepository } from "../src/runtime.mjs";
+import {
+  agents,
+  background,
+  entry,
+  log,
+  resolveSession,
+  run,
+  state,
+  useRepository,
+} from "../src/runtime.mjs";
 import {
   bind,
   collect,
@@ -23,6 +31,11 @@ const help = `workmux-callback · Workmux → Rex → Codex
   watch  --session NAME|ID [--thread UUID] [--auto-choose] [--dry-run]
   collect BATCH
   advise TICKET 'ADVICE' [--choose N]
+  worker dispatch NAME --session NAME|ID --brief TEXT [--read-only]
+  worker status|cancel TASK
+  worker verify NAME --checks TEXT [--commit SHA]
+  github dispatch TASK --session NAME|ID --brief TEXT [--fix]
+  github verify TASK --checks TEXT [--commit SHA]
   github subscribe OWNER/REPO [--host HOST] [--ignore-author LOGIN] [--ignore-comments LOGIN] [--ignore-bots]
   github status|pause|resume|unsubscribe|route|pending
   github poll|watch [--deliver]
@@ -41,6 +54,8 @@ Run from the primary Git checkout, or pass --repo PATH.
 Only bind/rebind default to CODEX_THREAD_ID. Stop the listener before changing the binding.
 start/watch always use the saved coordinator. --thread only checks the binding.
 Live callbacks use codex queue --resume and can wake the coordinator in the background.
+Worker dispatch requires the bound coordinator and live watch. Reuse the same task ID to inspect.
+Only running or pending-review confirms receipt. Verify separately after independent checks.
 GitHub polling is read-only. Sending alerts requires github route and --deliver.
 Tasks require separate local enablement. Only a maintainer terminal may grant permissions.
 LIST is comma-separated: review,post,fix,triage,implement. post and fix require review.
@@ -49,47 +64,16 @@ start opens a background Rex tab. watch stays in the foreground. Stop with Ctrl+
 Without --auto-choose the listener cannot send keys. --dry-run never queues messages.`;
 
 async function start(session, thread, autoChoose) {
-  // Preserve CLI locations without persisting the caller's full environment in Rex.
-  const search = process.env.PATH.split(":").filter(isAbsolute);
-  const paths = new Set([dirname(process.execPath)]);
-  for (const name of ["rex", "workmux", "codex", "git"]) {
-    const dir = search.find((p) => existsSync(join(p, name)));
-    if (!dir) throw new Error("Missing executable: " + name);
-    paths.add(dir);
-  }
-  const env = ["REX_SERVER", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "CODEX_HOME"]
-    .filter((key) => process.env[key])
-    .flatMap((key) => ["--env", key]);
-  const window = JSON.parse(
-    run("rex", [
-      "--autostart=false",
-      "window",
-      "new",
-      "-s",
-      session,
-      "Workmux-Callbacks",
-      "--focus=false",
-      "--json",
-      "-c",
-      process.cwd(),
-      "--shell=none",
-      "--env",
-      "PATH=" +
-        [...search.filter((dir) => paths.has(dir)), "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(
-          ":",
-        ),
-      ...env,
-      "--",
-      process.execPath,
-      entry,
-      "watch",
-      "--session",
-      session,
-      "--thread",
-      thread,
-      ...(autoChoose ? ["--auto-choose"] : []),
-    ]),
-  );
+  const window = background(session, "Workmux-Callbacks", process.cwd(), [
+    process.execPath,
+    entry,
+    "watch",
+    "--session",
+    session,
+    "--thread",
+    thread,
+    ...(autoChoose ? ["--auto-choose"] : []),
+  ]);
   const block = window.block_ids[0];
   for (let i = 0; i < 40; i++) {
     await delay(200);
@@ -134,6 +118,10 @@ async function main() {
       plan: { type: "string" },
       result: { type: "string" },
       review: { type: "string" },
+      brief: { type: "string" },
+      checks: { type: "string" },
+      fix: { type: "boolean" },
+      "read-only": { type: "boolean" },
       commit: { type: "string" },
       "ignore-bots": { type: "boolean" },
       deliver: { type: "boolean" },
@@ -141,6 +129,26 @@ async function main() {
     },
   });
   if (!command || v.help) return process.stdout.write(help + "\n");
+  if (command === "worker") {
+    const [action, id] = args;
+    const allowed = {
+      dispatch: ["session", "brief", "read-only"],
+      status: [],
+      cancel: [],
+      verify: ["commit", "checks"],
+    };
+    if (
+      args.length !== 2 ||
+      !Object.hasOwn(allowed, action) ||
+      Object.keys(v).some((key) => key !== "repo" && !allowed[action].includes(key))
+    )
+      throw new Error(help);
+    useRepository(v.repo);
+    const { workerCommand } = await import("../src/workers.mjs");
+    const result = await workerCommand(action, id, v);
+    if (action === "dispatch" && result.state === "blocked") process.exitCode = 1;
+    return process.stdout.write(JSON.stringify(result) + "\n");
+  }
   if (command === "github") {
     const [action, target] = args;
     const settings = ["as", "actions", "minutes", "parallel", "fix-branch"];
@@ -167,6 +175,8 @@ async function main() {
       reconcile: [],
       approve: ["plan"],
       take: [],
+      dispatch: ["session", "brief", "fix"],
+      verify: ["commit", "checks"],
       workspace: [],
       propose: ["plan"],
       finish: ["result"],

@@ -16,7 +16,7 @@ import { sensitive } from "./prompt.mjs";
 
 export const lock = join(inbox, "listener.pid");
 const binding = join(inbox, "coordinator.json");
-const codexHome = resolve(process.env.CODEX_HOME || join(homedir(), ".codex"));
+export const codexHome = resolve(process.env.CODEX_HOME || join(homedir(), ".codex"));
 
 // Keep the coordinator's reply path writable in a workspace-only Codex sandbox.
 function checkDirectory(create) {

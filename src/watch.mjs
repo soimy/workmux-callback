@@ -1,6 +1,16 @@
+import { managedWorkers, observeWorker } from "./worker-watch.mjs";
+import { save } from "./workers.mjs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, renameSync, rmSync, watch, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  watch,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { agents, cli, inbox, log, notify, queue, state } from "./runtime.mjs";
@@ -34,6 +44,7 @@ export function watchAgents(session, thread, { dry, autoChoose }) {
     if (!dry) {
       closeWake();
       for (const ack of receipts) rmSync(ack, { force: true });
+      rmSync(join(inbox, "worker-listener"), { force: true });
       rmSync(lock, { force: true });
     }
   });
@@ -179,8 +190,33 @@ export function watchAgents(session, thread, { dry, autoChoose }) {
     deliverBatch();
   }
 
+  let starting = false;
   function refresh(baseline = false) {
-    const current = agents(session);
+    const tasks = dry ? [] : managedWorkers();
+    starting = tasks.some((t) => Date.now() - t.started < 15000);
+    const readers = new Set(
+      tasks.filter((t) => t.sandbox === "read-only").map((t) => t.pane ?? t.label),
+    );
+    const snapshot = agents(session, readers);
+    for (const t of tasks) {
+      try {
+        observeWorker(
+          t,
+          snapshot.find((a) => (t.pane ? a.pane_id === t.pane : a.window_name === t.label)),
+          thread,
+          session,
+        );
+      } catch {
+        log("Cannot reconcile Worker. Inspect private state.");
+      }
+    }
+    // A managed pane never falls back to the ordinary auto-choice path.
+    const current = snapshot.filter(
+      (a) =>
+        a.workdir !== process.cwd() &&
+        !/^Worker-[a-f0-9-]{36}$/.test(a.window_name) &&
+        !tasks.some((t) => t.pane === a.pane_id),
+    );
     const active = new Set(current.map((a) => a.pane_id));
     for (const pane of seen.keys()) {
       if (!active.has(pane)) {
@@ -252,7 +288,23 @@ export function watchAgents(session, thread, { dry, autoChoose }) {
     }, 300);
   }
   refresh(true);
-  if (existsSync(state)) watch(state, schedule);
+  if (!dry) {
+    save("worker-listener", { session, pid: process.pid });
+    let previous;
+    setInterval(() => {
+      const stamp = statSync(join(inbox, "worker-change"), { throwIfNoEntry: false })?.mtimeMs;
+      if (starting || stamp !== previous) schedule();
+      previous = stamp;
+    }, 800);
+  }
+  if (existsSync(state)) {
+    const fallback = () => log("Workmux file watcher unavailable, using periodic checks");
+    try {
+      watch(state, schedule).on("error", fallback);
+    } catch {
+      fallback();
+    }
+  }
   setInterval(schedule, 15000);
   if (!dry) {
     setInterval(replies, 400);

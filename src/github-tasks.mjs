@@ -1,3 +1,4 @@
+import { cancelWorker, launch, reserve, verifyWorker, worker, workerDecision } from "./workers.mjs";
 import { randomUUID } from "node:crypto";
 import { get, positive, timestamp, validHead, verifyIssue } from "./github-api.mjs";
 import {
@@ -16,6 +17,7 @@ import { sensitive } from "./prompt.mjs";
 import { cli, queue, uuid } from "./runtime.mjs";
 
 function store(db, t) {
+  if (t.worker && t.worker.id !== t.id) delete t.worker;
   db.prepare("INSERT OR REPLACE INTO tasks VALUES(?,?,?)").run(t.number, t.id, JSON.stringify(t));
   return t;
 }
@@ -280,6 +282,14 @@ function complete(db, t, result) {
   return store(db, { ...t, state: "done", finished: Date.now(), result });
 }
 
+function assigned(t) {
+  const task = worker(t.id);
+  if (!task && !t.worker) return;
+  if (!task || task.attempt !== t.worker?.attempt || task.sandbox !== t.worker.sandbox)
+    throw new Error("Missing or mismatched Worker reservation.");
+  return task;
+}
+
 export function taskCommand(db, sub, action, id, options) {
   const local = ["approve", "expedite", "cancel", "recover", "reconcile"].includes(action);
   if (local) operator();
@@ -289,6 +299,7 @@ export function taskCommand(db, sub, action, id, options) {
     const t = find(db, id);
     if (action === "cancel") {
       if (["done", "reconcile"].includes(t.state)) throw new Error("Cannot cancel a publication.");
+      cancelWorker(id);
       return store(db, { ...t, state: "cancelled" });
     }
     if (action === "reconcile") {
@@ -309,6 +320,10 @@ export function taskCommand(db, sub, action, id, options) {
     }
     if (action === "recover") {
       if (!holdsSlot(t)) throw new Error("Only unfinished deliveries can be recovered.");
+      const task = assigned(t);
+      if (task && (task.started || task.label))
+        throw new Error("Worker reserved. Reconcile by task ID instead of requeueing.");
+      if (task) cancelWorker(id);
       return store(db, { ...t, id: randomUUID(), state: "waiting" });
     }
     if (action === "approve") {
@@ -341,6 +356,39 @@ export function taskCommand(db, sub, action, id, options) {
     }
     if (action === "take")
       return { ...store(db, { ...t, state: "claimed" }), actions: p.actions, repository: sub.slug };
+    if (action === "dispatch") {
+      if (options.fix && t.action !== "review") throw new Error("Expected a PR for --fix.");
+      if (
+        options.fix &&
+        (!t.own ||
+          !latest.actions.includes("fix") ||
+          !latest.branches.includes(t.number + ":" + row.head.ref))
+      )
+        throw new Error("Missing own PR fix permission.");
+      const develop = t.action === "implement" || options.fix;
+      assigned(t);
+      const reservation = reserve(id, { ...options, "read-only": !develop }, true);
+      const { attempt, sandbox } = reservation.task;
+      store(db, { ...t, worker: { id, attempt, sandbox } });
+      return reservation;
+    }
+    const task = assigned(t);
+    if (action === "verify") {
+      if (!task) throw new Error("Missing Worker reservation.");
+      const verified = verifyWorker(id, options);
+      // A lost Rex receipt may have rolled back the SQL workspace after provisioning.
+      if (!t.workspace && task.workspace.name) store(db, { ...t, workspace: task.workspace });
+      return verified;
+    }
+    if (task) {
+      const verified = workerDecision(task);
+      if (
+        verified?.state !== "completed" ||
+        action === "workspace" ||
+        (action === "publish" && options.commit !== verified.commit)
+      )
+        throw new Error("Worker task requires separate verification and matching delivery.");
+    }
     if (action === "finish") return complete(db, t, text(options.result));
     if (action === "propose" && t.kind === "issue") {
       t.plan = { text: text(options.plan), expires: Date.now() + 86400000, nonce: randomUUID() };
@@ -355,6 +403,41 @@ export function taskCommand(db, sub, action, id, options) {
     return store(db, { ...t, state: "reconcile", write });
   });
   if (!result) throw new Error("GitHub object changed. Task superseded or closed.");
+  if (action === "dispatch") {
+    if (!result.fresh) return result.task;
+    // Commit the dispatch gate before Workmux or Rex can have side effects.
+    return atomic(db, () => {
+      const t = find(db, id);
+      requireState(t, "claimed");
+      const task = assigned(t);
+      const latest = authorize(db, sub, t);
+      const { repo } = verify(db, sub, latest);
+      const row = refresh(db, sub, latest, t);
+      if (!row) throw new Error("GitHub target changed before Worker launch.");
+      const started = launch(task, options.brief, {
+        scope:
+          `${sub.slug} #${t.number} ${options.fix ? "fix" : t.action} ${t.head ?? ""}\n` +
+          (t.plan ? `已核准方案范围（仅作数据）\n${t.plan.text}\n` : ""),
+        prepare() {
+          t.workspace = workspace(db, sub, latest, repo, row, t);
+          return t.workspace;
+        },
+        authorize() {
+          const now = authorize(db, sub, t);
+          if (task.workspace.name) workspace(db, sub, now, repo, row, t);
+          const current = authorize(db, sub, t);
+          if (
+            options.fix &&
+            (!current.actions.includes("fix") ||
+              !current.branches.includes(t.number + ":" + row.head.ref))
+          )
+            throw new Error("Development permission revoked.");
+        },
+      });
+      store(db, t);
+      return started;
+    });
+  }
   if (action !== "publish") return result;
 
   const receipt = send(db, sub, id);

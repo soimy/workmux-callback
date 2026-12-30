@@ -49,6 +49,17 @@ function project(t, slug = "example/tool", id = 17) {
     const log=(name,args)=>fs.appendFileSync("calls",JSON.stringify([name,...args])+"\\n");
     const exec=cp.execFileSync;
     cp.execFileSync=(name,args,opts)=>{
+      if(name==="rex" && f.worker){
+        if(args.includes("inspect"))return JSON.stringify({session_id:f.worker.session});
+        if(!args.includes("window"))throw Error("unexpected Rex action");
+        log("window",args);
+        const id=f.worker.id;
+        const dir=".local/workmux-callback/";
+        const {attempt}=JSON.parse(fs.readFileSync(dir+id+".worker"));
+        fs.writeFileSync(dir+id+".progress",JSON.stringify({listener:f.worker.pid,attempt,
+          state:"pending-review",stage:"done",report:{result:"Notes",tests:"Reviewed",passed:true,checked:true}}),{mode:0o600});
+        return JSON.stringify({window_id:f.worker.window,block_ids:[f.worker.pane]});
+      }
       if(name==="workmux"){
         log(name,args);
         const branch=args.at(-1), path=process.env.HOME+"/"+branch;
@@ -1247,4 +1258,146 @@ test("task records an automatic fix at push confirmation even if feedback is can
   pr.head.sha = commit();
   poll();
   assert.equal(task(7).fixes, 1);
+});
+
+function workerListener(p, id) {
+  const { home, env, f } = p;
+  const dir = join(home, ".local/workmux-callback");
+  const session = "session:" + randomUUID();
+  f.worker = {
+    session,
+    pid: process.pid,
+    id,
+    window: "window:" + randomUUID(),
+    pane: "block:" + randomUUID(),
+  };
+  for (const [name, value] of [
+    ["listener.pid", String(process.pid)],
+    ["worker-listener", JSON.stringify(f.worker)],
+  ])
+    writeFileSync(join(dir, name), value, { mode: 0o600 });
+  for (const name of ["rex", "codex", "workmux"]) writeFileSync(join(env.HOME, name), "");
+  env.PATH = env.HOME + ":" + env.PATH;
+  return ["--session", session, "--brief", "Check the issue"];
+}
+
+test("Worker GitHub dispatch is claim-only, external review stays read-only and cannot self-publish", (t) => {
+  const p = routedProject(t);
+  const { gh, f, snapshot, task, admin, poll, calls, commit, run } = p;
+  commit();
+  admin("enable", ...settings, "--minutes", "1");
+  f.time += 5000;
+  snapshot(7);
+  poll();
+  const { id } = task(7);
+  const args = workerListener(p, id);
+  assert.throws(() => gh("dispatch", id, ...args), /state/);
+  f.time += 61000;
+  poll();
+  assert.throws(() => gh("dispatch", id, ...args), /state/);
+  gh("take", id);
+  assert.throws(() => gh("dispatch", id, ...args, "--fix"), /permission/);
+  assert.equal(calls("window").length, 0);
+  const job = gh("dispatch", id, ...args);
+  assert.equal(job.sandbox, "read-only");
+  assert.equal(job.workspace.path, p.home);
+  assert.equal(calls("workmux").length, 0);
+  assert.equal(gh("dispatch", id, ...args).attempt, job.attempt);
+  assert.equal(calls("window").length, 1);
+  assert.ok(calls("window")[0].includes("read-only"));
+  assert.doesNotMatch(calls("window")[0].at(-1), /PRIVATE/);
+  assert.equal(run("worker", "status", id).state, "pending-review");
+  assert.throws(() => run("worker", "verify", id, "--checks", "checked"), /github verify/);
+  assert.throws(() => admin("recover", id), /reserved/);
+  const publish = () =>
+    gh("publish", id, "--review", "COMMENT", "--result", "independently checked");
+  assert.throws(publish, /verification/);
+  assert.equal(calls("post").length, 0);
+  const path = join(p.home,".local/workmux-callback",id);
+  const saved=readFileSync(path+".worker");
+  rmSync(path+".worker");
+  assert.throws(publish,/reservation/);
+  assert.throws(()=>gh("dispatch",id,...args),/reservation/);
+  writeFileSync(path+".worker",saved,{mode:0o600});
+  gh("verify", id, "--checks", "Verified diff");
+  const decision=readFileSync(path+".decision");
+  writeFileSync(path+".decision",JSON.stringify({state:"completed",attempt:randomUUID()}));
+  assert.throws(publish,/decision/);
+  writeFileSync(path+".decision",decision);
+  admin("disable");
+  assert.throws(publish, /Inactive/);
+  assert.throws(() => gh("dispatch", id, ...args), /Inactive/);
+  assert.equal(calls("post").length, 0);
+});
+
+test("Worker triage cannot develop; approved Issue reuses isolated workspace and verifies only its delivery", (t) => {
+  const p = routedProject(t);
+  const { gh, f, ticket, task, admin, poll, calls, commit, git } = p;
+  const base = commit();
+  admin("enable", ...settings);
+  f.time += 5000;
+  ticket(8);
+  poll();
+  const { id } = task(8);
+  gh("take", id);
+  const args = workerListener(p, id);
+  assert.throws(() => gh("dispatch", id, ...args, "--fix"), /Expected a PR/);
+  assert.equal(gh("dispatch", id, ...args).sandbox, "read-only");
+  assert.equal(calls("workmux").length, 0);
+  assert.throws(() => gh("propose", id, "--plan", "Not verified"), /verification/);
+  gh("verify", id, "--checks", "Checked issue");
+  const { plan } = gh("propose", id, "--plan", "Check title and add guide");
+  const next = admin("approve", id, "--plan", plan.hash);
+  poll();
+  gh("take", next.id);
+  f.pages["/branches/main:1"] = { data: { name: "main", commit: { sha: base } } };
+  const { workspace } = gh("workspace", next.id);
+  f.worker.id = next.id;
+  const job = gh("dispatch", next.id, ...args);
+  assert.equal(job.workspace.path, workspace.path);
+  assert.equal(calls("workmux").length, 1);
+  assert.ok(calls("window")[1].at(-1).includes(plan.text));
+  writeFileSync(join(workspace.path, "guide"), "# Heading");
+  git("-C", workspace.path, "add", "guide");
+  const sha = commit(workspace.path);
+  const publish = (c) => gh("publish", next.id, "--commit", c, "--result", "checked guide");
+  assert.throws(() => publish(sha), /verification/);
+  gh("verify", next.id, "--checks", "Checked heading", "--commit", sha);
+  assert.throws(() => publish(base), /matching/);
+  assert.equal(publish(sha).state, "done");
+  assert.throws(() => publish(sha), /state/);
+  assert.equal(calls("push").length, 1);
+  assert.equal(calls("post").length, 1);
+});
+
+test("Worker rechecks Issue plan after remote reads and allows recovery only before opening Rex", (t) => {
+  const p = routedProject(t);
+  const { gh, f, ticket, task, admin, poll, calls, commit } = p;
+  const base = commit();
+  admin("enable", ...settings);
+  f.time += 5000;
+  ticket(8);
+  poll();
+  const { id } = task(8);
+  gh("take", id);
+  const { plan } = gh("propose", id, "--plan", "Check guide");
+  const next = admin("approve", id, "--plan", plan.hash);
+  poll();
+  gh("take", next.id);
+  const args = workerListener(p,next.id);
+  f.pages["/branches/main:1"] = { data: { name: "main", commit: { sha: base } } };
+  f.expireOnBaseRead = 2;
+  assert.throws(()=>gh("dispatch",next.id,...args),/authorization/);
+  assert.equal(calls("window").length,0);
+  delete f.expireOnBaseRead;
+  const recovered=admin("recover",next.id);
+  assert.notEqual(recovered.id,next.id);
+  assert.equal(recovered.worker,undefined);
+  poll();
+  gh("take",recovered.id);
+  f.worker.id=recovered.id;
+  assert.equal(gh("dispatch",recovered.id,...args).sandbox,"workspace-write");
+  assert.equal(calls("window").length,1);
+  admin("cancel",recovered.id);
+  assert.equal(p.run("worker","status",recovered.id).state,"cancelled");
 });

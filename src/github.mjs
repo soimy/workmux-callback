@@ -1,3 +1,4 @@
+import { waitForWorker } from "./workers.mjs";
 import { randomUUID } from "node:crypto";
 import { lstatSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -547,7 +548,13 @@ export async function github(action, target, options) {
     else if (["preview", "enable", "disable"].includes(action))
       return print(configure(db, action, options));
     else if (action === "tasks") return print(tasks(db, subscription(db)));
-    else if (target) return print(taskCommand(db, subscription(db), action, target, options));
+    else if (target) {
+      const result = taskCommand(db, subscription(db), action, target, options);
+      if (action !== "dispatch") return print(result);
+      const state = await waitForWorker(result);
+      if (state.state === "blocked") process.exitCode = 1;
+      return print(state);
+    }
     if (action === "pending")
       return print(
         atomic(db, () => {

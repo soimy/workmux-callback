@@ -397,3 +397,398 @@ test("start pins A across caller changes, coalesces events and skips stale or re
   await exited;
   run(cli, "rebind", "--thread", b);
 });
+
+// Actual CLI, listener, Git and receipt reader. Fake only the three external programs.
+function workerProject(t) {
+  const f = project(t);
+  const { env, home, cwd, run, git, options } = f;
+  const inbox = join(cwd, ".local/workmux-callback");
+  const id = "draft-docs";
+  const cmd = (action, ...args) => JSON.parse(run(cli, "worker", action, id, ...args));
+  const read = (file) => (existsSync(file) ? readFileSync(file, "utf8") : "");
+  const lines = (name) => read(join(home, name)).trim().split("\n").filter(Boolean).map(JSON.parse);
+  const config = {
+    sid: "session:" + randomUUID(),
+    pane: "block:" + randomUUID(),
+    window: "window:" + randomUUID(),
+    thread: randomUUID(),
+    turn: randomUUID(),
+    status: "working",
+  };
+  const update = (patch) => {
+    Object.assign(config, patch);
+    writeFileSync(join(home, "next"), JSON.stringify(config));
+    renameSync(join(home, "next"), join(home, "config.json"));
+  };
+  update({});
+  env.PATH = home + ":" + env.PATH;
+  env.XDG_STATE_HOME = join(home, "state");
+  for (const name of ["codex", "workmux", "rex"]) writeFileSync(join(home, name), "");
+  const loader = join(home, "loader.mjs");
+  writeFileSync(
+    loader,
+    `
+    import cp from "node:child_process";
+    import fs from "node:fs";
+    import {syncBuiltinESMExports} from "node:module";
+    import {PassThrough} from "node:stream";
+    import {join} from "node:path";
+    const home=process.env.HOME, root=process.cwd();
+    const exec=cp.execFileSync, json=JSON.stringify;
+    const log=(file,data)=>fs.appendFileSync(join(home,file),json(data)+"\\n");
+    const config=()=>JSON.parse(fs.readFileSync(join(home,"config.json")));
+    cp.execFileSync=(name,args,opts)=>{
+      const f=config();
+      if(name==="git")return exec(name,args,opts);
+      if(name==="codex" && args[1]==="--help")return "queue --resume";
+      if(name==="workmux" && args[0]==="add"){
+        const branch=args.at(-1), path=join(home,branch);
+        log("adds",args);
+        exec("git",["worktree","add","-q","-b",branch,path,args[args.indexOf("--base")+1]],opts);
+        return json({branch,worktree_path:path,post_create_hooks_run:0});
+      }
+      const folder=join(root,".local/workmux-callback");
+      const file=join(folder,"draft-docs.worker");
+      const t=fs.existsSync(file)?JSON.parse(fs.readFileSync(file)):null;
+      const workdir=t?.workspace?.path;
+      if(name==="workmux" && args[0]==="status"){
+        const a={project_path:root, agent_kind:"codex",pane_id:f.pane, workdir,worktree:t?.workspace?.name||"main",
+          branch:t?.workspace?.name||"main",status:f.status,window_name:t?.label};
+        return json({context:{backend:"rex"},scope:{repository:root},agents:(!t?.pane&&!f.recovered)||f.missing?[]:[a]});
+      }
+      if(name==="rex"){
+        if(args.includes("session"))return json({session_id:args.includes("other")?"session:"+f.thread:f.sid});
+        if(args.includes("window")){
+          log("launches",args);
+          if(f.failure)throw Error("no window");
+          return json({window_id:f.window,block_ids:[f.pane]});
+        }
+        if(!args.includes(f.sid))throw Error("wrong session");
+        if(args.includes("ls"))return f.moved?"":f.pane;
+        if(!args.includes(f.pane))throw Error("wrong pane");
+        if(args.includes("inspect"))return json({block:{window_id:f.wrongWindow?"window:"+f.thread:f.window}});
+        if(args.includes("program_status"))return json({records:[{app:"codex",state:f.question?"blocked":f.status,kind:"question",owner:{pid:23}}]});
+        if(args.includes("process"))return json({foreground:{pid:f.old?22:23,name:"codex",cwd:workdir}});
+      }
+      throw Error("unexpected program or pane operation "+name);
+    };
+    cp.spawnSync=(name,args)=>{if(name!=="codex")throw Error(name); log("queue",args);return {status:0,stderr:""}};
+    cp.spawn=(name,args)=>{
+      if(name!=="rex"||!args.includes("do"))throw Error("unexpected spawn");
+      const stdout=new PassThrough();
+      setInterval(()=>stdout.write("wake\\n"),70);
+      return {stdout,on(){},kill(){}};
+    };
+    syncBuiltinESMExports();
+  `,
+  );
+  env.NODE_OPTIONS = "--import=" + pathToFileURL(loader).href;
+  git("config", "user.name", "Fixture");
+  git("config", "user.email", "test@example.invalid");
+  git("commit", "-qm", "base", "--allow-empty");
+  run(cli, "bind");
+  const status = () => cmd("status");
+  const args = ["--session", config.sid, "--brief", "Write docs. $(touch injected)"];
+  const dispatch = (...extra) => cmd("dispatch", ...args, ...extra);
+  const start = async () => {
+    const watcher = spawn(
+      process.execPath,
+      [cli, "watch", "--session", config.sid, "--auto-choose"],
+      options,
+    );
+    const exit = once(watcher, "exit");
+    const stop = async () => {
+      if (watcher.exitCode === null && !watcher.signalCode) watcher.kill();
+      await exit;
+    };
+    t.after(stop);
+    let logs = "";
+    watcher.stderr.on("data", (data) => {
+      logs += data;
+    });
+    await until(
+      () => existsSync(join(inbox, "worker-listener")),
+      () => logs,
+    );
+    return stop;
+  };
+  const progress = () => JSON.parse(read(join(inbox, id + ".progress")) || "{}");
+  const record = ({ wrong, done, failed, badExit, wrongSandbox } = {}) => {
+    const task = JSON.parse(read(join(inbox, id + ".worker")));
+    const dir = join(env.XDG_STATE_HOME, "workmux/agents");
+    mkdirSync(dir, { recursive: true });
+    const { pane, thread, turn } = config;
+    const path = task.workspace.path;
+    writeFileSync(
+      join(dir, "rex__fixture__" + encodeURIComponent(pane) + ".json"),
+      JSON.stringify({
+        pane_key: { backend: "rex", pane_id: pane },
+        workdir: path,
+        owner: { pid: 23 },
+        agent_kind: "codex",
+        agent_session_id: thread,
+      }),
+    );
+    const date = new Date(task.started);
+    const folder = join(
+      env.CODEX_HOME,
+      "sessions",
+      String(date.getFullYear()),
+      String(date.getMonth() + 1).padStart(2, "0"),
+      String(date.getDate()).padStart(2, "0"),
+    );
+    mkdirSync(folder, { recursive: true });
+    const event = (item) => ({
+      type: "event_msg",
+      payload: { type: "item_completed", thread_id: thread, turn_id: turn, item },
+    });
+    const rows = [
+      { type: "session_meta", payload: { id: thread, cwd: path, timestamp: date.toISOString() } },
+      {
+        type: "turn_context",
+        payload: {
+          turn_id: turn,
+          cwd: path,
+          approval_policy: "never",
+          sandbox_policy: { type: wrongSandbox ? "danger-full-access" : task.sandbox },
+        },
+      },
+      event({
+        type: "UserMessage",
+        content: [{ type: "text", text: wrong ? "old prompt" : lines("launches")[0].at(-1) }],
+      }),
+    ];
+    if (done)
+      rows.push(
+        event({
+          type: "CommandExecution",
+          status: "completed",
+          cwd: pathToFileURL(path).href,
+          exit_code: badExit ? 1 : 0,
+        }),
+        {
+          type: "event_msg",
+          payload: {
+            type: "task_complete",
+            turn_id: turn,
+            last_agent_message: JSON.stringify({
+              result: "Guide",
+              tests: "Checked title",
+              passed: !failed,
+            }),
+          },
+        },
+      );
+    writeFileSync(
+      join(folder, "rollout-fixture-" + thread + ".jsonl"),
+      rows.map((v) => JSON.stringify(v) + "\n").join(""),
+    );
+    update({ status: done ? "done" : "working" });
+  };
+  return {
+    ...f,
+    config,
+    inbox,
+    lines,
+    progress,
+    record,
+    update,
+    cmd,
+    status,
+    start,
+    dispatch,
+    args,
+  };
+}
+
+async function until(ready, diagnostics = () => "timed out") {
+  for (let i = 0; i < 100; i++) {
+    if (ready()) return;
+    await delay(60);
+  }
+  assert.fail(diagnostics());
+}
+
+test("Worker pins the coordinator, requires fresh receipt and scope, recovers one result after exit", async (t) => {
+  const f = workerProject(t);
+  const { env, config, cmd, record, progress, lines, update, git, status, dispatch, run } = f;
+  const original = env.CODEX_THREAD_ID;
+  assert.throws(() => dispatch(), /listener/);
+  const stop = await f.start();
+  assert.throws(() => cmd("dispatch", "--session", "other", "--brief", "docs"), /listener/);
+  assert.throws(() => run(cli, "worker", "dispatch", randomUUID(), ...f.args), /task name/);
+  assert.equal(lines("adds").length, 0);
+  update({ missing: true });
+  const child = spawn(
+    process.execPath,
+    [cli, "worker", "dispatch", "draft-docs", ...f.args],
+    f.options,
+  );
+  const exit = once(child, "exit");
+  let out = "";
+  child.stdout.on("data", (d) => {
+    out += d;
+  });
+  t.after(() => {
+    if (child.exitCode === null) child.kill();
+  });
+  await until(() => progress().stage === "registration");
+  const launch = lines("launches")[0];
+  for (const flag of [
+    "--shell=none",
+    "--focus=false",
+    config.sid,
+    "--no-daemon",
+    "workspace-write",
+  ])
+    assert.ok(launch.includes(flag));
+  assert.match(launch.at(-1), /\$\(touch injected\)/);
+  assert.ok(!existsSync(join(f.cwd, "injected")));
+  assert.equal(status().state, "blocked");
+  record({ wrong: true });
+  update({ missing: false, old: true });
+  await until(() => progress().stage === "process");
+  update({ old: false, wrongWindow: true });
+  await until(() => progress().stage === "window");
+  update({ wrongWindow: false });
+  await until(() => progress().stage === "receipt");
+  record({ wrongSandbox: true });
+  await delay(500);
+  assert.equal(status().state, "blocked");
+  record();
+  assert.equal((await exit)[0], 0);
+  const task = JSON.parse(out);
+  assert.equal(task.state, "running");
+  assert.equal(dispatch().attempt, task.attempt);
+  assert.equal(lines("launches").length, 1);
+  assert.equal(lines("adds").length, 1);
+  env.CODEX_THREAD_ID = randomUUID();
+  assert.throws(() => status(), /Wrong coordinator/);
+  update({ question: true });
+  await until(() => lines("queue").length === 1);
+  assert.ok(lines("queue")[0].includes(original));
+  update({ question: false, old: true });
+  await until(() => progress().stage === "process" && lines("queue").length === 2);
+  update({ old: false, moved: true });
+  await until(() => progress().stage === "disconnected");
+  await until(() => lines("queue").length === 3);
+  update({ moved: false, question: true });
+  await until(() => progress().stage === "question");
+  assert.equal(lines("queue").length, 3);
+  update({ question: false, status: "done" });
+  await until(() => progress().stage === "result" && lines("queue").length === 4);
+  assert.equal(progress().state, "blocked");
+  update({ moved: true });
+  await stop();
+  env.CODEX_THREAD_ID = original;
+  assert.equal(status().stage, "listener");
+  record({ done: true });
+  const stopAgain = await f.start();
+  await until(() => progress().delivery === "queued" && progress().report);
+  await stopAgain();
+  await f.start();
+  const result = status();
+  assert.equal(result.state, "pending-review");
+  assert.equal(lines("queue").filter((a) => a.at(-1).includes("待复核")).length, 1);
+  assert.ok(lines("queue").every((a) => a.includes(original) && !a.at(-1).includes("injected")));
+  const path = result.workspace.path;
+  const commit = () => git("-C", path, "rev-parse", "HEAD").trim();
+  const verify = () => cmd("verify", "--commit", commit(), "--checks", "Reviewed heading");
+  assert.throws(verify, /new commit/);
+  git("-C", path, "commit", "--allow-empty", "-qm", "empty");
+  assert.throws(verify, /Empty/);
+  writeFileSync(join(path, "guide.md"), "# Draft");
+  assert.throws(verify, /dirty/);
+  git("-C", path, "add", "guide.md");
+  git("-C", path, "commit", "-qm", "guide");
+  assert.equal(verify().state, "completed");
+  assert.equal(dispatch().state, "completed");
+  assert.equal(lines("launches").length, 1);
+});
+
+test("Worker keeps a worktree on uncertain launch and never silently relaunches", async (t) => {
+  const f = workerProject(t);
+  await f.start();
+  f.update({ failure: true });
+  assert.throws(() => f.dispatch(), /window/);
+  f.update({ failure: false });
+  assert.throws(
+    () => f.dispatch(),
+    (e) => JSON.parse(e.stdout).stage === "window",
+  );
+  assert.ok(existsSync(f.status().workspace.path));
+  assert.equal(f.lines("launches").length, 1);
+  assert.equal(f.cmd("cancel").state, "cancelled");
+  assert.equal(f.dispatch().state, "cancelled");
+});
+
+test("Worker timeout with an empty tab stays blocked, cancellation suppresses late callbacks", async (t) => {
+  const f = workerProject(t);
+  await f.start();
+  f.update({ missing: true });
+  assert.throws(
+    () => f.dispatch("--read-only"),
+    (e) => JSON.parse(e.stdout).state === "blocked",
+  );
+  assert.equal(f.status().stage, "registration");
+  assert.equal(f.lines("adds").length, 0);
+  assert.equal(f.cmd("cancel").state, "cancelled");
+  f.record({ done: true });
+  f.update({ missing: false });
+  await delay(700);
+  assert.equal(f.lines("queue").length, 0);
+});
+
+for (const failure of ["none", "failed", "badExit", "badReadOnly"])
+  test("instant Worker completion on baseline: " + failure, async (t) => {
+    const f = workerProject(t);
+    const stop = await f.start();
+    const task = spawn(
+      process.execPath,
+      [
+        cli,
+        "worker",
+        "dispatch",
+        "draft-docs",
+        ...f.args,
+        ...(failure === "badExit" ? [] : ["--read-only"]),
+      ],
+      f.options,
+    );
+    const exit = once(task, "exit");
+    await until(() => f.lines("launches").length === 1);
+    await stop();
+    await exit;
+    f.record({ done: true, badExit: failure === "badReadOnly", [failure]: true });
+    await f.start();
+    await until(() => f.lines("queue").length === 1);
+    const result = f.status();
+    if (failure === "none") {
+      assert.equal(result.state, "pending-review");
+      assert.equal(f.cmd("verify", "--checks", "Reviewed guide").state, "completed");
+      assert.equal(f.lines("adds").length, 0);
+    } else {
+      assert.throws(() => f.cmd("verify", "--checks", "Checked"), /evidence|successful/);
+    }
+    assert.equal(f.lines("queue").length, 1);
+  });
+
+test("Worker with lost Rex receipt recovers by label only after matching the exact read-only turn", async (t) => {
+  const f = workerProject(t);
+  writeFileSync(join(f.inbox, "broken.worker"), "", { mode: 0o600 });
+  await f.start();
+  f.update({ failure: true });
+  assert.throws(() => f.dispatch("--read-only"), /window/);
+  f.record({ done: true, wrong: true });
+  f.update({ recovered: true });
+  await until(() => f.progress().stage === "receipt");
+  assert.equal(f.status().state, "blocked");
+  f.record({ done: true });
+  await until(() => f.progress().report);
+  const task = f.status();
+  assert.equal(task.pane, f.config.pane);
+  assert.equal(task.window, f.config.window);
+  assert.equal(task.state, "pending-review");
+  assert.equal(f.lines("launches").length, 1);
+  assert.equal(f.lines("queue").length, 1);
+});

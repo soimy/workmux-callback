@@ -45,6 +45,17 @@ workmux-callback start --session '<Rex 会话 ID>'
 
 `start` 会打开不抢焦点的 `Workmux-Callbacks` 标签。让一个子 Codex 只回复“是否需要补充集成测试？”即可试收回调。在监听标签中按 `Ctrl+C` 停止。要换绑，停止后在新主对话执行 `workmux-callback rebind`，再启动。
 
+## 让独立 Worker 执行任务
+
+在已绑定的主 Codex 对话中明确要求“使用 Workmux 编写文档并准备 Draft PR”。协调员确定范围和授权，Worker 在 Rex 后台独立分析、编写、测试。讨论、查询和轻量诊断留在主对话。
+
+```sh
+workmux-callback worker dispatch draft-docs --session "$SID" --brief '编写快速开始，检查文档示例'
+workmux-callback worker status draft-docs
+```
+
+`draft-docs` 是本次任务 ID。审核或分析加 `--read-only`。看到 `running` 后即可继续使用主对话。回调中的 `pending-review` 表示等待独立复核。遇到 `blocked` 时按 ID 查原因，保留现场。发布需要另行授权。详见[派发、复核和取消](docs/setup.md#派发与复核-worker)。
+
 ## 使用边界
 
 - 每个业务仓库绑定一个主对话和一个 Rex 会话。支持 Git 登记的仓内、仓外 worktree，无需把工具代码复制进项目。

@@ -1,0 +1,131 @@
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  closeSync,
+  fstatSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  readSync,
+} from "node:fs";
+import { pathToFileURL } from "node:url";
+import { join } from "node:path";
+import { codexHome } from "./tickets.mjs";
+import { state, uuid } from "./runtime.mjs";
+import { sensitive } from "./prompt.mjs";
+
+export const hash = (text) => createHash("sha256").update(text).digest("hex");
+
+// Workmux status omits the hook's Codex session and owner. Match only this new pane.
+export function registration(task, pid) {
+  const files = readdirSync(state).filter((f) =>
+    f.endsWith("__" + encodeURIComponent(task.pane) + ".json"),
+  );
+  if (files.length !== 1) return;
+  const a = JSON.parse(readFileSync(join(state, files[0]), "utf8"));
+  if (
+    a.pane_key?.backend === "rex" &&
+    a.pane_key.pane_id === task.pane &&
+    a.workdir === task.workspace.path &&
+    a.owner?.pid === pid &&
+    a.agent_kind === "codex" &&
+    uuid.test(a.agent_session_id)
+  )
+    return a.agent_session_id;
+}
+
+function rollout(task, id) {
+  // A launch can cross local midnight. Never scan the contents of other sessions.
+  for (const ms of [task.started, task.started + 86400000]) {
+    const day = new Date(ms);
+    const pad = (n) => String(n).padStart(2, "0");
+    const dir = join(
+      codexHome,
+      "sessions",
+      String(day.getFullYear()),
+      pad(day.getMonth() + 1),
+      pad(day.getDate()),
+    );
+    if (!existsSync(dir)) continue;
+    const file = readdirSync(dir).find(
+      (f) => f.startsWith("rollout-") && f.endsWith("-" + id + ".jsonl"),
+    );
+    if (file) return join(dir, file);
+  }
+}
+
+// Bound reads even when the Worker has produced a long tool transcript.
+function records(file, tail) {
+  const fd = openSync(file, "r");
+  try {
+    const { size } = fstatSync(fd);
+    const buf = Buffer.alloc(Math.min(size, tail ? 256 * 1024 : 4 * 1024 * 1024));
+    const start = tail ? size - buf.length : 0;
+    const count = readSync(fd, buf, 0, buf.length, start);
+    const lines = buf.toString("utf8", 0, count).split("\n");
+    return lines.slice(start ? 1 : 0, -1).map((line) => JSON.parse(line));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function receipt(task, id) {
+  const file = rollout(task, id);
+  if (!file) return;
+  const items = records(file, false);
+  const meta = items[0]?.payload;
+  const turn = items.find((r) => r.type === "turn_context")?.payload;
+  const msg = items.find(
+    (r) => r.type === "event_msg" && r.payload.item?.type === "UserMessage",
+  )?.payload;
+  if (
+    items[0]?.type !== "session_meta" ||
+    meta.id !== id ||
+    meta.cwd !== task.workspace.path ||
+    !(Date.parse(meta.timestamp) >= task.started) ||
+    !uuid.test(turn?.turn_id) ||
+    turn.cwd !== meta.cwd ||
+    turn.approval_policy !== "never" ||
+    turn.sandbox_policy?.type !== task.sandbox ||
+    turn.sandbox_policy.network_access ||
+    msg?.type !== "item_completed" ||
+    msg.thread_id !== id ||
+    msg.turn_id !== turn.turn_id ||
+    msg.item.content?.length !== 1 ||
+    msg.item.content[0].type !== "text" ||
+    hash(msg.item.content[0].text) !== task.promptHash
+  )
+    return;
+  return { id, turn: turn.turn_id };
+}
+
+export function outcome(task, accepted) {
+  const file = rollout(task, accepted.id);
+  if (!file) return;
+  const events = records(file, true).filter(
+    (r) => r.type === "event_msg" && r.payload.turn_id === accepted.turn,
+  );
+  const end = events.find((r) => r.payload.type === "task_complete")?.payload;
+  if (!end) return;
+  try {
+    const last = events.findLast(
+      (r) => r.payload.type === "item_completed" && r.payload.item?.type === "CommandExecution",
+    )?.payload.item;
+    const checked =
+      last &&
+      last.cwd === pathToFileURL(task.workspace.path).href &&
+      last.status === "completed" &&
+      last.exit_code === 0;
+    const { result, tests, passed } = JSON.parse(end.last_agent_message);
+    if (
+      [result, tests].every(
+        (v) => typeof v === "string" && v.trim() && v.length <= 1200 && !sensitive.test(v),
+      ) &&
+      typeof passed === "boolean"
+    )
+      return { result, tests, passed: passed && checked !== false, checked };
+  } catch {
+    // Free text is not verification evidence.
+  }
+  return { passed: false };
+}
