@@ -1,6 +1,6 @@
 # Workmux Callback
 
-让一个主 Codex 对话接收多个 Git worktree 里子 Codex 的提问、审批请求和任务状态。你可以留在当前对话，由主 Codex 阅读问题、给出建议，再通过 macOS 通知决定何时切回 Rex。
+默认让一个主 Codex 对话接收多个 Git worktree 里子 Codex 的提问、审批请求和任务状态。你可以留在当前对话，由主 Codex 阅读问题、给出建议，再通过 macOS 通知决定何时切回 Rex。
 
 ```text
 Workmux 状态 hooks ─┐
@@ -55,6 +55,20 @@ workmux-callback worker status draft-docs
 ```
 
 `draft-docs` 是本次任务 ID。审核或分析加 `--read-only`。看到 `running` 后即可继续使用主对话。回调中的 `pending-review` 表示等待独立复核。遇到 `blocked` 时按 ID 查原因，保留现场。发布需要另行授权。详见[派发、复核和取消](docs/setup.md#派发与复核-worker)。
+
+## 接入 agy 和 dst（实验性）
+
+默认仍使用 Codex。可单独增加交互窗格监听，或从绑定的 Codex 派发本地只读分析。两种功能分别启用。
+
+```sh
+workmux-callback watch --session "$SID" --include agy,dst --dry-run
+workmux-callback worker dispatch review-agy --agent agy --read-only --session "$SID" --brief '核对快速开始'
+workmux-callback worker dispatch review-dst --agent dst --read-only --session "$SID" --brief '检查文档一致性'
+```
+
+派发前需要正式监听器。agy 通过 Workmux 上报工作与结束，dst 通过 Rex 上报完成、提问和审批等状态。二者都不读屏、不代选。后台的 dst 使用 DSH 原生 headless，独立于 dsh-tui 配置。
+
+也可以将空闲的 agy 或 DSH 会话绑定为只读建议协调员。此模式由维护者在终端交办和复核，不能替代 Codex 的对话内派工、开发或 GitHub 路由。见[多引擎接入与限制](docs/setup.md#多引擎接入与限制)。
 
 ## 使用边界
 

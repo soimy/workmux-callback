@@ -476,8 +476,11 @@ function control(db, action) {
   atomic(db, () => {
     const sub = subscription(db);
     if (sub.status === "unsubscribed") throw new Error("Run github subscribe first.");
-    if (action === "route") sub.thread = requireCoordinator();
-    else if (action === "unsubscribe") {
+    if (action === "route") {
+      const target = requireCoordinator();
+      if (!uuid.test(target)) throw new Error("GitHub requires a Codex coordinator.");
+      sub.thread = target;
+    } else if (action === "unsubscribe") {
       sub.status = "unsubscribed";
       delete sub.thread;
     } else sub.status = action === "pause" ? "paused" : "active";

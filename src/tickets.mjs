@@ -12,6 +12,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { inbox, log, run, uuid } from "./runtime.mjs";
+import { program, validSession } from "./headless.mjs";
 import { sensitive } from "./prompt.mjs";
 
 export const lock = join(inbox, "listener.pid");
@@ -73,6 +74,11 @@ export function acquire() {
   }
 }
 
+function agentHome(agent) {
+  if (agent === "dst") return resolve(process.env.DSH_HOME || join(homedir(), ".dsh"));
+  return join(homedir(), ".gemini");
+}
+
 export function coordinator() {
   const stat = lstatSync(binding, { throwIfNoEntry: false });
   if (!stat) return;
@@ -89,6 +95,15 @@ export function coordinator() {
     saved = JSON.parse(readFileSync(binding, "utf8"));
   } catch {
     throw new Error("Invalid coordinator binding.");
+  }
+  if (saved?.agent !== undefined) {
+    if (
+      saved.repo !== process.cwd() ||
+      saved.home !== agentHome(saved.agent) ||
+      !validSession(saved.agent, saved.thread)
+    )
+      throw new Error("Invalid coordinator binding or different checkout/agent home.");
+    return saved.agent + ":" + saved.thread;
   }
   if (
     typeof saved?.thread !== "string" ||
@@ -108,18 +123,27 @@ export function requireCoordinator(expected) {
   return thread;
 }
 
-export function bind(thread, replace) {
-  if (!uuid.test(thread)) throw new Error("Pass --thread UUID or bind inside the coordinator.");
+export function bind(thread, replace, agent = "codex") {
+  program(agent);
+  if (
+    agent === "codex"
+      ? !uuid.test(thread)
+      : !validSession(agent, thread) || thread !== thread.toLowerCase()
+  )
+    throw new Error("Pass --thread UUID (dst uses session-UUID) or bind inside Codex.");
   thread = thread.toLowerCase();
+  const identity = agent === "codex" ? thread : agent + ":" + thread;
+  const target =
+    agent === "codex" ? { codexHome, thread } : { agent, home: agentHome(agent), thread };
   acquire();
   try {
     const previous = coordinator();
-    if (previous === thread) return;
+    if (previous === identity) return;
     if (previous && !replace)
       throw new Error("Coordinator already bound. Use rebind to change it.");
     if (!previous && replace) throw new Error("No coordinator. Use bind first.");
     const temp = join(inbox, randomUUID() + ".tmp");
-    writeFileSync(temp, JSON.stringify({ repo: process.cwd(), codexHome, thread }), {
+    writeFileSync(temp, JSON.stringify({ repo: process.cwd(), ...target }), {
       flag: "wx",
       mode: 0o600,
     });
@@ -175,7 +199,7 @@ export async function submit(id, advice, choice) {
 }
 
 export async function collect(id) {
-  if (!uuid.test(id) || !process.env.CODEX_THREAD_ID)
+  if (!uuid.test(id) || !uuid.test(process.env.CODEX_THREAD_ID))
     throw new Error("Expected a batch and coordinator.");
   const thread = requireCoordinator(process.env.CODEX_THREAD_ID);
   const wake = join(inbox, id + ".wake");

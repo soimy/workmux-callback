@@ -739,6 +739,17 @@ test("bounded pagination and review rotation let unrelated events advance while 
   assert.equal(audience.groups[0].number, 1);
 });
 
+test("headless rebinding cannot reuse or establish a GitHub route", (t) => {
+  const { run, gh, calls, env, fixture } = project(t);
+  run("bind");
+  gh("subscribe", fixture.slug);
+  gh("route");
+  run("rebind", "--agent", "agy", "--thread", env.CODEX_THREAD_ID);
+  assert.equal(gh("status").routed, false);
+  assert.throws(() => gh("route"), /Codex coordinator/);
+  assert.equal(calls("codex").length, 0);
+});
+
 test("invalid coordinator holds delivery without blocking collection, including recent closed reviews", (t) => {
   const { home, gh, run, calls, fixture: f } = project(t);
   run("bind");

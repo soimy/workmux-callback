@@ -20,18 +20,19 @@ import {
   running,
   submit,
 } from "../src/tickets.mjs";
+import { program } from "../src/headless.mjs";
 import { watchAgents } from "../src/watch.mjs";
 
-const help = `workmux-callback · Workmux → Rex → Codex
+const help = `workmux-callback · Workmux → Rex → Codex / agy / dst
 
-  doctor --session NAME|ID
-  bind   [--thread UUID]
-  rebind [--thread UUID]
-  start  --session NAME|ID [--thread UUID] [--auto-choose]
-  watch  --session NAME|ID [--thread UUID] [--auto-choose] [--dry-run]
+  doctor --session NAME|ID [--include agy,dst]
+  bind   [--agent codex|agy|dst] [--thread ID]
+  rebind [--agent codex|agy|dst] [--thread ID]
+  start  --session NAME|ID [--thread ID] [--include agy,dst] [--auto-choose]
+  watch  --session NAME|ID [--thread ID] [--include agy,dst] [--auto-choose] [--dry-run]
   collect BATCH
   advise TICKET 'ADVICE' [--choose N]
-  worker dispatch NAME --session NAME|ID --brief TEXT [--read-only]
+  worker dispatch NAME --session NAME|ID --brief TEXT [--agent codex|agy|dst] [--read-only]
   worker status|cancel TASK
   worker verify NAME --checks TEXT [--commit SHA]
   github dispatch TASK --session NAME|ID --brief TEXT [--fix]
@@ -53,7 +54,10 @@ const help = `workmux-callback · Workmux → Rex → Codex
 Run from the primary Git checkout, or pass --repo PATH.
 Only bind/rebind default to CODEX_THREAD_ID. Stop the listener before changing the binding.
 start/watch always use the saved coordinator. --thread only checks the binding.
-Live callbacks use codex queue --resume and can wake the coordinator in the background.
+Codex uses queue --resume. agy/dst require explicit, idle IDs and only return advice.
+Use --include to monitor additional agents. Auto-choice and GitHub require Codex.
+agy/dst Workers require --read-only. With a headless coordinator pass --thread ID
+to local worker commands at a maintainer terminal.
 Worker dispatch requires the bound coordinator and live watch. Reuse the same task ID to inspect.
 Only running or pending-review confirms receipt. Verify separately after independent checks.
 GitHub polling is read-only. Sending alerts requires github route and --deliver.
@@ -63,17 +67,24 @@ fix requires --fix-branch N:REF. implement requires triage and approval of a spe
 start opens a background Rex tab. watch stays in the foreground. Stop with Ctrl+C.
 Without --auto-choose the listener cannot send keys. --dry-run never queues messages.`;
 
-async function start(session, thread, autoChoose) {
-  const window = background(session, "Workmux-Callbacks", process.cwd(), [
-    process.execPath,
-    entry,
-    "watch",
-    "--session",
+async function start(session, thread, autoChoose, include, engine) {
+  const window = background(
     session,
-    "--thread",
-    thread,
-    ...(autoChoose ? ["--auto-choose"] : []),
-  ]);
+    "Workmux-Callbacks",
+    process.cwd(),
+    [
+      process.execPath,
+      entry,
+      "watch",
+      "--session",
+      session,
+      "--thread",
+      thread,
+      ...(autoChoose ? ["--auto-choose"] : []),
+      ...(include.length ? ["--include", include.join(",")] : []),
+    ],
+    engine,
+  );
   const block = window.block_ids[0];
   for (let i = 0; i < 40; i++) {
     await delay(200);
@@ -104,6 +115,8 @@ async function main() {
       repo: { type: "string" },
       session: { type: "string" },
       thread: { type: "string" },
+      agent: { type: "string" },
+      include: { type: "string" },
       "dry-run": { type: "boolean" },
       "auto-choose": { type: "boolean" },
       choose: { type: "string" },
@@ -132,7 +145,7 @@ async function main() {
   if (command === "worker") {
     const [action, id] = args;
     const allowed = {
-      dispatch: ["session", "brief", "read-only"],
+      dispatch: ["session", "brief", "read-only", "agent"],
       status: [],
       cancel: [],
       verify: ["commit", "checks"],
@@ -140,7 +153,9 @@ async function main() {
     if (
       args.length !== 2 ||
       !Object.hasOwn(allowed, action) ||
-      Object.keys(v).some((key) => key !== "repo" && !allowed[action].includes(key))
+      Object.keys(v).some(
+        (key) => key !== "repo" && key !== "thread" && !allowed[action].includes(key),
+      )
     )
       throw new Error(help);
     useRepository(v.repo);
@@ -207,11 +222,11 @@ async function main() {
     return github(action, target, v);
   }
   const permitted = {
-    doctor: ["repo", "session"],
-    bind: ["repo", "thread"],
-    rebind: ["repo", "thread"],
-    watch: ["repo", "session", "thread", "dry-run", "auto-choose"],
-    start: ["repo", "session", "thread", "auto-choose"],
+    doctor: ["repo", "session", "include"],
+    bind: ["repo", "thread", "agent"],
+    rebind: ["repo", "thread", "agent"],
+    watch: ["repo", "session", "thread", "include", "dry-run", "auto-choose"],
+    start: ["repo", "session", "thread", "include", "auto-choose"],
     collect: ["repo"],
     advise: ["repo", "choose"],
   };
@@ -223,7 +238,12 @@ async function main() {
     throw new Error(help);
   const root = useRepository(v.repo);
   if (command === "bind" || command === "rebind") {
-    bind(v.thread ?? process.env.CODEX_THREAD_ID, command === "rebind");
+    const agent = v.agent ?? "codex";
+    bind(
+      v.thread ?? (agent === "codex" ? process.env.CODEX_THREAD_ID : undefined),
+      command === "rebind",
+      agent,
+    );
     return log("Coordinator bound for this checkout.");
   }
   if (command === "collect") {
@@ -231,13 +251,32 @@ async function main() {
     return process.stdout.write(JSON.stringify(events) + "\n");
   }
   if (command === "advise") return submit(...args, v.choose);
+  const include = v.include?.split(",") ?? [];
+  if (include.some((id) => !["agy", "dst"].includes(id)))
+    throw new Error("Expected --include agy,dst.");
   const session = resolveSession(v.session);
   const dry = v["dry-run"];
   const autoChoose = v["auto-choose"] ?? false;
-  if (!dry && !run("codex", ["queue", "--help"]).includes("--resume"))
+  const saved = dry ? undefined : coordinator();
+  const agent = saved?.includes(":") ? saved.split(":")[0] : "codex";
+  if (agent !== "codex") {
+    if (autoChoose) throw new Error("Auto-choice requires a Codex coordinator.");
+    const help = run(
+      program(agent),
+      agent === "agy" ? ["--help"] : ["--profile", "headless", "--help"],
+    );
+    if (
+      !(
+        agent === "agy"
+          ? ["--conversation", "--input-format", "--settings", "--sandbox"]
+          : ["--session-id", "--permission-mode", "--approval-policy", "--json"]
+      ).every((flag) => help.includes(flag))
+    )
+      throw new Error("Upgrade the selected headless CLI.");
+    log(agent + " coordinator · read-only advice");
+  } else if (!dry && !run("codex", ["queue", "--help"]).includes("--resume"))
     throw new Error("Upgrade Codex CLI to a version supporting codex queue --resume.");
   if (command === "doctor" || command === "start") {
-    const saved = coordinator();
     log(
       !saved
         ? "No coordinator bound."
@@ -245,9 +284,9 @@ async function main() {
           ? "Coordinator bound to this conversation."
           : "Coordinator bound.",
     );
-    const workers = agents(session);
+    const workers = agents(session, undefined, include);
     log(`${root} · ${session} · ${workers.length} scoped agents`);
-    for (const a of workers) log(`${a.worktree} · ${a.status}`);
+    for (const a of workers) log(`${a.worktree} · ${a.agent_kind} · ${a.status}`);
     if (!existsSync(state))
       log("No Workmux state yet. Check workmux setup --hooks and start a Codex turn.");
     if (!existsSync("/usr/bin/osascript")) log("macOS notifications unavailable.");
@@ -258,9 +297,11 @@ async function main() {
     }
     if (command === "doctor") return;
   }
-  const thread = dry ? undefined : requireCoordinator(v.thread);
-  if (command === "start") return start(session, thread, autoChoose);
-  watchAgents(session, thread, { dry, autoChoose });
+  const expected =
+    agent !== "codex" && v.thread && !v.thread.includes(":") ? agent + ":" + v.thread : v.thread;
+  const thread = dry ? undefined : requireCoordinator(expected ?? saved);
+  if (command === "start") return start(session, thread, autoChoose, include, program(agent));
+  watchAgents(session, thread, { dry, autoChoose, include });
 }
 
 main().catch((err) => {

@@ -107,16 +107,20 @@ export function outcome(task, accepted) {
   );
   const end = events.find((r) => r.payload.type === "task_complete")?.payload;
   if (!end) return;
+  const last = events.findLast(
+    (r) => r.payload.type === "item_completed" && r.payload.item?.type === "CommandExecution",
+  )?.payload.item;
+  const checked =
+    last &&
+    last.cwd === pathToFileURL(task.workspace.path).href &&
+    last.status === "completed" &&
+    last.exit_code === 0;
+  return parseReport(end.last_agent_message, checked);
+}
+
+export function parseReport(message, checked) {
   try {
-    const last = events.findLast(
-      (r) => r.payload.type === "item_completed" && r.payload.item?.type === "CommandExecution",
-    )?.payload.item;
-    const checked =
-      last &&
-      last.cwd === pathToFileURL(task.workspace.path).href &&
-      last.status === "completed" &&
-      last.exit_code === 0;
-    const { result, tests, passed } = JSON.parse(end.last_agent_message);
+    const { result, tests, passed } = JSON.parse(message);
     if (
       [result, tests].every(
         (v) => typeof v === "string" && v.trim() && v.length <= 1200 && !sensitive.test(v),
