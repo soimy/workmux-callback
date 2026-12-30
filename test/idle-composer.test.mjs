@@ -19,7 +19,7 @@ function idle(panel, fromBottom, overrides = {}) {
   };
   const rows = ["output", ...panel, ...Array(fromBottom - panel.length + 1).fill("footer")];
   const replies = {
-    program_status: { records: [{ ...record, ...overrides.record }] },
+    program_status: { records: [{ ...record, ...overrides.record }, ...(overrides.extra ?? [])] },
     process: {
       child: { ...proc, ...overrides.child },
       foreground: { ...proc, ...overrides.foreground },
@@ -40,7 +40,7 @@ function idle(panel, fromBottom, overrides = {}) {
       return JSON.stringify(replies[method]);
     };
     syncBuiltinESMExports();
-    return idleWorker(agent, pid, verifiedAt);
+    return idleWorker({ ...agent, status: overrides.status }, pid, verifiedAt);
   } finally {
     childProcess.execFileSync = original;
     syncBuiltinESMExports();
@@ -63,7 +63,7 @@ function rgb(width, colors = fg + bg) {
   return [edge, prompt, edge];
 }
 
-for (const [width, fromBottom] of [[141, 5], [80, 6]]) {
+for (const [width, fromBottom] of [[141, 5], [80, 6], [49, 6]]) {
   test("accepts the empty RGB composer at " + width + " columns", () => {
     assert.equal(idle(rgb(width), fromBottom), true);
   });
@@ -123,13 +123,35 @@ test("requires a consistent pair of legal RGB colors across all spans", () => {
 
 test("rejects misaligned padding, unobserved layouts and a later prompt", () => {
   const panel = rgb(80);
-  for (const width of [79, 81]) {
+  for (const width of [48, 50, 79, 81]) {
     assert.equal(idle(rgb(width), 6), false);
     for (const i of [0, 1, 2]) assert.equal(idle(panel.with(i, rgb(width)[i]), 6), false);
   }
   for (const position of [3, 4, 5, 7]) assert.equal(idle(panel, position), false);
   assert.equal(idle(rgb(141), 6), false);
+  assert.equal(idle(rgb(49), 5), false);
+  assert.equal(idle(rgb(49), 6, { status: "done", record: { state: "idle" } }), true);
+  assert.equal(idle(rgb(49).with(1, rgb(49)[1].replace(placeholder, "typed")), 6), false);
   assert.equal(idle([...panel, "› typed"], 6), false);
+});
+
+test("Rex idle requires a finished Workmux turn and the same empty composer", () => {
+  const panel = rgb(80);
+  const record = { state: "idle" };
+  assert.equal(idle(panel, 6, { status: "done", record }), true);
+  for (const state of ["idle", "done"]) {
+    const extra = [{ app: "codex", state: "working", owner: { pid },
+      updated_at: new Date(verifiedAt + 1).toISOString() }];
+    assert.equal(idle(panel, 6, { status: "done", record: { state }, extra }), false);
+    assert.equal(idle(panel, 6, { status: "done", record: { state }, extra: [{ app: "another" }] }), false);
+  }
+  for (const status of [undefined, "working", "waiting", "idle"])
+    assert.equal(idle(panel, 6, { status, record }), false);
+  assert.equal(idle([...panel, "› text"], 6, { status: "done", record }), false);
+  assert.equal(idle(panel, 6, { status: "done", record: { ...record, owner: { pid: pid + 1 } } }), false);
+  assert.equal(idle(panel, 6, { status: "done", record: {
+    ...record, updated_at: new Date(verifiedAt + 1).toISOString(),
+  } }), false);
 });
 
 test("does not bypass status, process, verification time or inline screen checks", () => {

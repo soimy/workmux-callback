@@ -1,13 +1,15 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import {
-  chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
-  symlinkSync, writeFileSync,
+  appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
+  renameSync, rmSync, symlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { apply, hash, preset, provider } from "../src/dst-guard.mjs";
 
 // Policy storage and coordinator paths are fixed when their modules first load.
@@ -22,7 +24,7 @@ after(() => {
   }
   rmSync(policyHome, { recursive: true, force: true });
 });
-const { dstCommand, dstRuntimeSupported, dstTurn } = await import("../src/dst-interactive.mjs");
+const { dstCommand, dstReceipt, dstRuntimeSupported, dstTurn } = await import("../src/dst-interactive.mjs");
 const { observeWorker } = await import("../src/worker-watch.mjs");
 const { keep } = await import("../src/worker-cleanup.mjs");
 const { bind, lock } = await import("../src/tickets.mjs");
@@ -39,7 +41,7 @@ const options = {
   model: "deepseek-v4-pro", effort: "high",
 };
 
-function project(t) {
+function project(t, development = false) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "wm-dst-")));
   const cwd = join(home, "test project");
   const original = { ...process.env };
@@ -64,10 +66,26 @@ function project(t) {
   git("init", "-q", "-b", "main");
   writeFileSync("README.md", "hello");
   git("add", "README.md");
+  if (development) {
+    writeFileSync("guide.md", "guide");
+    mkdirSync("test");
+    writeFileSync(testFile, `
+      import assert from "node:assert/strict";
+      import { readFileSync, writeFileSync } from "node:fs";
+      import { test } from "node:test";
+      test("both proposed changes are present", () => {
+        assert.equal(readFileSync("README.md", "utf8"), "hello world");
+        assert.equal(readFileSync("guide.md", "utf8"), "new guide");
+        assert.equal(process.env.HOME, undefined);
+        assert.throws(() => writeFileSync("forbidden", "1"));
+      });
+    `);
+    git("add", "guide.md", testFile);
+  }
   git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "test");
   bind(process.env.CODEX_THREAD_ID);
   writeFileSync(lock, String(process.pid));
-  save("worker-listener", { session: options.session, pid: process.pid, labels: 1, interactive: 1 });
+  save("worker-listener", { session: options.session, pid: process.pid, labels: 1, interactive: 1, edits: 1 });
   function fake(name, text) {
     writeFileSync(join(bin, name), "#!/usr/bin/env node\n" + text, { mode: 0o700 });
   }
@@ -153,9 +171,19 @@ test("unsupported dst fails before opening a tab or running a task", (t) => {
 });
 
 const report = { result: "已核对", tests: "读取仓库说明", passed: true };
+const proposal = {
+  result: "更新两份文档", passed: true,
+  edits: [
+    { path: "README.md", before: "hello", after: "hello world" },
+    { path: "guide.md", before: "guide", after: "new guide" },
+  ],
+};
+const editPaths = proposal.edits.map((edit) => edit.path);
+const testFile = "test/docs.test.mjs";
+const editRequest = { ...options, "read-only": false, edit: editPaths, "test-file": testFile };
 const lines = (rows) => rows.map((r) => JSON.stringify(r) + "\n").join("");
 
-function records(task, id, prompt, refresh = false) {
+function records(task, id, prompt, refresh = false, paths = ["README.md"], final = report) {
   const input = { id: randomUUID(), role: "user", source: { kind: "user" },
     content: [{ type: "text", text: prompt }] };
   const time = Date.now();
@@ -171,18 +199,20 @@ function records(task, id, prompt, refresh = false) {
   const append = { surfaceOp: "append" };
   const config = { provider, model: task.model, reasoningEffort: task.effort };
   const pos = { turn: 1, step: 1 };
-  const answer = (block, kind) => add("assistant/message", {
-    ...pos, message: { role: "assistant", source: { kind: "model", provider, model: task.model },
-      content: [block] },
+  const chunks = (block, index) => [
+    { type: "chunk", time, chunk: { type: "block-start", index, blockType: block.type } },
+    ...(block.type === "tool-call" ? [
+      { type: "tool-call-chunks", index, time0: time, dt: [], id: block.id, name: block.name, args: [""] },
+      { type: "tool-call-chunks", index, time0: time, dt: [], id: block.id, args: [block.arguments] },
+    ] : [
+      { type: "text-chunks", index, time0: time, dt: [0], texts: [block.text.slice(0, 4), block.text.slice(4)] },
+    ]),
+    { type: "chunk", time, chunk: { type: "block-end", index, block: { ...block } } },
+  ];
+  const answer = (content, kind) => add("assistant/message", {
+    ...pos, message: { role: "assistant", source: { kind: "model", provider, model: task.model }, content },
     stream: [
-      { type: "chunk", time, chunk: { type: "block-start", index: 0, blockType: block.type } },
-      ...(block.type === "tool-call" ? [
-        { type: "tool-call-chunks", index: 0, time0: time, dt: [], id: block.id, name: block.name, args: [""] },
-        { type: "tool-call-chunks", index: 0, time0: time, dt: [], id: block.id, args: [block.arguments] },
-      ] : [
-        { type: "text-chunks", index: 0, time0: time, dt: [0], texts: [block.text.slice(0, 4), block.text.slice(4)] },
-      ]),
-      { type: "chunk", time, chunk: { type: "block-end", index: 0, block: { ...block } } },
+      ...content.flatMap(chunks),
       { type: "chunk", time, chunk: { type: "finish", reason: { kind } } },
     ],
   }, append);
@@ -205,23 +235,59 @@ function records(task, id, prompt, refresh = false) {
   add("request/header", { reason: "initial", header });
   add("request/context", { provider, model: task.model });
   if (refresh) add("session/title", { title: "Synthetic" });
-  const call = { type: "tool-call", name: "read", id: "one", arguments: '{"file_path":"README.md"}' };
-  answer(call, "tool-calls");
-  const seq = add("tool/call", { ...pos, callId: call.id, name: call.name, arguments: call.arguments });
-  add("tool/result", { ...pos, message: { role: "tool", toolCallId: call.id,
-    source: { kind: "tool", callId: call.id }, content: [{ type: "text", text: "hello" }] } },
-  { ...append, sourceEventSeqs: [seq] });
+  for (const group of paths) {
+    const files = Array.isArray(group) ? group : [group];
+    const calls = files.map((path, i) => ({ type: "tool-call", name: "read", id: pos.step + "-" + i,
+      arguments: JSON.stringify({ file_path: path }) }));
+    answer(calls, "tool-calls");
+    const seqs = calls.map((call) => add("tool/call", {
+      ...pos, callId: call.id, name: call.name, arguments: call.arguments,
+    }));
+    for (const [i, call] of calls.entries()) {
+      const text = proposal.edits.find((edit) => edit.path === files[i])?.before ?? "other";
+      add("tool/result", { ...pos, message: { role: "tool", toolCallId: call.id, isError: false,
+        source: { kind: "tool", callId: call.id }, content: [{ type: "text", text }] } },
+      { ...append, sourceEventSeqs: [seqs[i]] });
+    }
+    add("step/end", { ...pos });
+    pos.step++;
+    add("step/start", { ...pos });
+    if (refresh && pos.step === 2) add("request/header", {
+      reason: "change", header: { ...structuredClone(header), adapterDefaults: { maxTokens: true } },
+    });
+  }
+  answer([{ type: "text", text: JSON.stringify(final) }], "stop");
   add("step/end", { ...pos });
-  pos.step++;
-  add("step/start", pos);
-  if (refresh) add("request/header", {
-    reason: "change", header: { ...structuredClone(header), adapterDefaults: { maxTokens: true } },
-  });
-  answer({ type: "text", text: JSON.stringify(report) }, "stop");
-  add("step/end", pos);
   add("turn/end", { turn: 1, reason: { kind: "completed" } });
   return events;
 }
+
+test("dst proposals require a successful read of every exact target in this turn", () => {
+  const prompt = "propose edits";
+  const task = { ...options, edits: editPaths, testFile, started: Date.now(),
+    workspace: { path: "/tmp/fake" }, promptHash: hash(prompt) };
+  const id = randomUUID();
+  const events = (paths) => records(task, id, prompt, true, paths, proposal);
+  const originals = new Map(proposal.edits.map(({ path, before }) => [path, before]));
+  const parse = (rows) => dstTurn(task, id, lines(rows), originals);
+  const rows = events(editPaths.toReversed());
+  assert.deepEqual(JSON.parse(parse(rows)), proposal);
+  const parallel = events([editPaths]);
+  assert.deepEqual(JSON.parse(parse(parallel)), proposal);
+  const [first, second] = parallel.filter((event) => event.type === "tool/result");
+  second.sourceEventSeqs = first.sourceEventSeqs;
+  assert.throws(() => parse(parallel), { failure: { stage: "tool", code: "tool-mismatch" } });
+  assert.equal(parse(rows.slice(0, 14)), undefined);
+  for (const paths of [[], ["README.md"], ["guide.md", "guide.md"], ["README.md", testFile],
+    ["README.md", "Guide.md"]]) {
+    assert.throws(() => parse(events(paths)), { failure: { stage: "tool", code: "tool-incomplete" } });
+  }
+  const failed = events(editPaths);
+  failed.findLast((event) => event.type === "tool/result").data.message.isError = true;
+  assert.throws(() => parse(failed), { failure: { stage: "tool", code: "tool-failed" } });
+  const extra = { ...rows[10], seq: rows.length - 1 };
+  assert.throws(() => parse([...rows, extra]), { failure: { stage: "receipt", code: "turn-changed" } });
+});
 
 test("v4 receipt binds the raw inbox, admitted request, tool call results and final model stream", () => {
   const prompt = "one task";
@@ -353,19 +419,20 @@ function install(f) {
   `);
 }
 
+function cliEnv() {
+  const { PATH, HOME, CODEX_HOME, CODEX_THREAD_ID } = process.env;
+  return { PATH, HOME, CODEX_HOME, CODEX_THREAD_ID };
+}
+
 nativeTest("CLI pins the default route and rejects an unknown TUI version before opening Rex", (t) => {
   const f = project(t);
   install(f);
   const file = join(f.home, "@deepseek-harness-tui/dsh-tui/package.json");
   writeFileSync(file, JSON.stringify({ ...json(file), version: "0.22.3" }));
-  const env = {
-    PATH: process.env.PATH, HOME: f.home, CODEX_THREAD_ID: process.env.CODEX_THREAD_ID,
-    CODEX_HOME: read("coordinator.json").codexHome,
-  };
   assert.throws(() => execFileSync(process.execPath, [
     cli, "worker", "dispatch", "audit", "--session", options.session, "--brief", options.brief,
     "--interactive", "--agent", "dst", "--read-only",
-  ], { env, stdio: "pipe" }), /blocked at window/);
+  ], { env: cliEnv(), stdio: "pipe" }), /blocked at window/);
   const task = read("audit.worker");
   assert.equal(task.interactive, true);
   assert.equal(task.model, "deepseek-flash");
@@ -550,11 +617,15 @@ test("the preset only inherits the guard's read tool and limits it to this check
     await assert.rejects(reader.execute({ file_path }));
 });
 
-function live(t) {
-  const f = project(t);
+function live(t, request = options, paths) {
+  const f = project(t, !!request.edit);
   install(f);
-  const { task } = reserve("audit", options);
-  launch(task, options);
+  const { task } = reserve("audit", request);
+  launch(task, request);
+  return turn(f, task, paths);
+}
+
+function turn(f, task, paths = task.edits) {
   const prompt = json(join(f.home, "window")).at(-1);
   const id = randomUUID();
   const root = join(f.home, ".workmux-callback", "dst-" + task.attempt);
@@ -563,7 +634,7 @@ function live(t) {
   const dir = join(projectDir, id);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const file = join(dir, "session.v4.jsonl");
-  const events = records(task, id, prompt, true);
+  const events = records(task, id, prompt, true, paths, task.edits ? proposal : report);
   const session = { id, header: events[0], snapshotEvents: () => events.slice(1, 14) };
   let guard, stream, definition;
   const controls = {
@@ -612,6 +683,242 @@ function live(t) {
   return { task, view, file, events, observe, write, update, projectDir, root };
 }
 
+nativeTest("dst CLI dispatch and watcher leave a verified proposal pending explicit application", async (t) => {
+  const f = project(t, true);
+  install(f);
+  const listener = read("worker-listener");
+  save("worker-listener", { ...listener, edits: undefined });
+  assert.throws(() => reserve("audit", editRequest), /interactive support/);
+  save("worker-listener", listener);
+  const child = spawn(process.execPath, [
+    cli, "worker", "dispatch", "audit", "--session", options.session, "--brief", options.brief,
+    "--interactive", "--agent", "dst", ...editPaths.flatMap((file) => ["--edit", file]),
+    "--test-file", testFile,
+  ], { env: cliEnv() });
+  let output = "", diagnostic = "";
+  child.stdout.on("data", (chunk) => (output += chunk));
+  child.stderr.on("data", (chunk) => (diagnostic += chunk));
+  const exit = once(child, "close");
+  for (let i = 0; i < 400 && child.exitCode === null && !read("audit.worker")?.pane; i++) await delay(50);
+  const task = read("audit.worker");
+  assert.ok(task?.pane, diagnostic);
+  assert.equal(task.label, "audit · 开发 · dst");
+  assert.equal(task.sandbox, "read-only");
+  assert.deepEqual(task.edits, editPaths);
+  assert.equal(task.testFile, testFile);
+  const prompt = json(join(f.home, "window")).at(-1);
+  assert.ok(prompt.includes(JSON.stringify(editPaths)) && prompt.includes(testFile));
+  const { events, view, file, write, observe } = turn(f, task);
+  view.records[0].state = "done";
+  write(events);
+  const stamp = Math.floor(Date.now() / 1000);
+  utimesSync(file, stamp, stamp);
+  const progress = observe();
+  const [code] = await exit;
+  assert.equal(progress.state, "pending-apply");
+  assert.equal(code, 0, diagnostic);
+  assert.equal(JSON.parse(output).state, "pending-apply");
+  assert.throws(() => reviewWorker("audit", {}));
+  assert.throws(() => verifyWorker("audit", { checks: "只读核对" }));
+  for (const { path, before, after } of proposal.edits) {
+    assert.equal(readFileSync(join(task.workspace.path, path), "utf8"), before);
+    assert.ok(!output.includes(after) && !JSON.stringify(progress).includes(after));
+  }
+  for (const suffix of ["apply", "tested", "decision"]) assert.equal(read("audit." + suffix), undefined);
+  const worker = (action) => execFileSync(process.execPath, [cli, "worker", action, "audit"],
+    { env: cliEnv(), stdio: "pipe" });
+  appendFileSync(file, lines([{ ...events[10], seq: events.length - 1 }]));
+  assert.equal(JSON.parse(worker("status")).state, "blocked");
+  assert.throws(() => worker("apply"));
+  write(events);
+  utimesSync(file, stamp, stamp);
+  assert.equal(JSON.parse(worker("status")).state, "blocked");
+  assert.throws(() => worker("apply"));
+  for (const suffix of ["apply", "tested", "decision"]) assert.equal(read("audit." + suffix), undefined);
+  for (const { path, before } of proposal.edits)
+    assert.equal(readFileSync(join(task.workspace.path, path), "utf8"), before);
+});
+
+nativeTest("dst edit receipts allow a running log to grow but reject a byte-identical replacement", (t) => {
+  const { task, events, file, view, write, observe } = live(t, editRequest);
+  write(events.slice(0, 14));
+  const running = observe();
+  assert.equal(running.state, "running");
+  appendFileSync(file, lines(events.slice(14)));
+  view.records[0].state = "done";
+  assert.equal(observe().state, "pending-apply");
+  writeFileSync(file + ".new", lines(events), { mode: 0o600 });
+  renameSync(file + ".new", file);
+  assert.throws(() => dstReceipt(task, running), { failure: { stage: "receipt", code: "turn-changed" } });
+  assert.equal(summary(task).state, "blocked");
+});
+
+nativeTest("dst CLI aborts before the first replacement when the listener disappears during apply", (t) => {
+  const { task, view, events, write, observe } = live(t, editRequest);
+  view.records[0].state = "done";
+  write(events);
+  assert.equal(observe().state, "pending-apply");
+  const ps = join(process.env.HOME, "bin/ps");
+  appendFileSync(ps, `
+    const fs = require("node:fs");
+    fs.appendFileSync("apply-checks", "x");
+    if (fs.statSync("apply-checks").size === 5)
+      fs.renameSync(".local/workmux-callback/worker-listener", "stopped-listener");
+  `);
+  const result = spawnSync(process.execPath, [cli, "worker", "apply", "audit"],
+    { env: cliEnv(), encoding: "utf8" });
+  assert.equal(result.status, 1);
+  assert.equal(JSON.parse(result.stdout).state, "blocked");
+  assert.equal(readFileSync("apply-checks", "utf8"), "xxxxx");
+  assert.equal(read("worker-listener"), undefined);
+  assert.equal(read("audit.tested").failure.code, "inactive");
+  for (const { path, before } of proposal.edits)
+    assert.equal(readFileSync(join(task.workspace.path, path), "utf8"), before);
+});
+
+nativeTest("dst CLI applies the authorized proposal, runs the fixed test and verifies a temporary commit", (t) => {
+  const { task, events, view, write, observe } = live(t, editRequest);
+  view.records[0].state = "done";
+  write(events);
+  assert.equal(observe().state, "pending-apply");
+  const path = task.workspace.path;
+  const git = (...args) => execFileSync("git", ["-C", path, ...args], { encoding: "utf8", stdio: "pipe" }).trim();
+  const flags = [];
+  if (process.env.NATIVE_SANDBOX !== "1") {
+    // On hosts without nested macOS sandboxing still run the real permission-limited Node test.
+    const shim = join(process.env.HOME, "test-runner.cjs");
+    writeFileSync(shim, `
+      const cp = require("node:child_process");
+      const spawn = cp.spawn;
+      cp.spawn = (program, args, options) => {
+        const node = args.indexOf(process.execPath);
+        if (program !== "/usr/bin/sandbox-exec" || node < 0 || args[node + 1] !== "--permission" ||
+            args.at(-1) !== "${testFile}") throw new Error("Unexpected test launch");
+        return spawn(process.execPath, args.slice(node + 1), options);
+      };
+      require("node:module").syncBuiltinESMExports();
+    `);
+    flags.push("--require", shim);
+  }
+  const run = (action, ...args) => JSON.parse(execFileSync(process.execPath, [
+    ...(action === "apply" ? flags : []), cli, "worker", action, "audit", ...args,
+  ], { env: cliEnv(), stdio: "pipe" }));
+  const applied = run("apply");
+  assert.equal(applied.state, "tested");
+  assert.equal(read("audit.tested").check.exit, 0);
+  assert.equal(read("audit.tested").proof, read("audit.progress").proof);
+  assert.throws(() => run("apply"));
+  assert.equal(observe().state, "pending-review");
+  assert.equal(read("audit.decision"), undefined);
+  for (const edit of proposal.edits) assert.equal(readFileSync(join(path, edit.path), "utf8"), edit.after);
+  assert.throws(() => run("verify", "--checks", "缺少提交"));
+  git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qam", "temporary delivery");
+  const commit = git("rev-parse", "HEAD");
+  assert.equal(run("review", "--commit", commit).state, "pending-review");
+  const verify = () => run("verify", "--commit", commit, "--checks", "独立核对两份文档");
+  // The last process check must not let changed delivery bytes escape the snapshot.
+  const ps = join(process.env.HOME, "bin/ps");
+  const original = readFileSync(ps, "utf8");
+  const target = join(path, "guide.md");
+  for (const [action, checks] of [["review", 2], ["verify", 3]]) {
+    writeFileSync(ps, original + `
+      const fs = require("node:fs");
+      fs.appendFileSync("${action}-checks", "x");
+      if (fs.statSync("${action}-checks").size === ${checks})
+        fs.writeFileSync(${JSON.stringify(target)}, "late save");
+    `);
+    assert.throws(() => action === "review" ? run("review", "--commit", commit) : verify());
+    assert.equal(readFileSync(action + "-checks", "utf8"), "x".repeat(checks));
+    assert.equal(readFileSync(target, "utf8"), "late save");
+    assert.equal(read("audit.decision"), undefined);
+    writeFileSync(target, "new guide");
+  }
+  // A new commit on the primary branch must also invalidate the last process check.
+  const other = git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "commit-tree", task.workspace.sha + "^{tree}", "-p", task.workspace.sha, "-m", "advanced");
+  writeFileSync(ps, original + `
+    const fs = require("node:fs");
+    fs.appendFileSync("last-primary-check", "x");
+    if (fs.statSync("last-primary-check").size === 3)
+      require("node:child_process").execFileSync("git", ["update-ref", "refs/heads/main", "${other}"]);
+  `);
+  assert.throws(verify);
+  assert.equal(git("rev-parse", "refs/heads/main"), other);
+  assert.equal(read("audit.decision"), undefined);
+  git("update-ref", "refs/heads/main", task.workspace.sha, other);
+  writeFileSync(ps, original);
+  const result = verify();
+  assert.equal(result.state, "completed");
+  assert.equal(result.commit, commit);
+  assert.equal(result.resource.reason, "interactive");
+});
+
+nativeTest("dst watcher refuses a proposal that skipped an authorized target", (t) => {
+  const { task, events, view, write, observe } = live(t, editRequest, ["README.md"]);
+  write(events.slice(0, 14));
+  assert.equal(observe().state, "running");
+  view.records[0].state = "done";
+  write(events);
+  const progress = observe();
+  assert.equal(progress.state, "blocked");
+  assert.equal(progress.failure.code, "tool-incomplete");
+  assert.equal(read("audit.apply"), undefined);
+  assert.equal(readFileSync(join(task.workspace.path, "README.md"), "utf8"), "hello");
+});
+
+nativeTest("dst applied proposals keep the original turn, worktree and primary base pinned", (t) => {
+  const { task, view, events, write, update } = live(t, editRequest);
+  view.records[0].state = "done";
+  update();
+  const truncated = structuredClone(events);
+  truncated.findLast((row) => row.type === "tool/result").data.message.content[0].text = "gu";
+  write(truncated);
+  assert.throws(() => dstReceipt(task, {}), { failure: { stage: "tool", code: "tool-mismatch" } });
+  write(events);
+  const receipt = dstReceipt(task, {});
+  assert.throws(() => dstReceipt(task, {}, true));
+  assert.throws(() => dstReceipt(task, { ...receipt, proof: "wrong" }, true));
+  const check = (applied) => dstReceipt(task, receipt, applied);
+  const git = (...args) => execFileSync("git", args, { stdio: "pipe" });
+  const commit = (...args) => git(...args, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "commit", "-qam", "fixture");
+  const root = task.workspace.path;
+  for (const { path, after } of proposal.edits) {
+    writeFileSync(join(root, path), after);
+    assert.throws(() => check());
+    assert.throws(() => check("true"));
+    assert.equal(check(true).proof, receipt.proof);
+  }
+  commit("-C", root);
+  assert.throws(() => check());
+  assert.equal(check(true).proof, receipt.proof);
+  view.records[0].state = "working";
+  update();
+  assert.throws(() => check(true));
+  view.records[0].state = "done";
+  update();
+  const changed = { ...task, testFile: "test/other.test.mjs" };
+  save("audit.worker", changed);
+  assert.throws(() => dstReceipt(changed, receipt, true));
+  save("audit.worker", task);
+  view.rexLabel = "renamed";
+  update();
+  assert.throws(() => check(true));
+  delete view.rexLabel;
+  update();
+  git("-C", root, "branch", "-m", "other");
+  assert.throws(() => check(true));
+  git("-C", root, "branch", "-m", task.workspace.name);
+  assert.equal(check(true).proof, receipt.proof);
+  write([...events, { ...events[10], seq: events.length - 1 }]);
+  assert.throws(() => check(true));
+  write(events);
+  assert.throws(() => check(true));
+  writeFileSync("README.md", "changed primary");
+  commit();
+  assert.throws(() => check(true), { failure: { stage: "worker", code: "workspace-changed" } });
+});
+
 nativeTest("a complete log and a done signal without the pre-request identity cannot prove receipt", (t) => {
   const { root, view, events, write, observe } = live(t);
   rmSync(join(root, "request.json"));
@@ -635,7 +942,9 @@ nativeTest("Rex identity and a complete sole turn are both required through revi
   assert.equal(observe().state, "running");
   record.state = "done";
   write(events);
-  assert.equal(observe().state, "pending-review");
+  const reviewed = observe();
+  assert.equal(reviewed.state, "pending-review");
+  assert.equal(reviewed.proof, hash(lines(events)));
   assert.equal(summary(reserve("audit", options).task).state, "pending-review");
   const verify = () => verifyWorker("audit", { checks: "独立阅读入口文档" });
   const review = () => reviewWorker("audit", {});
@@ -659,6 +968,7 @@ nativeTest("Rex identity and a complete sole turn are both required through revi
   const dirty = join(task.workspace.path, "untracked");
   writeFileSync(dirty, "change");
   assert.throws(review);
+  assert.throws(() => dstReceipt(task, read("audit.progress"), true));
   rmSync(dirty);
   const extra = join(projectDir, randomUUID());
   mkdirSync(extra);

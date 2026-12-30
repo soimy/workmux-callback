@@ -5,6 +5,7 @@ import {
 import { homedir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import { basename, dirname, join } from "node:path";
+import { validateEdits } from "./development.mjs";
 import { digest } from "./local-policy.mjs";
 import { parseEvent } from "./headless.mjs";
 import { sensitive } from "./prompt.mjs";
@@ -12,7 +13,7 @@ import { block, run, scopedAgents, state, uuid } from "./runtime.mjs";
 import { WorkerFailure } from "./worker-failure.mjs";
 import { bindingID, local, read, worker, workerDecision } from "./worker-state.mjs";
 import { rexSession, workerWindow } from "./worker-label.mjs";
-import { checkWorkspace } from "./workspace.mjs";
+import { checkWorkspace, checkWorkspaceLocation } from "./workspace.mjs";
 
 const model = "gemini-4-neon-high";
 const deny = ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"];
@@ -26,7 +27,8 @@ export function agyOptions(o, github) {
     o.edit !== undefined || o["test-file"] !== undefined || o.model !== model ||
     (o.effort !== undefined && o.effort !== "high")
   )
-    throw new Error("Use local --interactive --agent agy --read-only --model " + model + " [--effort high].");
+    throw new Error("Use local --interactive --agent agy --model " + model +
+      " [--effort high] with --read-only or --edit FILE [--edit FILE ...] --test-file test/NAME.test.mjs.");
   return { interactive: true, model, effort: "high" };
 }
 
@@ -95,10 +97,11 @@ function foregroundPID(t) {
   return pid;
 }
 
-function live(t) {
+function live(t, applied, initial = false) {
   requireEvidence(
     t.interactive === true && t.agent === "agy" && t.model === model && t.effort === "high" &&
-    local.test(t.id) && t.sandbox === "read-only" && !t.edit && !t.testFile &&
+    local.test(t.id) && t.sandbox === "read-only" && !t.edit &&
+    (t.edits !== undefined || t.testFile === undefined) &&
     t.workspace.name === "wm-" + t.id && Number.isSafeInteger(t.started) && t.started > 0 &&
     t.session.startsWith("session:") && uuid.test(t.session.slice(8)) &&
     t.window?.startsWith("window:") && uuid.test(t.window.slice(7)) &&
@@ -107,7 +110,9 @@ function live(t) {
   const { path, name, sha } = t.workspace;
   try {
     requireEvidence(run("git", ["rev-parse", "HEAD"]).trim() === sha);
-    checkWorkspace(t, sha);
+    // The caller checks the applied bytes and delivery commit with interactiveSnapshot.
+    if (applied) checkWorkspaceLocation(t);
+    else checkWorkspace(t, sha);
   } catch {
     throw new WorkerFailure("workspace-changed");
   }
@@ -116,17 +121,22 @@ function live(t) {
   const info = JSON.parse(rex("inspect", "-s", t.session, t.pane, "--json"));
   requireEvidence(ids.includes(t.pane) && info.block.window_id === t.window);
 
+  const target = { session: t.session, pane_id: t.pane };
+  const pid = foregroundPID(t);
+  const osc = unique(block(target, "program_status").records.filter((r) => !r.id && r.app === "antigravity"));
+  requireEvidence(osc.owner?.pid === pid);
+  // A directory trust prompt can precede Workmux registration and the first user turn.
+  if (initial && osc.state === "blocked" && osc.kind === "permission") {
+    requireEvidence(workerWindow(t, rexSession(t.session)) === t.window);
+    throw new WorkerFailure("permission-required");
+  }
+
   const snapshot = JSON.parse(run("workmux", ["status", "--json"]));
   const matches = snapshot.agents.filter((a) => a.pane_id === t.pane);
   const a = unique(scopedAgents(snapshot, new Set([t.pane]), process.cwd(), new Set([path]),
     new Set(), ["agy"]));
   requireEvidence(matches.length === 1 && a.agent_kind === "agy" && a.workdir === path &&
-    a.worktree === name && a.branch === name && ["working", "done"].includes(a.status));
-
-  const target = { session: t.session, pane_id: t.pane };
-  const pid = foregroundPID(t);
-  const osc = unique(block(target, "program_status").records.filter((r) => !r.id && r.app === "antigravity"));
-  requireEvidence(osc.owner?.pid === pid && osc.state === a.status);
+    a.worktree === name && a.branch === name && ["working", "done"].includes(a.status) && osc.state === a.status);
 
   const record = join(state, unique(readdirSync(state).filter(
     (f) => f.endsWith("__" + encodeURIComponent(t.pane) + ".json"),
@@ -222,7 +232,7 @@ function readTool(call, cwd) {
   }
 }
 
-function readResult(path, content, requested, time) {
+function readResult(workspace, file, content, requested, time, applied) {
   const result = content.match(/^Created At: (\S+)\nCompleted At: (\S+)\nShowing lines 1-([1-9]\d*) of \3\n([\s\S]*)$/);
   requireEvidence(result, "tool-failed");
   const [, start, end, lines, body] = result;
@@ -232,12 +242,16 @@ function readResult(path, content, requested, time) {
   const completed = Date.parse(end);
   requireEvidence(requested <= created && created <= completed && created <= time &&
     completed <= Date.now() && body.split("\n").length === Number(lines), "tool-mismatch");
-  const source = bounded(path, fileInfo(path), Buffer.byteLength(body) + 1);
+  const path = join(workspace.path, file);
+  const info = fileInfo(path);
+  const source = applied
+    ? run("git", ["cat-file", "blob", workspace.sha + ":" + file])
+    : bounded(path, info, Buffer.byteLength(body) + 1);
   requireEvidence(source.replace(/\n$/, "") === body, "tool-mismatch");
   return completed;
 }
 
-function transcript(t, text, done) {
+function transcript(t, text, done, applied) {
   requireEvidence(text.endsWith("\n"), "record-incomplete");
   const lines = text.slice(0, -1).split("\n");
   requireEvidence(lines.length <= 1024, "event-limit");
@@ -257,6 +271,7 @@ function transcript(t, text, done) {
   const base = ["step_index", "source", "type", "status", "created_at"];
   const counters = ["input_tokens", "cache_read_tokens", "output_tokens"];
   const responses = new Set();
+  const missing = new Set(t.edits);
   const pending = [];
   let completed = 0;
   let requested;
@@ -276,13 +291,16 @@ function transcript(t, text, done) {
     requireEvidence(message === undefined && row.source === "MODEL", "unexpected-event");
     if (row.type === "GENERIC") {
       requireEvidence(pending.length, "tool-mismatch");
-      const path = join(t.workspace.path, pending.shift());
-      completed = Math.max(completed, readResult(path, row.content, requested, time));
+      const file = pending.shift();
+      completed = Math.max(completed, readResult(t.workspace, file, row.content, requested, time, applied));
+      missing.delete(file);
       continue;
     }
     const calls = row.tool_calls;
+    const keys = [...base, "model", ...counters, "response_id", calls ? "tool_calls" : "content"];
+    if (typeof row.thinking === "string" && row.thinking.length > 0) keys.push("thinking");
     requireEvidence(row.type === "PLANNER_RESPONSE" && !pending.length && time >= completed &&
-      exact(row, [...base, "model", ...counters, "response_id", calls ? "tool_calls" : "content"]) &&
+      exact(row, keys) &&
       row.model === t.model && counters.every((k) => Number.isSafeInteger(row[k]) && row[k] >= 0) &&
       typeof row.response_id === "string" && row.response_id.trim() && !responses.has(row.response_id),
       "unexpected-event");
@@ -304,14 +322,19 @@ function transcript(t, text, done) {
   }
   // Wait for the first model-bearing step. A prompt alone cannot confirm the model.
   requireEvidence(rows.length > 1, "missing-start");
-  if (done) requireEvidence(!pending.length && message !== undefined, "missing-completion");
+  if (done) {
+    requireEvidence(!pending.length && message !== undefined, "missing-completion");
+    requireEvidence(!missing.size, "tool-incomplete");
+  }
   return done ? message : undefined;
 }
 
-// Re-read the same PID's original files for review and verify. Only fingerprints,
-// process/session identity and the filtered report may leave this adapter.
-export function agyReceipt(t, accepted) {
-  const { status, sessions, ...owner } = live(t);
+// Re-read the same PID's original files. The caller validates the message before publishing.
+export function agyReceipt(t, accepted, applied = false) {
+  if (t.edits !== undefined) validateEdits(t.edits, t.testFile);
+  requireEvidence(applied === false || (applied === true && accepted && t.edits));
+  const { status, sessions, ...owner } = live(t, applied, !accepted);
+  requireEvidence(!applied || status === "done", "turn-changed");
   requireEvidence(!accepted || owner.pid === accepted.pid);
   const { id, database, log, info } = files(owner.pid, t.started);
   requireEvidence(sessions.every((value) => value === undefined || value === id) &&
@@ -321,6 +344,7 @@ export function agyReceipt(t, accepted) {
   const path = join(root, "brain", id, ".system_generated/logs/transcript_full.jsonl");
   const st = fileInfo(path, t.started);
   const fingerprint = ({ id, log, database, info }) => digest([owner, t.pane, t.window, t.workspace,
+    ...(t.edits ? [t.edits, t.testFile] : []),
     id, log, ...[database, info, st].map((s) => [s.dev, s.ino, s.birthtimeMs])]);
   const identity = fingerprint({ id, log, database, info });
   requireEvidence(!accepted || accepted.identity === identity);
@@ -329,10 +353,10 @@ export function agyReceipt(t, accepted) {
     requireEvidence(Number.isSafeInteger(accepted.length) && accepted.length > 0 &&
       accepted.length <= text.length && accepted.prefix === hash(text.slice(0, accepted.length)),
       "turn-changed");
-  const message = transcript(t, text, status === "done");
+  const message = transcript(t, text, status === "done", applied);
   // File reads and Git queries can span a takeover or a new permission grant.
   if (status === "done") {
-    requireEvidence(isDeepStrictEqual(live(t), { ...owner, status, sessions }));
+    requireEvidence(isDeepStrictEqual(live(t, applied), { ...owner, status, sessions }));
     requireEvidence(fingerprint(files(owner.pid, t.started)) === identity && foregroundPID(t) === owner.pid);
   }
   requireEvidence(workerWindow(t, rexSession(t.session)) === t.window);

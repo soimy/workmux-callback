@@ -1511,7 +1511,7 @@ test("headless rejects missing results, shell calls, wrong identity, unsafe mode
           f.evaluate(
             `import { headless } from "${url}"; await headless("${agent}", "test", ${opts});`,
           ),
-        /Headless turn unconfirmed/,
+        /Worker turn unconfirmed/,
       );
     }
   }
@@ -1813,6 +1813,13 @@ test("development refuses implicit, conflicting, unsafe or linked paths", async 
       /distinct/,
     );
   assert.throws(() => f.dispatch("--headless", "--agent", "dst", "--edit", "foo"), /distinct/);
+  assert.throws(() => f.dispatch("--headless", "--agent", "dst", ...editArgs, "--edit", "foo"), /exactly one/);
+  for (const agent of ["agy", "dst"]) {
+    const mode = ["--interactive", "--agent", agent];
+    assert.throws(() => f.dispatch(...mode, "--read-only", ...editArgs), /development Worker/);
+    assert.throws(() => f.dispatch(...mode, ...editArgs, "--edit", "VALUE.mjs"), /distinct/);
+    assert.throws(() => f.dispatch(...mode, ...editArgs, "--test-file", "test/x.test.mjs"), /Duplicate/);
+  }
   assert.equal(f.lines("adds").length, 0);
   symlinkSync("value.mjs", join(f.cwd, "link.mjs"));
   f.git("add", "link.mjs");

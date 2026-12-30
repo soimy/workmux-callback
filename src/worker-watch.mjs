@@ -80,7 +80,10 @@ function inspect(t, agents, progress) {
     progress.accepted = accepted;
     if (message !== undefined) {
       progress.proof = proof;
-      return completed(nativeReport(message));
+      const report = nativeReport(t, progress, message);
+      if (t.edits && report.checked === undefined)
+        return { state: "pending-apply", stage: "proposal", report };
+      return completed(report);
     }
     if (state === "done") return { stage: "result", failure: failure("missing-completion") };
     return { state: "running", stage: "working" };
@@ -181,7 +184,11 @@ function observeCurrent(t, agents, thread, advisor) {
   }
   const key = t.id + ".progress";
   const p = read(key) ?? { attempt: t.attempt };
-  if (t.attempt !== p.attempt || p.report || (t.interactive && p.failure?.code === "turn-changed")) return;
+  if (t.attempt !== p.attempt || (t.interactive && p.failure?.code === "turn-changed")) return;
+  if (p.report) {
+    if (!t.edits || p.state !== "pending-apply" || read(t.id + ".tested") === undefined) return;
+    delete p.report;
+  }
   let next;
   try {
     next = inspect(t, agents, p);
@@ -197,7 +204,7 @@ function observeCurrent(t, agents, thread, advisor) {
   const stamp = next.stamp ?? true;
   p.notified ??= {};
   const alert =
-    (p.accepted || p.stage === "failed") &&
+    (p.accepted || p.stage === "failed" || p.failure?.code === "permission-required") &&
     p.stage !== "working" &&
     !settling &&
     p.notified[p.stage] !== stamp;
@@ -211,7 +218,8 @@ function observeCurrent(t, agents, thread, advisor) {
   }
   save(key, p);
   if (!alert) return;
-  const label = p.state === "pending-review" ? "本轮结束，待复核" : "需要人工检查";
+  const label = p.state === "pending-review" ? "本轮结束，待复核" :
+    p.state === "pending-apply" ? "提案待人工核对" : "需要人工检查";
   if (advisor) {
     advisor(
       "Worker",

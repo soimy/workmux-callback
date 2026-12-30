@@ -85,10 +85,12 @@ const composerColors = new RegExp(String.raw`^\x1b\[0m(\x1b\[38;2;${rgb}\x1b\[48
 
 function idleRgbComposer(rows, prompt) {
   // Only the observed width and footer combinations are known to be idle.
-  const width = { 5: 141, 6: 80 }[rows.length - prompt];
+  const widths = { 5: [141], 6: [49, 80] }[rows.length - prompt];
   const colors = composerColors.exec(rows[prompt - 1])?.[1];
-  if (!width || !colors) return false;
+  if (!widths || !colors) return false;
   const base = `\x1b[0m${colors}`;
+  const width = rows[prompt - 1].length - base.length - "\x1b[0m".length;
+  if (!widths.includes(width)) return false;
   const edge = `${base}${" ".repeat(width)}\x1b[0m`;
   const middle =
     `\x1b[0m\x1b[1m${colors}›${base} ` +
@@ -98,10 +100,12 @@ function idleRgbComposer(rows, prompt) {
 
 // Only the idle composer renders its placeholder dim. Unknown layouts retain the pane.
 export function idleWorker(agent, pid, verifiedAt) {
-  const record = block(agent, "program_status").records.find((r) => !r.id && r.app === "codex");
+  const primary = block(agent, "program_status").records.filter((r) => !r.id);
+  if (primary.length !== 1 || primary[0].app !== "codex") return false;
+  const [record] = primary;
   const { child, foreground } = block(agent, "process");
   if (
-    record?.state !== "done" ||
+    (record.state !== "done" && !(record.state === "idle" && agent.status === "done")) ||
     record.owner?.pid !== pid ||
     !(Date.parse(record.updated_at) <= verifiedAt) ||
     ![child, foreground].every(

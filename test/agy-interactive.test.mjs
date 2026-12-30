@@ -17,8 +17,17 @@ const model = "gemini-4-neon-high";
 const flags = ["--interactive", "--agent", "agy", "--read-only", "--model", model];
 const deny = ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"];
 const report = { result: "Title matches", tests: "Read guide", passed: true };
+const proposal = {
+  result: "Update headings", passed: true, edits: [
+    { path: "guide.md", before: "Guide", after: "Updated guide" },
+    { path: "notes.md", before: "Notes", after: "Updated notes" },
+  ],
+};
+const testFile = "test/guide.test.mjs";
+const editFlags = [...flags.filter((v) => v !== "--read-only"),
+  ...proposal.edits.flatMap(({ path }) => ["--edit", path]), "--test-file", testFile];
 
-// Preload in CLI children only. No external process other than Git can run.
+// CLI children can launch only Git and the isolated fixture's Node test.
 function replacements() {
   const cp = require("node:child_process");
   const fs = require("node:fs");
@@ -27,6 +36,7 @@ function replacements() {
   const root = process.cwd();
   if (process.env.TERMINAL) Object.defineProperty(process.stdin, "isTTY", { value: true });
   const exec = cp.execFileSync;
+  const spawn = cp.spawn;
   const log = (name, args) => fs.appendFileSync(join(home, name), JSON.stringify(args) + "\n");
   const config = () => JSON.parse(fs.readFileSync(join(home, "fixture")));
   let replaced = false;
@@ -34,6 +44,7 @@ function replacements() {
   cp.execFileSync = (name, args, opts) => {
     if (name === "git") {
       const result = exec(name, args, opts);
+      if (args.includes("cat-file") && args.at(-1) === config().wrongBlob) return "mismatch\n";
       if (replaced === "change" && args.join(" ") === "rev-parse HEAD") {
         const f = config();
         fs.writeFileSync(join(f.path, "new-file"), "changed");
@@ -67,7 +78,7 @@ function replacements() {
       };
       return json({
         context: { backend: "rex", instance: "fixture" }, scope: { repository: root },
-        agents: !f.label ? [] : f.duplicate ? [a, a] : [a],
+        agents: !f.label || f.noAgent ? [] : f.duplicate ? [a, a] : [a],
       });
     }
     if (name === "rex" && args.includes(session)) {
@@ -107,7 +118,14 @@ function replacements() {
     log("queue", args);
     return { status: 0, stderr: "" };
   };
-  cp.spawn = (name, args) => {
+  cp.spawn = (name, args, opts) => {
+    if (name === "/usr/bin/sandbox-exec" && opts.cwd === config().path && args.at(-1) === "test/guide.test.mjs") {
+      const node = args.indexOf(process.execPath);
+      if (node < 0 || args[node + 1] !== "--permission") throw Error("Unexpected test launch");
+      log("tests", { cwd: opts.cwd, args, env: opts.env });
+      if (process.env.NATIVE_SANDBOX) return spawn(name, args, opts);
+      return spawn(process.execPath, args.slice(node + 1), opts);
+    }
     if (name !== "rex" || !args.includes("do")) throw Error("Unexpected spawn");
     const stdout = new (require("node:stream").PassThrough)();
     setInterval(() => stdout.write("event\n"), 100);
@@ -171,7 +189,13 @@ function project(t) {
   git("config", "user.name", "Fixture");
   git("config", "user.email", "fixture@example.invalid");
   writeFileSync(join(cwd, "guide.md"), "Guide\n");
-  git("add", "guide.md");
+  writeFileSync(join(cwd, "notes.md"), "Notes\n");
+  mkdirSync(join(cwd, "test"));
+  writeFileSync(join(cwd, testFile), 'import { readFileSync } from "node:fs";\n' +
+    'import assert from "node:assert/strict";\n' +
+    'assert.equal(readFileSync("guide.md", "utf8"), "Updated guide\\n");\n' +
+    'assert.equal(readFileSync("notes.md", "utf8"), "Updated notes\\n");\n');
+  git("add", "guide.md", "notes.md", testFile);
   git("commit", "-qm", "base");
   run("bind");
   async function start() {
@@ -185,6 +209,7 @@ function project(t) {
     await until(() => state("worker-listener")?.pid === watcher.pid);
     assert.equal(state("worker-listener").labels, 1);
     assert.equal(state("worker-listener").interactive, 1);
+    assert.equal(state("worker-listener").edits, 1);
     return stop;
   }
   return { home, cwd, root, folder, db, log, transcript, config, update, id, env, opts, args,
@@ -194,6 +219,8 @@ function project(t) {
 test("native agy dispatch advertises the exact model and rejects unproved combinations before provisioning", (t) => {
   const f = project(t);
   assert.match(f.run("--help"), /--interactive .*--agent agy .*--model gemini-4-neon-high/);
+  assert.throws(() => f.cmd("dispatch", ...f.args, ...editFlags, "--effort", "low"),
+    /--read-only.*--edit FILE.*--test-file/);
   for (const bad of [
     ["--agent", "agy", "--read-only"], ["--agent", "dst", "--read-only"], [...flags, "--headless"],
     [...flags, "--effort", "low"], flags.slice(0, -2), flags.slice(1), [...flags.slice(0, -1), "auto"],
@@ -202,17 +229,21 @@ test("native agy dispatch advertises the exact model and rejects unproved combin
     flags.filter((v) => v !== "--read-only"), flags.map((v) => v === "agy" ? "dst" : v),
     [...flags, "--edit", "guide.md", "--test-file", "test/guide.test.mjs"],
   ]) assert.throws(() => f.cmd("dispatch", ...f.args, ...bad), /interactive/i);
+  for (const bad of [
+    editFlags.slice(0, -2), [...editFlags, "--edit", "guide.md"], [...editFlags, "--edit", testFile],
+  ]) assert.throws(() => f.cmd("dispatch", ...f.args, ...bad), /edit/i);
   assert.throws(() => f.run("github", "dispatch", randomUUID(), ...f.args, ...flags), /workmux-callback/);
   assert.equal(f.state("audit.worker"), false);
   assert.equal(f.lines("adds").length, 0);
 });
 
-async function dispatch(t, effort = [], automatic = false) {
+async function dispatch(t, { effort = [], automatic = false, edit = false } = {}) {
   const f = project(t);
   if (automatic) f.terminal("enable", "--auto-review", "--auto-cleanup", "--delay", "1");
   const stop = await f.start();
   const { config, env, root, id, lines, state } = f;
-  const child = spawn(process.execPath, [cli, "worker", "dispatch", "audit", ...f.args, ...flags, ...effort], f.opts);
+  const args = edit ? editFlags : flags;
+  const child = spawn(process.execPath, [cli, "worker", "dispatch", "audit", ...f.args, ...args, ...effort], f.opts);
   const exit = once(child, "close");
   let output = "";
   child.stdout.on("data", (data) => (output += data));
@@ -220,7 +251,7 @@ async function dispatch(t, effort = [], automatic = false) {
   assert.equal(lines("launches").length, 1, "expected one native TUI launch");
   const task = state("audit.worker");
   const launch = lines("launches")[0];
-  assert.equal(task.label, "audit · 只读 · agy");
+  assert.equal(task.label, edit ? "audit · 开发 · agy" : "audit · 只读 · agy");
   assert.equal(launch[launch.indexOf(config.session) + 1], task.label);
   const agents = join(env.XDG_STATE_HOME, "workmux/agents");
   for (const dir of [agents, join(root, "conversations"), join(root, "log"), f.folder])
@@ -251,16 +282,19 @@ async function dispatch(t, effort = [], automatic = false) {
   const step = (step_index, type, patch) => ({
     step_index, created_at, type, status: "DONE", source: "MODEL", ...patch,
   });
+  const reads = edit ? proposal.edits : proposal.edits.slice(0, 1);
   const rows = [
     step(0, "USER_INPUT", { source: "USER_EXPLICIT",
       content: "<USER_REQUEST>\n" + launch.at(-1) + "\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nPRIVATE\n</ADDITIONAL_METADATA>" }),
-    step(1, "PLANNER_RESPONSE", { ...counters, response_id: "fixture-planner", tool_calls: [
-      { name: "read_file", args: { Path: join(config.path, "guide.md") } },
-    ] }),
-    step(2, "GENERIC", {
-      content: "Created At: " + localTime + "\nCompleted At: " + localTime + "\nShowing lines 1-1 of 1\nGuide",
+    step(1, "PLANNER_RESPONSE", { ...counters, response_id: "fixture-planner",
+      tool_calls: reads.map(({ path }) => ({ name: "read_file", args: { Path: join(config.path, path) } })),
     }),
-    step(3, "PLANNER_RESPONSE", { ...counters, response_id: "fixture-final", content: JSON.stringify(report) }),
+    ...reads.map(({ before }, i) => step(i + 2, "GENERIC", {
+      content: "Created At: " + localTime + "\nCompleted At: " + localTime + "\nShowing lines 1-1 of 1\n" + before,
+    })),
+    step(2 + reads.length, "PLANNER_RESPONSE", { ...counters, response_id: "fixture-final",
+      content: JSON.stringify(edit ? proposal : report),
+    }),
   ];
   const record = (values) => writeFileSync(f.transcript, values.map((r) => JSON.stringify(r) + "\n").join(""));
   record(rows.slice(0, 3));
@@ -275,7 +309,7 @@ async function dispatch(t, effort = [], automatic = false) {
 }
 
 test("native agy running, pending review, restart, verify and retain the same TUI without screen access", async (t) => {
-  const f = await dispatch(t, ["--effort", "high"], true);
+  const f = await dispatch(t, { effort: ["--effort", "high"], automatic: true });
   const { config, launch, task } = f;
   assert.ok(launch.includes("--focus=false") && launch.includes("--shell=none"));
   assert.equal(launch[launch.indexOf("-c") + 1], config.path);
@@ -329,6 +363,185 @@ function observe(f, reset = true) {
   `], f.opts);
   return f.state("audit.progress");
 }
+
+test("native agy allows optional opaque thinking only on planner responses", async (t) => {
+  const f = await dispatch(t);
+  const [user, planner, tool, final] = f.rows;
+  const thinking = "PRIVATE-PLANNER-FIXTURE";
+  const call = { ...planner, thinking };
+  const answer = { ...final, thinking };
+  for (const rows of [[user, call, tool, final], [user, planner, tool, answer], [user, call, tool, answer]]) {
+    f.record(rows);
+    assert.equal(observe(f).state, "pending-review");
+  }
+  const review = f.cmd("review");
+  assert.deepEqual(review.report, report);
+  const outputs = [f.state("audit.progress"), f.cmd("status"), review, f.lines("queue")];
+  assert.equal(JSON.stringify(outputs).includes(thinking), false);
+  for (const rows of [
+    [{ ...user, thinking }, call, tool, answer],
+    [user, call, { ...tool, thinking }, answer],
+    [user, { ...call, thinking: "" }, tool, answer],
+    [user, { ...call, thinking: [] }, tool, answer],
+    [user, call, tool, { ...answer, thinking: null }],
+    [user, { ...call, extra: true }, tool, answer],
+    [user, call, tool, { ...answer, extra: true }],
+    [user, call, { ...tool, content: "Error" }, answer],
+  ]) {
+    f.record(rows);
+    const result = observe(f);
+    assert.equal(result.state, "blocked");
+    assert.equal(result.accepted, undefined);
+    assert.equal(JSON.stringify(result).includes(thinking), false);
+  }
+  const content = JSON.stringify({ ...report, result: "x".repeat(1447) });
+  f.record([user, call, tool, { ...answer, content }]);
+  assert.equal(observe(f).failure.code, "too-long");
+});
+
+test("native agy needs every declared read before a proposal can await application without writing", async (t) => {
+  const f = await dispatch(t, { edit: true, automatic: true });
+  assert.equal(f.task.sandbox, "read-only");
+  assert.deepEqual(f.task.edits, ["guide.md", "notes.md"]);
+  assert.equal(f.task.testFile, testFile);
+  assert.match(f.launch.at(-1), /^\[Workmux Worker audit \/ [^\]]+\] read-only\n/);
+  const status = f.cmd("status");
+  assert.equal(status.state, "pending-apply");
+  assert.notEqual(status.reviewRequested, true);
+  assert.notEqual(status.report?.passed, true);
+  assert.doesNotMatch(JSON.stringify([status, f.state("audit.progress"), f.lines("queue")]), /Updated guide|Updated notes/);
+  assert.equal(f.git("-C", f.config.path, "status", "--porcelain"), "");
+  assert.equal(f.state("audit.apply"), false);
+  assert.equal(f.state("audit.tested"), false);
+  assert.equal(f.state("audit.decision"), false);
+  assert.throws(() => f.cmd("verify", "--checks", "Skipped approval"));
+  const [user, planner, first, second, final] = f.rows;
+  const [call] = planner.tool_calls;
+  const other = { ...proposal, edits: [proposal.edits[0], { ...proposal.edits[1], path: testFile }] };
+  for (const [rows, code] of [
+    [[user, { ...planner, tool_calls: [call] }, first, { ...final, step_index: 3 }], "tool-incomplete"],
+    [[user, { ...planner, tool_calls: [call, call] }, first, { ...first, step_index: 3 }, final], "tool-incomplete"],
+    [[user, planner, first, { ...second, content: first.content }, final], "tool-mismatch"],
+    [[user, planner, first, second, { ...final, content: JSON.stringify(other) }], "proposal-fields"],
+  ]) {
+    f.record(rows);
+    const blocked = observe(f);
+    assert.equal(blocked.state, "blocked");
+    assert.equal(blocked.failure.code, code);
+  }
+  f.record(f.rows);
+  assert.equal(observe(f).state, "pending-apply");
+  await f.start();
+  assert.equal(f.terminal("keep", "audit").resource.reason, "takeover");
+  assert.throws(() => f.cmd("apply"));
+  assert.equal(f.state("audit.apply"), false);
+  assert.equal(f.state("audit.decision"), false);
+  assert.equal(f.git("-C", f.config.path, "status", "--porcelain"), "");
+});
+
+test("native agy applies the approved files once, tests and verifies the same delivery", async (t) => {
+  const f = await dispatch(t, { edit: true, automatic: true });
+  if (process.env.NATIVE_SANDBOX === "1") f.env.NATIVE_SANDBOX = "1";
+  await f.start();
+  assert.equal(f.cmd("status").state, "pending-apply");
+  assert.equal(f.cmd("apply").state, "tested");
+  await until(() => f.state("audit.progress")?.state === "pending-review" &&
+    f.state("audit.progress")?.delivery === "queued");
+  assert.throws(() => f.cmd("apply"));
+  const tests = f.lines("tests");
+  assert.equal(tests.length, 1);
+  assert.equal(tests[0].cwd, f.config.path);
+  assert.deepEqual(tests[0].env, {});
+  assert.equal(tests[0].args.at(-1), testFile);
+  assert.equal(f.state("audit.tested").check.exit, 0);
+  for (const { path, before, after } of proposal.edits) {
+    assert.equal(readFileSync(join(f.config.path, path), "utf8"), after + "\n");
+    assert.equal(readFileSync(join(f.cwd, path), "utf8"), before + "\n");
+  }
+  const index = f.git("-C", f.config.path, "rev-parse", "--git-path", "index").trim();
+  const before = statSync(index).ctimeMs;
+  utimesSync(join(f.config.path, testFile), new Date(0), new Date(0));
+  const review = f.cmd("review", "--request", f.task.attempt);
+  assert.equal(statSync(index).ctimeMs, before, "read-only review must not refresh the Git index");
+  assert.equal(review.report.checked, true);
+  assert.equal(review.report.result, proposal.result);
+  assert.equal(review.dirty, true);
+  assert.equal(f.lines("queue").length, 2);
+  assert.throws(() => f.cmd("verify", "--checks", "Checked both headings"));
+  f.git("-C", f.config.path, "commit", "-qam", "synthetic delivery");
+  const commit = f.git("-C", f.config.path, "rev-parse", "HEAD").trim();
+  assert.equal(f.cmd("review", "--commit", commit).dirty, false);
+  assert.equal(f.cmd("verify", "--commit", commit, "--checks", "Checked both headings").state, "completed");
+  assert.equal(f.cmd("status").resource.reason, "interactive");
+  assert.deepEqual(f.lines("unexpected"), []);
+});
+
+test("native agy replays the original read evidence against the dispatch commit only after application", async (t) => {
+  const f = await dispatch(t, { edit: true });
+  const adapter = pathToFileURL(resolve(import.meta.dirname, "../src/agy-interactive.mjs")).href;
+  const state = pathToFileURL(resolve(import.meta.dirname, "../src/worker-state.mjs")).href;
+  const replay = (applied, accepted = true) => execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import { agyReceipt } from "${adapter}";
+    import { worker, read } from "${state}";
+    const p = read("audit.progress");
+    const turn = agyReceipt(worker("audit"), ${accepted} && p.accepted, ${applied});
+    process.stdout.write(turn.proof);
+  `], f.opts);
+  const proof = replay(false);
+  for (const { path, after } of proposal.edits)
+    writeFileSync(join(f.config.path, path), after + "\n");
+  assert.throws(() => replay(false));
+  assert.throws(() => replay(1));
+  assert.throws(() => replay(true, false));
+  assert.equal(replay(true), proof);
+  f.update({ wrongBlob: f.task.workspace.sha + ":notes.md" });
+  assert.throws(() => replay(true));
+  f.update({ wrongBlob: null });
+  f.git("-C", f.config.path, "commit", "-qam", "synthetic delivery");
+  assert.equal(replay(true), proof);
+  assert.throws(() => replay(false));
+  f.update({ latePid: "rename" });
+  assert.throws(() => replay(true));
+  f.update({ latePid: false });
+  f.git("-C", f.config.path, "branch", "-m", "unrelated");
+  assert.throws(() => replay(true));
+  f.git("-C", f.config.path, "branch", "-m", f.task.workspace.name);
+  assert.equal(replay(true), proof);
+  f.git("commit", "--allow-empty", "-qm", "advance primary checkout");
+  assert.throws(() => replay(true));
+});
+
+test("native agy diagnoses an owned permission prompt before registration without accepting or sending keys", async (t) => {
+  const f = await dispatch(t);
+  const osc = { state: "blocked", kind: "permission", message: "PRIVATE" };
+  f.update({ status: "working" });
+  f.record(f.rows.slice(0, 3));
+  assert.equal(observe(f).state, "running");
+  const lookups = f.lines("lookups").length;
+  rmSync(f.registration);
+  rmSync(f.transcript);
+  f.update({ noAgent: true, osc });
+  const later = observe(f, false);
+  assert.equal(later.state, "blocked");
+  assert.notEqual(later.failure.code, "permission-required");
+  const pending = observe(f);
+  assert.equal(pending.state, "blocked");
+  assert.equal(pending.failure.code, "permission-required");
+  assert.equal(pending.accepted, undefined);
+  assert.doesNotMatch(JSON.stringify(pending), /PRIVATE/);
+  for (const patch of [
+    { osc: { ...osc, owner: { pid: 44 } } }, { osc: { ...osc, kind: "auth" } },
+    { osc: { ...osc, kind: "question" } }, { osc: { ...osc, state: "working" } },
+    { foreground: { cwd: f.cwd } }, { rexLabel: "renamed" },
+  ]) {
+    f.update({ osc, foreground: {}, rexLabel: f.task.label, ...patch });
+    const result = observe(f);
+    assert.notEqual(result.failure.code, "permission-required");
+    assert.equal(result.accepted, undefined);
+  }
+  assert.equal(f.lines("lookups").length, lookups);
+  assert.deepEqual(f.lines("unexpected"), []);
+});
 
 test("native agy requires an unambiguous live process, fresh session and exact effective policy before acceptance", async (t) => {
   const f = await dispatch(t);

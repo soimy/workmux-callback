@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import childProcess, { execFileSync } from "node:child_process";
 import {
   chmodSync, cpSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
-  rmSync, symlinkSync, writeFileSync,
+  rmSync, symlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -29,6 +29,7 @@ function project(t, count = 2) {
   const env = process.env;
   const spawn = childProcess.spawn;
   const launches = [];
+  const started = Promise.withResolvers();
   const controller = new AbortController();
   t.after(() => {
     process.chdir(cwd);
@@ -75,12 +76,13 @@ function project(t, count = 2) {
     developInteractive(task, changes, active, controller.signal);
   t.mock.method(childProcess, "spawn", (name, args, options) => {
     launches.push({ name, args, options });
+    started.resolve();
     if (name !== "/usr/bin/sandbox-exec") throw new Error("Unexpected executable");
     if (env.NATIVE_SANDBOX) return spawn(name, args, options);
     return spawn(process.execPath, args.slice(args.indexOf(process.execPath) + 1), options);
   });
   syncBuiltinESMExports();
-  return { task, proposal, controller, launches, worker, file, read, write, develop };
+  return { task, proposal, controller, launches, worker, file, read, write, develop, started: started.promise };
 }
 
 // Simulate a save or takeover while a slow Git command has the executor blocked.
@@ -110,6 +112,38 @@ test("interactive scope requires one to four distinct explicit files and a separ
   ]) assert.throws(() => validateEdits(invalid, testFile));
   for (const invalid of [undefined, "x.test.mjs", "test/../x.test.mjs", "test/x.test.ts"])
     assert.throws(() => validateEdits(paths, invalid));
+});
+
+test("final delivery guards catch an edit while live evidence is being rechecked", (t) => {
+  const f = project(t, 1);
+  f.write(paths[0], changed);
+  f.worker("commit", "-qam", "tested");
+  const head = f.worker("rev-parse", "HEAD");
+  assert.throws(() => interactiveSnapshot(f.task, head, () => f.write(paths[0], human)));
+  assert.equal(f.read(paths[0]), human);
+});
+
+test("a metadata-only save does not become an edit or refresh the index", (t) => {
+  const f = project(t, 1);
+  const index = f.worker("rev-parse", "--path-format=absolute", "--git-path", "index");
+  f.write(paths[0], changed);
+  utimesSync(f.file(testFile), 10000, 10000);
+  const before = readFileSync(index);
+  assert.match(interactiveSnapshot(f.task), /^[0-9a-f]{64}$/);
+  assert.deepEqual(readFileSync(index), before);
+});
+
+test("a branch change queued in the last live check prevents a rename", async (t) => {
+  const f = project(t, 1);
+  const { sha, name } = f.task.workspace;
+  const other = f.worker("commit-tree", sha + "^{tree}", "-p", sha, "-m", "same files");
+  let checks = 0;
+  await assert.rejects(f.develop(f.proposal, () => {
+    if (++checks === 4) setImmediate(() => f.worker("update-ref", "refs/heads/" + name, other));
+  }));
+  assert.equal(f.worker("rev-parse", "HEAD"), other);
+  assert.equal(f.read(paths[0]), original);
+  assert.equal(f.launches.length, 0);
 });
 
 test("interactive edits bind the authorized order, exact bytes and fixed test to a clean commit", async (t) => {
@@ -488,6 +522,7 @@ for (const name of [paths[0], paths[1], testFile, "extra"]) {
   test("interactive test invalidates evidence for a concurrent change to " + name, async (t) => {
     const f = project(t);
     const running = f.develop();
+    await Promise.race([f.started, running]);
     assert.equal(f.launches.length, 1);
     f.write(name, human);
     await assert.rejects(running, fails("test-changed"));

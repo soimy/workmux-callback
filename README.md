@@ -55,13 +55,13 @@ workmux-callback worker dispatch draft-docs --agent codex --session "$SID" --tit
 workmux-callback worker status draft-docs
 ```
 
-Rex 标签和回执的 `label` 显示 `R1 快速开始 · 开发 · Codex`。后续操作用 `id`，这里是 `draft-docs`。`worker dispatch` 与 `github dispatch` 都可省略 `--title`，分别使用本地任务名和核实过的 GitHub 编号。只用协调员提炼的非敏感简称。标题不改变工作树、权限和审批。重试保留原名。旧监听器对兼容的任务沿用 `Worker-UUID`，原生 agy、dst 需升级监听器。详见[命名与找回](docs/setup.md#worker-标签与找回)。
+Rex 标签和回执的 `label` 显示 `R1 快速开始 · 开发 · Codex`。后续操作用 `id`，这里是 `draft-docs`。`worker dispatch` 与 `github dispatch` 都可省略 `--title`，分别使用本地任务名和核实过的 GitHub 编号。只用协调员提炼的非敏感简称。标题不改变工作树、权限和审批。重试保留原名。不支持新标签的监听器对兼容任务沿用 `Worker-UUID`。原生 agy、dst 须核对监听器能力。详见[命名与找回](docs/setup.md#worker-标签与找回)。
 
-审核或分析加 `--read-only`。看到 `running` 后即可继续使用主对话。回调中的 `pending-review` 表示等待独立复核。遇到 `blocked` 时保留现场，按原 ID 查看 `stage` 和可用的 `failure.stage`、`failure.code`。`delivery` 表示通知投递情况，`resource` 表示资源是否保留。详见[失败诊断](docs/setup.md#worker-失败诊断)。
+审核或分析加 `--read-only`。看到 `running` 后即可继续使用主对话。`pending-apply` 表示交互修改提案等待协调员处理，`pending-review` 表示交付物等待独立复核。遇到 `blocked` 时保留现场，按原 ID 查看 `stage` 和可用的 `failure.stage`、`failure.code`。`delivery` 表示通知投递情况，`resource` 表示资源是否保留。详见[失败诊断](docs/setup.md#worker-失败诊断)。
 
 GitHub 只读 PR 审核报告可以单独引用本轮派发时核实的完整基线提交号和 PR head。其他长标识仍受过滤，协调员的检查说明也沿用原限制。发布需要另行授权。
 
-协调员用 `worker review draft-docs` 核对本轮证据，独立检查并核对获准的提交后用 `worker verify` 记录完成。派发、收回结果和交接时，按原 ID 核对已完成、已过期或待回收的任务。默认保留现场。只有已验收且归属明确的空闲 Codex 专属窗格符合回收条件。接管前由维护者在本机终端确认 `worker keep TASK` 成功。详见[复核与回收策略](docs/setup.md#复核与回收策略)。
+协调员用 `worker review draft-docs` 核对本轮证据，独立检查并核对获准的提交后用 `worker verify` 记录完成。派发、收回结果和交接时，按原 ID 核对已完成、已过期或待回收的任务。默认保留现场。只有已验收且归属明确的空闲 Codex 专属窗格符合回收条件。Rex 显示 `idle` 时仍须确认 Workmux 已结束且输入框为空。接管前由维护者在本机终端确认 `worker keep TASK` 成功。详见[复核与回收策略](docs/setup.md#复核与回收策略)。
 
 ## 选择 Worker 引擎和执行方式
 
@@ -71,6 +71,7 @@ GitHub 只读 PR 审核报告可以单独引用本轮派发时核实的完整基
 | --- | --- | --- |
 | `--agent codex`（默认，可省略） | 原生交互开发，或加 `--read-only` 做只读分析 | 开发用独立工作树，只读用可信主目录 |
 | `--agent agy` 或 `--agent dst` 加 `--interactive --read-only` | 原生界面中的本地只读审核 | 从已提交的 HEAD 新建独立工作树 |
+| `--agent agy` 或 `--agent dst` 加 `--interactive --edit FILE [--edit FILE ...] --test-file TEST` | 预先授权一至四个文件，每个文件提出一处精确替换 | 独立工作树，由绑定的 Codex 在本地应用和测试 |
 | `--agent agy` 或 `--agent dst` 加 `--headless` | 一次性只读分析，或指定单个修改目标和 Node 测试 | 只读用可信主目录，受限开发用独立工作树 |
 
 Codex 不传执行模式。升级后，旧的 agy、dst 命令必须补选 `--interactive` 或 `--headless`，两者不能混用。要保留原生界面，先核对[模型、版本与登录条件](docs/setup.md#多引擎接入与限制)，再按需选择一条。
@@ -82,7 +83,17 @@ workmux-callback worker dispatch audit-dst --session "$SID" --agent dst --intera
   --model deepseek-flash --effort max --brief '读取 README.md，核对快速开始'
 ```
 
-agy 和 dst 的交互任务须保持原窗格、会话及干净工作树直到验收。接管或追加输入后，原轮次不能继续验收。两者的交互式多文件开发尚未接入 CLI。
+如需[交互式受限修改](docs/setup.md#交互式受限修改)，先确认监听器支持 `edits: 1`。每个已跟踪的普通文件单独传一次 `--edit`，另指定一个测试文件，省略 `--read-only`。
+
+```sh
+workmux-callback worker dispatch fix-limits --session "$SID" --agent dst --interactive \
+  --model deepseek-flash --effort max --edit src/min.mjs --edit src/max.mjs \
+  --test-file test/limits.test.mjs --brief '逐一读取两个文件，修正上下界判断'
+```
+
+原生模型只读，须逐个成功读取目标。核对 `pending-apply` 和本轮授权后，原绑定的 Codex 协调员在本地明确执行一次 `worker apply fix-limits`，由程序复查原文、写入并运行指定沙箱测试。回调不得触发写入。`tested` 仅表示本地测试通过。返回 `blocked`、失败或中断可能留下部分修改，保留现场，不重试。
+
+监听器确认 `pending-review` 后再独立复核差异和测试。经人工授权，由协调员提交并核对交付，再用 `worker verify TASK --commit SHA --checks TEXT` 记录验收。两种交互任务都要保持原窗格和会话，接管或追加输入后原轮次不能继续验收。
 
 明确需要一次性执行时，使用 `--headless --read-only` 或下面的单文件命令。模型只提出一处替换，由本地执行器应用并运行指定测试。后台标签只显示执行状态。
 

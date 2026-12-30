@@ -22,7 +22,7 @@ export function labelBase(t, title, source) {
   const name = source
     ? [source.number, title].filter(Boolean).join(" ")
     : title ?? t.id;
-  const action = source?.action ?? (t.sandbox === "read-only" ? "只读" : "开发");
+  const action = source?.action ?? (t.sandbox === "read-only" && !t.edits ? "只读" : "开发");
   return [name, action, t.agent === "codex" ? "Codex" : t.agent].join(" · ");
 }
 

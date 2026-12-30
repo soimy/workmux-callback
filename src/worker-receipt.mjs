@@ -11,12 +11,14 @@ import {
 import { pathToFileURL } from "node:url";
 import { join } from "node:path";
 import { codexHome } from "./tickets.mjs";
-import { state, uuid } from "./runtime.mjs";
+import { run, state, uuid } from "./runtime.mjs";
+import { primaryMatches } from "./workspace.mjs";
 import { digest } from "./local-policy.mjs";
 import { read } from "./worker-state.mjs";
 import { rexSession, workerWindow } from "./worker-label.mjs";
 import { dstReceipt } from "./dst-interactive.mjs";
 import { parseEvent, validSession } from "./headless.mjs";
+import { interactiveProposal } from "./interactive-proposal.mjs";
 import { agyReceipt } from "./agy-interactive.mjs";
 import { sensitive } from "./prompt.mjs";
 import { reviewCommits, storedReviewCommits } from "./github-store.mjs";
@@ -224,11 +226,34 @@ export function parseReport(message, checked) {
 export function nativeReceipt(t, progress) {
   if (!t.interactive || !t.window || workerWindow(t, rexSession(t.session)) !== t.window)
     throw new WorkerFailure("receipt-mismatch");
-  return t.agent === "agy" ? agyReceipt(t, progress.accepted) : dstReceipt(t, progress);
+  const primary = run("git", ["rev-parse", "--absolute-git-dir"]).trimEnd();
+  const claim = t.edits && read(t.id + ".apply");
+  if (claim !== undefined && (!progress.proof || claim?.attempt !== t.attempt || claim.proof !== progress.proof))
+    throw new WorkerFailure("receipt-mismatch");
+  const turn = t.agent === "agy"
+    ? agyReceipt(t, progress.accepted, !!claim)
+    : dstReceipt(t, progress, !!claim);
+  if (!primaryMatches(primary, t.workspace.sha)) throw new WorkerFailure("workspace-changed");
+  if (progress.proof && turn.proof !== progress.proof) throw new WorkerFailure("turn-changed");
+  return turn;
 }
 
-export function nativeReport(message) {
-  return validateReport(message, undefined, [], true);
+export function nativeReport(t, p, message) {
+  if (!t.edits) return validateReport(message, undefined, [], true);
+  const { result } = interactiveProposal(t, message);
+  const tested = read(t.id + ".tested");
+  if (tested === undefined) return { result, tests: "Pending local application.", passed: false };
+  const claim = read(t.id + ".apply");
+  if (!p.proof || claim?.attempt !== t.attempt || claim.proof !== p.proof ||
+      tested?.attempt !== t.attempt || tested.proof !== p.proof)
+    throw new WorkerFailure("test-unconfirmed");
+  if (tested.failure) return {
+    result, tests: "Local application or test failed.", passed: false, checked: false,
+    failure: safeFailure(tested.failure),
+  };
+  if (tested.check?.exit !== 0 || !/^[a-f0-9]{64}$/.test(tested.check.hash))
+    throw new WorkerFailure("test-unconfirmed");
+  return { result, tests: "node --test " + t.testFile, checked: true, passed: true };
 }
 
 function validateReport(message, checked, commits, exact = false) {
@@ -315,7 +340,7 @@ function matchesEvidence(t, p) {
     if (t.pane !== p.pane || t.window !== p.window) return false;
     const turn = nativeReceipt(t, p);
     if (turn.proof !== p.proof || turn.message === undefined) return false;
-    report = nativeReport(turn.message);
+    report = nativeReport(t, p, turn.message);
   } else if (t.agent && t.agent !== "codex") {
     const r = runnerRecord(t, a);
     if (!r?.id || r.failed || r.failure || !r.report) return false;

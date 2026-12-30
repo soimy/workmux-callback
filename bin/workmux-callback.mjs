@@ -38,6 +38,9 @@ const help = `workmux-callback · Workmux → Rex → Codex / agy / dst
   worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] --interactive --agent dst --read-only
       [--model deepseek-flash|deepseek-v4-pro] [--effort off|low|high|max]
   worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] --headless --agent agy|dst --edit FILE --test-file FILE
+  worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] --interactive --agent agy|dst
+      --edit FILE [--edit FILE ...] --test-file test/NAME.test.mjs [--model MODEL] [--effort LEVEL]
+  worker apply NAME
   worker status|cancel TASK
   worker review NAME [--commit SHA]
   worker verify NAME --checks TEXT [--commit SHA]
@@ -68,7 +71,8 @@ Codex uses queue --resume. agy/dst require explicit, idle IDs and only return ad
 Use --include to monitor additional agents. Auto-choice and GitHub require Codex.
 agy/dst Workers require --read-only or a Codex coordinator and an explicit edit/test pair.
 Only a verified DSH tool result may have a truncated body. agy allows one verified local miss followed by a fresh read.
-Interactive agy is local read-only in a dedicated worktree. High is selected by the Neon High model ID.
+Native TUIs use read tools only. Local edits require explicit paths, a fixed test and worker apply.
+For agy specify --model gemini-4-neon-high. High is selected by the model ID.
 Choose --interactive or --headless explicitly for agy/dst. Never close these TUIs automatically.
 With a headless coordinator pass --thread ID to local worker commands at a maintainer terminal.
 Interactive dst uses a new worktree and isolated dsh-tui (default deepseek-flash, max).
@@ -76,7 +80,7 @@ Worker dispatch requires the bound coordinator and live watch. Reuse the same ta
 TITLE is a local display hint (1–28 Han characters, ASCII letters, digits, spaces, _ or -).
 Omit external text, secrets and GitHub numbers. Retries keep the original label.
 Legacy listeners use Worker-UUID. Use id for all operations, never label.
-Only running or pending-review confirms receipt. Verify separately after independent checks.
+Only running, pending-apply or pending-review confirms receipt. Verify separately after independent checks.
 Worker automation is off by default. Local maintainers can opt in for new attempts.
 Review is read-only. Cleanup waits 60 seconds by default and preserves all worktrees.
 GitHub polling is read-only. Sending alerts requires github route and --deliver.
@@ -168,7 +172,7 @@ async function main() {
       fix: { type: "boolean" },
       "read-only": { type: "boolean" },
       headless: { type: "boolean" },
-      edit: { type: "string" },
+      edit: { type: "string", multiple: true },
       "test-file": { type: "string" },
       commit: { type: "string" },
       "ignore-bots": { type: "boolean" },
@@ -186,6 +190,7 @@ async function main() {
       policy: [],
       keep: [],
       cleanup: [],
+      apply: [],
       review: ["commit", "request"],
       status: [],
       cancel: [],
@@ -203,15 +208,19 @@ async function main() {
     )
       throw new Error(help);
     if (
-      ["agent", "model", "effort", "session", "edit", "test-file", "thread", "brief"].some(
+      ["agent", "model", "effort", "session", "test-file", "thread", "brief"].some(
         (key) => tokens.filter((token) => token.kind === "option" && token.name === key).length > 1,
       )
     )
       throw new Error("Duplicate interactive engine or model option.");
     useRepository(v.repo);
+    if (v.edit && !v.interactive) {
+      if (v.edit.length !== 1) throw new Error("A one-shot Worker supports exactly one --edit.");
+      v.edit = v.edit[0];
+    }
     const { workerCommand } = await import("../src/workers.mjs");
     const result = await workerCommand(action, id, v);
-    if (action === "dispatch" && result.state === "blocked") process.exitCode = 1;
+    if (["dispatch", "apply"].includes(action) && result.state === "blocked") process.exitCode = 1;
     return process.stdout.write(JSON.stringify(result) + "\n");
   }
   if (command === "github") {

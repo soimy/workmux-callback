@@ -6,11 +6,12 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import { validateEdits } from "./development.mjs";
 import { hash, preset, provider, readPath, sameInput, sameRequest } from "./dst-guard.mjs";
 import { parseEvent } from "./headless.mjs";
 import { block, run, uuid } from "./runtime.mjs";
 import { rexSession, workerWindow } from "./worker-label.mjs";
-import { checkWorkspace } from "./workspace.mjs";
+import { checkWorkspace, checkWorkspaceLocation } from "./workspace.mjs";
 import { bindingID, read, worker, workerDecision } from "./worker-state.mjs";
 import { WorkerFailure } from "./worker-failure.mjs";
 
@@ -257,20 +258,35 @@ if (process.argv[1] === entry) {
   }
 }
 
-function privateFile(file, limit = 4096) {
+function fileID(stat) {
+  return [stat.dev, stat.ino, stat.birthtimeNs].join(":");
+}
+
+function fileVersion(stat) {
+  return [fileID(stat), stat.size, stat.ctimeNs, stat.mtimeNs].join(":");
+}
+
+function privateRecord(file, limit) {
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
-    const stat = fstatSync(fd);
-    requireFact(stat.isFile() && stat.nlink === 1 && stat.uid === process.getuid() &&
-      !(stat.mode & 0o077), "unsafe-mode");
-    requireFact(stat.size > 0 && stat.size <= limit, "record-incomplete");
-    const bytes = Buffer.alloc(stat.size);
-    requireFact(readSync(fd, bytes) === bytes.length && fstatSync(fd).size === bytes.length &&
-      lstatSync(file).ino === stat.ino, "record-incomplete");
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const stat = fstatSync(fd, { bigint: true });
+    requireFact(stat.isFile() && stat.nlink === 1n && stat.uid === BigInt(process.getuid()) &&
+      !(stat.mode & 0o077n), "unsafe-mode");
+    requireFact(stat.size > 0n && stat.size <= limit, "record-incomplete");
+    const bytes = Buffer.alloc(Number(stat.size));
+    const version = fileVersion(stat);
+    requireFact(readSync(fd, bytes) === bytes.length &&
+      fileVersion(fstatSync(fd, { bigint: true })) === version &&
+      fileVersion(lstatSync(file, { bigint: true })) === version, "record-incomplete");
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return { text, file, identity: fileID(stat), version };
   } finally {
     closeSync(fd);
   }
+}
+
+function privateFile(file, limit = 4096) {
+  return privateRecord(file, limit).text;
 }
 
 // DSH v4 stores an unprefixed UUID below a bounded, escaped project key.
@@ -312,9 +328,9 @@ function sessionLog(t, home, id) {
   requireFact(isDeepStrictEqual(readdirSync(root), [key]) && isDeepStrictEqual(readdirSync(project), [id]) &&
     readdirSync(dir).every((name) => name === "session.v4.jsonl" || name === "session.lock"),
   "turn-changed");
-  const text = privateFile(join(dir, "session.v4.jsonl"), 4 * 1024 * 1024);
-  requireFact(text.endsWith("\n"), "record-incomplete");
-  return text;
+  const record = privateRecord(join(dir, "session.v4.jsonl"), 4 * 1024 * 1024);
+  requireFact(record.text.endsWith("\n"), "record-incomplete");
+  return record;
 }
 
 function reply(t, data) {
@@ -365,7 +381,7 @@ function reply(t, data) {
 
 // The enqueue and claim precede the admitted user message. Later steps can
 // reuse the first request header, but a changed route or tool set cannot.
-export function dstTurn(t, id, text) {
+export function dstTurn(t, id, text, originals) {
   const [meta, ...events] = text.slice(0, -1).split("\n").map(parseEvent);
   const now = Date.now();
   requireFact(meta.type === "session" && meta.version === 4 && meta.id === id &&
@@ -376,6 +392,7 @@ export function dstTurn(t, id, text) {
   let step = 0, open = false, snapshot = false;
   const pending = new Map();
   const seen = new Set();
+  const unread = new Set(t.edits);
   const permission = new Map([
     ["permission/preset", { preset: "read-only" }],
     ["sandbox/mode", { mode: "read-only" }],
@@ -465,9 +482,9 @@ export function dstTurn(t, id, text) {
         for (const call of answer.calls) {
           requireFact(call.name === "read" && typeof call.id === "string" && call.id &&
             !seen.has(call.id) && typeof call.arguments === "string", "tool-denied");
-          readPath(parseEvent(call.arguments));
+          const path = readPath(parseEvent(call.arguments));
           seen.add(call.id);
-          pending.set(call.id, { call });
+          pending.set(call.id, { call, path });
         }
         break;
       case "tool/call": {
@@ -485,6 +502,9 @@ export function dstTurn(t, id, text) {
           m.source.kind === "tool" && m.source.callId === m.toolCallId, "tool-mismatch");
         requireFact(!m.isError && !data.error && m.content?.length === 1 &&
           m.content[0].type === "text" && typeof m.content[0].text === "string", "tool-failed");
+        if (originals?.has(item.path))
+          requireFact(originals.get(item.path) === m.content[0].text, "tool-mismatch");
+        unread.delete(item.path);
         pending.delete(m.toolCallId);
         break;
       }
@@ -495,6 +515,7 @@ export function dstTurn(t, id, text) {
       case "turn/end":
         requireFact(!open && data.turn === 1 && data.reason.kind === "completed" &&
           answer?.calls.length === 0 && answer.text, "missing-final");
+        requireFact(!unread.size, "tool-incomplete");
         done = true;
         break;
       default:
@@ -505,9 +526,12 @@ export function dstTurn(t, id, text) {
   return done ? answer.text : undefined;
 }
 
-export function dstReceipt(t, progress) {
+export function dstReceipt(t, progress, applied = false) {
+  if (t.edits !== undefined) validateEdits(t.edits, t.testFile);
+  requireFact(applied === false || (applied === true && t.edits && progress.accepted));
   requireFact(t.interactive === true && t.agent === "dst" && t.sandbox === "read-only" &&
-    !t.edit && !t.prReview && t.workspace.name === "wm-" + t.id && uuid.test(t.attempt) &&
+    !t.edit && !t.prReview && (t.edits || t.testFile === undefined) &&
+    t.workspace.name === "wm-" + t.id && uuid.test(t.attempt) &&
     /^window:[a-f0-9-]{36}$/.test(t.window) && /^block:[a-f0-9-]{36}$/.test(t.pane) &&
     /^session:[a-f0-9-]{36}$/.test(t.session) && t.stage === "registration");
   const home = homeFor(t);
@@ -521,28 +545,40 @@ export function dstReceipt(t, progress) {
   const { id, pid, launcher, promptHash } = JSON.parse(privateFile(marker));
   const identity = { id, pid, launcher, promptHash };
   requireFact(typeof identity.id === "string" && uuid.test(identity.id) && identity.promptHash === t.promptHash);
-  // Finish Git checks with worktree status, then recheck the live process and input.
+  // The read tool decodes UTF-8 without the BOM. Compare against dispatch bytes even after edits.
+  const originals = new Map(t.edits?.map((file) => [
+    file, run("git", ["cat-file", "blob", t.workspace.sha + ":" + file]).replace(/^\uFEFF/, ""),
+  ]));
+  // Finish Git checks before rechecking the live process and input.
   requireFact(run("git", ["rev-parse", "HEAD"]).trim() === t.workspace.sha, "workspace-changed");
-  checkWorkspace(t, t.workspace.sha);
+  // The local executor checks exact applied changes and the test file with interactiveSnapshot.
+  if (applied) checkWorkspaceLocation(t);
+  else checkWorkspace(t, t.workspace.sha);
   checkProject(t.workspace.path);
   const { state, ...processes } = location(t, identity);
   requireFact(workerWindow(t, rexSession(t.session)) === t.window);
-  const text = sessionLog(t, home, identity.id);
-  const message = dstTurn(t, identity.id, text);
+  const { text, file, identity: logID, version } = sessionLog(t, home, identity.id);
+  const message = dstTurn(t, identity.id, text, originals);
   const accepted = { ...identity, ...processes, turn: 1, pane: t.pane, window: t.window };
+  if (t.edits) accepted.scope = hash(JSON.stringify([t.workspace, t.edits, t.testFile, logID]));
   if (progress.accepted) {
     const { length, prefix, ...previous } = progress.accepted;
     requireFact(isDeepStrictEqual(previous, accepted) && text.length >= length &&
       hash(text.slice(0, length)) === prefix, "turn-changed");
   }
-  const proof = hash(text);
+  // Running prefixes may grow in place. A proposal also pins the final file version,
+  // so restoring the old bytes and mtime cannot authorize application after another input.
+  const prefix = hash(text);
+  const proof = t.edits ? hash(prefix + ":" + version) : prefix;
+  if (applied) requireFact(state === "done" && message && proof === progress.proof, "turn-changed");
   // A repeated dispatch adds only a transient recheck timestamp to its in-memory reservation.
   const reservation = Object.fromEntries(Object.entries(t).filter(([key, value]) =>
     key !== "recheck" && value !== undefined));
   requireFact(isDeepStrictEqual(worker(t.id), reservation) && bindingID() === t.binding &&
     !read(t.id + ".intent") && !workerDecision(t), "inactive");
+  requireFact(fileVersion(lstatSync(file, { bigint: true })) === version, "turn-changed");
   return {
-    accepted: { ...accepted, length: text.length, prefix: proof }, proof, state,
+    accepted: { ...accepted, length: text.length, prefix }, proof, state,
     message: state === "done" ? message : undefined,
   };
 }

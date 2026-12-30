@@ -8,7 +8,7 @@ for (const [stage, codes] of Object.entries({
   report: ["invalid-json", "invalid-fields", "too-long", "sensitive-content", "reported-failure"],
   command: ["command-failed", "command-directory", "command-incomplete"],
   engine: ["engine-launch", "engine-exit", "engine-input", "engine-aborted"],
-  init: ["invalid-init", "wrong-directory", "wrong-session", "unsafe-mode", "missing-init"],
+  init: ["invalid-init", "wrong-directory", "wrong-session", "unsafe-mode", "missing-init", "permission-required"],
   tool: ["tool-denied", "tool-failed", "tool-mismatch", "tool-incomplete"],
   protocol: [
     "event-invalid", "event-truncated", "event-error", "event-limit", "unexpected-event",
@@ -38,7 +38,7 @@ export function safeFailure(value) {
 
 export class WorkerFailure extends Error {
   constructor(code) {
-    super("Headless turn unconfirmed. Inspect locally before retrying.");
+    super("Worker turn unconfirmed. Inspect the original task locally. Do not retry automatically.");
     this.failure = failure(code);
   }
 }
