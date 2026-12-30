@@ -4,8 +4,12 @@
 
 ## 当前接手点
 
+- [PR-A #7](https://github.com/soimy/workmux-callback/pull/7) 位于 `.worktrees/development-workers` 的 `feat/development-workers`，目标为 [#4](https://github.com/soimy/workmux-callback/pull/4) 的 `feat/multi-agent`。初版 `745150e` 已同步 #4 的 `7993ce6`，包含主干 `71f9223`。独立子代理双向核对了两个分支的补丁，本轮审核通过。合并后 `node --test` 99 项全部通过。隔离 Rex 与真实 Workmux 两条开发任务均再次验收通过。
+- 可用 `gh pr view feat/development-workers` 核对当前 PR 和基线。优先处理 #4，合并后核对 #7 的目标和差异，避免重复引入 #4。保留并行变更。下一项是获准环境的真实模型验收，之后再推进 PR-B。
+
+## #4 首轮记录
+
 - PR #4 位于 `feat/multi-agent`，原始实现 `d54251f` 已整合主干 `577b1bf`。2026-12-30 独立子代理审核通过，`node --test` 83 项通过。两种 Worker 均补测篡改回执时拒绝复核与验收，自动和手动回收均保留一次性进程的窗格（`headless-runner`），避免关闭被复用的窗格。
-- PR-A 位于 `.worktrees/development-workers` 的 `feat/development-workers`，基于 #4 的 `cd2b757`，目标分支为 `feat/multi-agent`。可用 `gh pr view feat/development-workers` 核对当前 PR、提交和基线。先处理 #4 的主干差异，合并后再检查 PR-A 的目标和差异。保留主工作树的并行变更，禁止直接覆盖。
 - 原始 #4 有 70 项离线测试，隔离 Rex 与合成进程已覆盖接收、待复核、确认、焦点及去重。真实 DSH 验证过配置与错误会话拒绝，真实 agy 验证过认证失败。尚无登录模型、活动 TUI 并发或真实通知验收。
 - 交互 dst 使用 dsh-tui 的 OSC 7501。后台 dst 直接走 DSH headless，因 dst 0.22.2 的自动化命令不接受 DSH 0.4.0-rc.2。agy 使用 stream-json。保持固定参数数组和标准输入，严禁执行模型返回的命令或从 `completed` 推断 shell 成功。
 
@@ -24,3 +28,7 @@
 - `src/headless-worker.mjs` 校验独立 Rex 进程，`src/headless.mjs` 读取引擎事件，`src/worker-receipt.mjs` 复核证据。重点检查绑定、轮次、目录、窗格、进程及报告是否一致。
 - `src/development.mjs` 负责路径、原文、沙箱测试和内容摘要。检查真实退出码与 `.runner` 记录、`.progress` 摘要及独立核验的提交是否一致。不要根据模型自报完成验收。受阻时先查 `worker status`、工作树和进程，勿重发同一任务或直接清理。
 - 使用 `git worktree list`、`git status -sb`、`git log -1 --oneline` 核对当前分支。测试只指向临时 HOME 与临时 Git 仓库，Rex 使用独立服务及明确会话与窗格。不要读取真实票据或改动全局 hooks。
+
+## 最新主干兼容
+
+2026-12-30，#4 已继续整合主干 `71f9223`，上面的 `577b1bf` 是前一轮记录。PR-A 已在 [#7](https://github.com/soimy/workmux-callback/pull/7) 单独开发。独立子代理审核通过，`node --test` 89 项全部通过。新回归覆盖 dst 进程归属变化、9999 毫秒不提醒和 10000 毫秒复核后提醒，保持不抓取窗格内容、不发键。若再合并监听器改动，保留 `snapshotAt`、`refreshDue`、引擎及目录身份复核和 Codex 专属读屏条件。
