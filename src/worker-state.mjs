@@ -9,11 +9,13 @@ export const local = /^[a-z][a-z0-9-]{0,27}$/;
 const file = (key) => join(inbox, key);
 export function read(key) {
   let stat = lstatSync(file(key), { throwIfNoEntry: false });
-  // An exclusive publisher briefly links a private staging file to the final name.
-  if (key.endsWith(".worker") && stat?.nlink === 2) {
+  // A concurrent rename can leave lstat looking at the unlinked old inode.
+  // Only .worker reservations also wait for the publisher to drop its staging link.
+  const transient = () => stat?.nlink === 0 || (stat?.nlink === 2 && key.endsWith(".worker"));
+  if (transient()) {
     const pause = new Int32Array(new SharedArrayBuffer(4));
     const until = performance.now() + 2000;
-    while (stat?.nlink === 2 && performance.now() < until) {
+    while (transient() && performance.now() < until) {
       Atomics.wait(pause, 0, 0, 10);
       stat = lstatSync(file(key), { throwIfNoEntry: false });
     }
