@@ -33,6 +33,7 @@ const help = `workmux-callback · Workmux → Rex → Codex / agy / dst
   collect BATCH
   advise TICKET 'ADVICE' [--choose N]
   worker dispatch NAME --session NAME|ID --brief TEXT [--agent codex|agy|dst] [--read-only]
+  worker dispatch NAME --session NAME|ID --brief TEXT --interactive --agent agy --read-only --model gemini-4-neon-high [--effort high]
   worker dispatch NAME --session NAME|ID --brief TEXT --agent agy|dst --edit FILE --test-file FILE
   worker status|cancel TASK
   worker review NAME [--commit SHA]
@@ -63,6 +64,8 @@ start/watch always use the saved coordinator. --thread only checks the binding.
 Codex uses queue --resume. agy/dst require explicit, idle IDs and only return advice.
 Use --include to monitor additional agents. Auto-choice and GitHub require Codex.
 agy/dst Workers require --read-only or a Codex coordinator and an explicit edit/test pair.
+Interactive agy is local read-only in a dedicated worktree. High is selected by the Neon High model ID.
+Without --interactive, agy/dst still use one-shot runners. Never close the agy TUI automatically.
 With a headless coordinator pass --thread ID to local worker commands at a maintainer terminal.
 Worker dispatch requires the bound coordinator and live watch. Reuse the same task ID to inspect.
 Only running or pending-review confirms receipt. Verify separately after independent checks.
@@ -116,14 +119,19 @@ async function start(session, thread, autoChoose, include, engine) {
 async function main() {
   const {
     values: v,
+    tokens,
     positionals: [command, ...args],
   } = parseArgs({
     allowPositionals: true,
+    tokens: true,
     options: {
       repo: { type: "string" },
       session: { type: "string" },
       thread: { type: "string" },
       agent: { type: "string" },
+      interactive: { type: "boolean" },
+      model: { type: "string" },
+      effort: { type: "string" },
       include: { type: "string" },
       "dry-run": { type: "boolean" },
       "auto-choose": { type: "boolean" },
@@ -159,7 +167,9 @@ async function main() {
   if (command === "worker") {
     const [action, id] = args;
     const allowed = {
-      dispatch: ["session", "brief", "read-only", "agent", "edit", "test-file"],
+      dispatch: [
+        "session", "brief", "read-only", "agent", "edit", "test-file", "interactive", "model", "effort",
+      ],
       enable: ["auto-review", "auto-cleanup", "delay"],
       disable: [],
       policy: [],
@@ -181,6 +191,12 @@ async function main() {
       )
     )
       throw new Error(help);
+    if (
+      v.interactive && ["agent", "model", "effort"].some(
+        (key) => tokens.filter((token) => token.kind === "option" && token.name === key).length > 1,
+      )
+    )
+      throw new Error("Duplicate interactive engine or model option.");
     useRepository(v.repo);
     const { workerCommand } = await import("../src/workers.mjs");
     const result = await workerCommand(action, id, v);

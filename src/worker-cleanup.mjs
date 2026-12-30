@@ -33,6 +33,7 @@ export function resource(t, decision, state) {
   const intent = recorded(t, ".intent");
   if (intent || result) return intent ?? result;
   if (decision?.state !== "completed") return { state: "retained", reason: state };
+  if (t.interactive) return { state: "retained", reason: "interactive-agy" };
   if (t.agent && t.agent !== "codex") return { state: "retained", reason: "headless-runner" };
   const p = t.policy && workerPolicy(t);
   if (!p?.cleanup || !Number.isSafeInteger(decision.verifiedAt))
@@ -126,7 +127,7 @@ function unsafe(t, p, decision, view) {
 
 export function cleanup(t, decision, automatic) {
   if (decision?.state !== "completed") return;
-  if (t.agent && t.agent !== "codex") return;
+  if (t.interactive || (t.agent && t.agent !== "codex")) return;
   const state = resource(t, decision);
   if (state.state === "cleaned" || takenOver(t)) return;
   const reconcile = state.state === "unconfirmed";

@@ -83,7 +83,8 @@ workmux-callback start --session "$SID"
 | --- | --- | --- |
 | 交互 agy | Workmux 的 Antigravity hooks、Rex 前台 agy | 工作、结束，无原生等待事件 |
 | 交互 dst | dsh-tui 在 Rex 中发送 OSC 7501，前台 PID 与事件所有者一致 | 结束、错误、问题、审批、认证，仅状态 |
-| 后台 agy | 支持 stream-json 输入输出、会话设置和沙箱的 agy | 限制写文件、命令、网络工具和 MCP |
+| 受管原生 agy | 支持 `--prompt-interactive` 的 agy、Workmux hooks、Rex 进程与程序状态、`lsof` 和新会话本地回执 | 独立工作树的本地只读审核，保留原生界面 |
+| 一次性 agy | 支持 stream-json 输入输出、会话设置和沙箱的 agy | 限制写文件、命令、网络工具和 MCP |
 | 后台 dst | 支持 headless、权限预设、审批策略及 patch 的 dsh | 使用原生 DSH，限制为只读，拒绝审批 |
 
 **监听交互窗格**。默认只监听 Codex。在 `doctor`、`watch` 或 `start` 增加 `--include agy`、`--include dst` 或 `--include agy,dst`。先预览，确认目标 Rex 会话和 Git 登记的 linked worktree。dst 没有 Workmux 状态记录时会在指定会话查询窗格进程和程序状态，使用目录末级名称标识工作树。只接受字母、数字、下划线开头的简单名称，名称还可含点和连字符。新引擎不读取题面，收到提醒后到对应窗格处理。监听选项不跨重启。
@@ -95,12 +96,29 @@ workmux-callback watch --session "$SID" --include agy,dst --dry-run
 workmux-callback start --session "$SID" --include agy,dst
 ```
 
-**派发只读任务**。在原 Codex 协调员执行下面任意一条。派发不依赖 `--include`。加 `--read-only` 在本地主目录分析，不创建开发工作树。事件流无法证明命令执行成功，因此只信任原生文件读取和搜索工具。后台标签只显示简短状态，使用 `worker status` 查询，不保证出现在 Workmux Dashboard。
+**派发一次性只读任务**。在原 Codex 协调员执行下面任意一条。派发不依赖 `--include`。加 `--read-only` 在本地主目录分析，不创建开发工作树。事件流无法证明命令执行成功，因此只信任原生文件读取和搜索工具。后台标签只显示简短状态，使用 `worker status` 查询，不保证出现在 Workmux Dashboard。
 
 ```sh
 workmux-callback worker dispatch audit-agy --agent agy --read-only --session "$SID" --brief '检查文档中的参数名'
 workmux-callback worker dispatch audit-dst --agent dst --read-only --session "$SID" --brief '检查文档中的参数名'
 ```
+
+**派发原生 agy 只读审核**。在可信主目录用同一版本的 CLI 与正式监听器操作。先确认 agy 登录、Workmux 登记、`lsof` 及所需参数可用。无需 `--include agy`。从主目录已提交的 HEAD 创建 `wm-audit-guide` 工作树，在指定 Rex 会话的后台标签启动全新的 agy TUI，保留当前焦点。工作树不含主目录未提交的修改。
+
+```sh
+workmux-callback worker dispatch audit-guide --session "$SID" --brief '读取 README.md 核对快速开始' \
+  --interactive --agent agy --read-only --model gemini-4-neon-high --effort high
+workmux-callback worker status audit-guide
+# 进入 pending-review 后，在原协调员复核
+workmux-callback worker review audit-guide
+# 独立核对原文与报告后再记录实际结论
+workmux-callback worker verify audit-guide --checks '已独立核对工作树中的快速开始'
+```
+
+- 必须显式选用 `gemini-4-neon-high`。此变体已指定 High。回调工具的可选 `--effort high` 用于断言变体，agy 1.6.6 明确不接受为此变体另外指定等级。核对后端选择及实际模型名称，无法独立度量推理强度。有冲突证据时拒绝接收。其他等级、模型、引擎、交互开发、`--edit`、`--test-file` 和 GitHub 均不适用。省略 `--interactive` 时 agy、dst 仍走原有一次性路径，不能附加模型和等级。
+- 会话采用 plan 模式、沙箱和 `request-review`，拒绝命令、写文件、访问或执行 URL 和 MCP。审核至少需要一次 `read_file`，按调用顺序核对每次读取的时间、行数与工作树内已跟踪普通文本文件的完整原文。指定具体的小文件，避免要求分段读取、搜索或运行测试。实际工具调用超出范围会阻止验收。只在可信环境中使用，检查回执无法撤销已执行的操作。
+- 查看标签无需输入。若新工作树停在目录信任提示，留给维护者本人判断，不自动批准或重派。进程、有效权限、完整首题和模型可核对后才确认接收。若等待模型回执超时，按原 ID 查状态。结束时需有原生完成状态及合规 JSON。复核与验收前保持 TUI 和原工作树，主目录 HEAD 不能变化。无需提交，传入 `--commit` 会被拒绝。
+- 维护者要接续同一对话时，先在本地终端运行 `workmux-callback worker keep audit-guide` 并确认保留。接管、追加输入、会话更换、记录不完整或已退出都会阻止原轮次验收。遇到 `blocked` 查看失败码，保留现场，不重开、不代选、不自动切换执行方式。即使开启回收，工具也不会关闭该 TUI。
 
 **派发受限开发任务**。仅限绑定的 Codex 协调员和获准交给对应服务的可信本地项目。必须同时指定一个可改文件和一个独立测试文件，不能同时使用 `--read-only`。下例也可选 `--agent dst`。
 
@@ -136,7 +154,7 @@ workmux-callback worker verify docs --thread "$ID" --checks '已逐项核实入�
 先用本版本启动正式监听，确认 Workmux 的 Codex hooks 已由你审核。派发必须从绑定协调员执行，使用同一个主目录、`CODEX_HOME`、Workmux 状态目录和 Rex 服务。只使用可信主干、Git 配置、工具路径及 Codex 配置。GitHub 采集和通知仍可独立运行，后台 Worker 需要 Rex。
 
 1. 选择一个新的本地 ID，首字符为小写字母，后接小写字母、数字或连字符，最多 28 个字符。ID 和任务说明不要含隐私。说明限 4000 字符，会作为独立参数传入 Codex，可能出现在进程列表、Rex 和本机会话记录中。
-2. 开发使用 `worker dispatch draft-docs --session "$SID" --brief '编写快速开始并验证示例'`。从主目录已提交的 HEAD 创建 `wm-draft-docs`，保留本地未提交的修改。审核、分析使用不同 ID 并加 `--read-only`，在可信主目录以只读沙箱运行，不能取得开发工作树。
+2. 开发使用 `worker dispatch draft-docs --session "$SID" --brief '编写快速开始并验证示例'`。从主目录已提交的 HEAD 创建 `wm-draft-docs`，保留本地未提交的修改。Codex 审核、分析使用不同 ID 并加 `--read-only`，在可信主目录以只读沙箱运行。原生 agy 只读审核单独建树，见[多引擎接入与限制](#多引擎接入与限制)。
 3. 在 `workmux dashboard` 的 Agents 标签核对 Codex。派发命令只在开窗后等约 12 秒核对登记和接收，外部命令另有超时。返回任务 ID、轮次、工作区、窗口和窗格。重用相同参数只核对原任务。看到 `running` 后即可切换话题，不用等待 Worker 结束。
 4. 在原协调员用 `worker status draft-docs` 查询。题目、审批、登录和异常只提示人工查看指定标签页。即使监听器开了代选，也不会对受管 Worker 发键。普通回调只查询状态。
 5. 在 `pending-review` 时用 `worker review draft-docs` 核对来源、轮次和报告。只读任务逐项对照原始材料，独立复现结论。开发任务另查工作树、未跟踪文件、实际差异和测试记录，独立复跑获准的检查。获准提交后用 `worker review draft-docs --commit "$SHA"` 检查提交，再用 `worker verify draft-docs --commit "$SHA" --checks '复跑文档检查通过'` 记录结论。只读任务省略提交。检查说明限 1200 字，避免链接、长标识和原始日志。

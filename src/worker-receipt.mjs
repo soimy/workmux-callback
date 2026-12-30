@@ -15,6 +15,7 @@ import { state, uuid } from "./runtime.mjs";
 import { digest } from "./local-policy.mjs";
 import { read } from "./worker-state.mjs";
 import { validSession } from "./headless.mjs";
+import { agyReceipt } from "./agy-interactive.mjs";
 import { sensitive } from "./prompt.mjs";
 import { reviewCommits } from "./github-store.mjs";
 import { failure, safeFailure, WorkerFailure } from "./worker-failure.mjs";
@@ -166,7 +167,11 @@ export function parseReport(message, checked) {
   return validateReport(message, checked, []);
 }
 
-function validateReport(message, checked, commits) {
+export function parseAgyReport(message) {
+  return validateReport(message, undefined, [], true);
+}
+
+function validateReport(message, checked, commits, exact = false) {
   if (typeof message !== "string") return rejected("invalid-json");
   let value;
   try {
@@ -177,7 +182,8 @@ function validateReport(message, checked, commits) {
   const { result, tests, passed } = value ?? {};
   if (
     typeof passed !== "boolean" ||
-    ![result, tests].every((v) => typeof v === "string" && v.trim())
+    ![result, tests].every((v) => typeof v === "string" && v.trim()) ||
+    (exact && Object.keys(value).length !== 3)
   )
     return rejected("invalid-fields");
   for (const field of [result, tests]) {
@@ -245,7 +251,12 @@ function matchesEvidence(t, p) {
       p.failure || p.report?.passed !== true || !a)
     return false;
   let report;
-  if (t.agent && t.agent !== "codex") {
+  if (t.interactive) {
+    if (t.pane !== p.pane || t.window !== p.window) return false;
+    const turn = agyReceipt(t, a);
+    if (turn.proof !== p.proof) return false;
+    report = parseAgyReport(turn.message);
+  } else if (t.agent && t.agent !== "codex") {
     const r = runnerRecord(t, a);
     if (!r?.id || r.failed || r.failure || !r.report) return false;
     if (t.edit && p.proof !== digest(r)) return false;

@@ -11,6 +11,7 @@ description: Connect a main Codex conversation to Workmux agents in Rex on macOS
 
 - 默认仍选 Codex。仅当用户明确指定服务且允许相应数据流向时才追加 `--include agy,dst`（可单选）监听交互状态，或用 `worker dispatch NAME --agent agy|dst --read-only --session "$SID" --brief TEXT` 交办本地分析。先检查已安装版本的帮助。两项选择互相独立。
 - 新引擎不代选、不抓取窗格题面。dst 后台调用原生 DSH headless。只读任务不运行 shell，只核对文件与搜索证据。失败保留现场，不另换引擎重试。GitHub 任务继续使用 Codex。
+- 用户明确要求可查看、可接续的原生 agy 本地只读审核时，用 `worker dispatch NAME --session "$SID" --brief TEXT --interactive --agent agy --read-only --model gemini-4-neon-high [--effort high]`。按模型 ID 指定 High 变体，不向该模型另传等级。核对后端选择和实际模型，无法独立证明推理强度。指定工作树内已跟踪的普通文本文件，须用 `read_file` 读取全文。独立工作树基于已提交的 HEAD，后台标签保留原生 TUI。复核和验收前保持原进程与回合，不传 `--commit`。接续前由维护者确认 `worker keep NAME`，接管或追加输入后停止原轮次验收。不自动关窗。没有 `--interactive` 的 agy、dst 仍为一次性执行器，禁止用其代替用户要求的交互开发。
 - 仅在绑定的 Codex 对话获得明确的本地开发授权时，才用 `worker dispatch NAME --agent agy|dst --edit FILE --test-file test/NAME.test.mjs --session "$SID" --brief TEXT`。先确认两个已跟踪的普通文本文件和测试内容可信。一次只允许精确替换一处，模型只读，执行器在独立工作树操作。沙箱测试成功还要独立检查差异、测试和授权提交，禁止执行模型返回的命令。取消、接管、失败或证据不符保留现场，不降级、不自动提交或关窗。
 - 经用户明确指定，`bind`、`rebind` 支持 `--agent agy --thread UUID` 或 `--agent dst --thread session-UUID`，仅限专用、空闲、目录匹配的会话。这时只做建议通知，维护者在本地交互终端用 `--thread` 管理只读 Worker。不要代替维护者操作、模拟终端或绕过身份检查，禁止代选、投递 GitHub 或唤醒当前前台对话。
 

@@ -5,7 +5,10 @@ import { stateOf } from "./prompt.mjs";
 import { bindingID, read, save, worker, workerDecision, workerPolicy } from "./worker-state.mjs";
 import { cleanup, takenOver } from "./worker-cleanup.mjs";
 import { digest } from "./local-policy.mjs";
-import { outcome, receipt, registration, runnerRecord, runnerReport } from "./worker-receipt.mjs";
+import {
+  outcome, parseAgyReport, receipt, registration, runnerRecord, runnerReport,
+} from "./worker-receipt.mjs";
+import { agyReceipt } from "./agy-interactive.mjs";
 import { worktree } from "./workspace.mjs";
 import { diagnose, failure, safeFailure } from "./worker-failure.mjs";
 
@@ -29,6 +32,17 @@ function completed({ failure, ...report }) {
 }
 
 function inspect(t, agent, progress) {
+  if (t.interactive) {
+    if (!t.pane || !t.window) return { stage: "window", failure: failure("receipt-missing") };
+    if (takenOver(t)) return { stage: "retained", failure: failure("inactive") };
+    const turn = agyReceipt(t, progress.accepted);
+    progress.accepted = turn.accepted;
+    progress.window = t.window;
+    progress.pane = t.pane;
+    if (!turn.message) return { state: "running", stage: "working" };
+    progress.proof = turn.proof;
+    return completed(parseAgyReport(turn.message));
+  }
   if (t.agent && t.agent !== "codex") {
     const runner = runnerRecord(t, progress.accepted);
     if (!runner) return { stage: "registration", failure: failure("runner-unconfirmed") };
@@ -103,12 +117,13 @@ export function observeWorker(t, agent, thread, session, advisor) {
   }
   const key = t.id + ".progress";
   const p = read(key) ?? { attempt: t.attempt };
-  if (t.attempt !== p.attempt || p.report) return;
+  if (t.attempt !== p.attempt || p.report || (t.interactive && p.failure?.code === "turn-changed")) return;
   let next;
   try {
     next = inspect(t, agent, p);
   } catch (error) {
     next = { stage: "inspection", failure: diagnose(error) };
+    if (t.interactive && next.failure.code === "turn-changed") next.stage = "receipt";
   }
   const now = Date.now();
   if (p.stage !== next.stage) p.since = now;

@@ -70,7 +70,16 @@ workmux-callback worker dispatch review-agy --agent agy --read-only --session "$
 workmux-callback worker dispatch review-dst --agent dst --read-only --session "$SID" --brief '检查文档一致性'
 ```
 
-派发前需要正式监听器。agy 通过 Workmux 上报工作与结束，dst 通过 Rex 上报完成、提问和审批等状态。二者都不读屏、不代选。后台的 dst 使用 DSH 原生 headless，独立于 dsh-tui 配置。
+派发前需要正式监听器。上面两条派发命令沿用一次性执行器。agy 通过 Workmux 上报工作与结束，dst 通过 Rex 上报完成、提问和审批等状态。二者都不读屏、不代选。后台的 dst 使用 DSH 原生 headless，独立于 dsh-tui 配置。
+
+要在独立工作树的 Rex 后台标签中查看并接续原生 agy 界面，可显式派发本地只读审核。
+
+```sh
+workmux-callback worker dispatch audit-guide --session "$SID" --brief '读取 README.md 核对快速开始' \
+  --interactive --agent agy --read-only --model gemini-4-neon-high --effort high
+```
+
+仅支持上述模型。`--effort high` 可省略，High 已由模型变体指定。至少需要一次 `read_file`，读取结果须与已跟踪文件全文一致，不支持交互开发或 GitHub。复核和验收前保持原会话打开。接管前先在维护者终端确认 `worker keep audit-guide`，追加输入后原轮次无法验收。详见[接入与限制](docs/setup.md#多引擎接入与限制)。
 
 绑定的 Codex 还可以指定一个已有文件和一项已有 Node 测试。agy 或 dst 只提出替换内容，本地程序在专用工作树应用并测试。请先阅读[授权范围与限制](docs/setup.md#多引擎接入与限制)。
 
