@@ -5,18 +5,18 @@
 
 ## 当前基线
 
-- **分支**：`feat/r8-workflow`（重构前快照 `485b6f3`，基于 Node.js 26 LTS `>= 26.13.1`）。
+- **分支**：`feat/r8-workflow`（M1 `95f53fe` + M2 `5f02060`，Node.js 26 LTS `>= 26.13.1`）。
 - **日常环境**：R1–R7（`worker`、`github`、旧 `watch`）保持维护冻结态，未切换日常绑定或监听器。
 
 ## 真实状态矩阵（区分单测与实测）
 
 | 模块 / 能力 | 实际状态 | 说明 |
 | --- | --- | --- |
-| R8 文档、角色 Skill 与配置平权（M1） | `unit-only / 已完成` | 独立复审通过：已瘦身 `AGENTS.md`、归档 R1–R7 流水账、统一 `workflow-backends.md` 规范、落地 `skills/workmux-callback/roles/` + `src/workflow-skill.mjs`，并解除 `workflow-config` 按后端锁死权限与单模型名的限制（固定多文件 `workspace-write` / `proposal` 27 组无分支准入全绿） |
-| `src/workflow-*.mjs`（契约/配置/状态机/资源/验证/视图/用量） | `unit-only` | 全部有离线单测与合成夹具覆盖，但 **`driveWorkflow` / `coordinateWorkflow` / `runPacketReview` 在生产入口中零调用** |
-| 统一后端适配器 `src/adapters/{codex,agy,dst}.mjs` | `未开始（M2）` | 现有 `agy-interactive` / `dst-interactive` 属于 R7 只读/提案路径，硬锁版本与模型，尚无 agy/dst `workspace-write` 适配 |
-| R8 本地执行宿主（`workflow run`） | `未开始（M3）` | 缺失连接 CLI、Rex、Workmux 与真实后端的执行进程 |
-| R8.5 登录模型跨回合降本验收 | `未验收（M4）` | 尚无真实登录调用对比数据 |
+| R8 文档、角色 Skill 与配置平权（M1） | `已完成（95f53fe）` | 独立复审通过；`AGENTS.md` 瘦身、R1–R7 归档、角色 Skill 注入、Boundary Grant + `step.brief`、固定权限 27 组无分支准入全绿 |
+| 三后端统一适配器与异步/显式仓库核心（M2） | `已完成（5f02060，含真实 CLI 实测）` | 独立复审通过，全量离线 **662/662 通过**；`R8_REAL_CLI=1` 实测确认本机 `codex 0.180.0`、`agy 1.6.7`、`dsh 0.4.0-rc.2` 均跑通 >22 KiB 只读审核与双文件自主 `workspace-write`；`adapter-v1` 回执重算、`runCheckAsync` 与显式 `ctx.repo` 已就绪 |
+| `src/workflow-*.mjs` 状态机与验证核心 | `unit-only` | 已有完整离线与跨仓库单测覆盖，待 M3 本地执行宿主接入生产循环 |
+| R8 本地执行宿主（`workflow run`） | `进行中（M3）` | 正在构建连接 `driveWorkflow`、`src/adapters/`、Workmux/Rex 与三后端 CLI 控制的最小执行宿主 |
+| R8.5 登录模型跨回合降本验收 | `未验收（M4）` | 需在 M3 宿主闭环后关闭 persistent 实测 |
 
 ## 历史用量基线（R8.5 对照基准）
 
@@ -30,5 +30,5 @@
 
 ## 当前阻塞与下一步
 
-1. **M1 已收口**（待按授权提交）：文档止血、仓库级角色 Skill 注入、Boundary Grant + `step.brief` 及 27 组固定权限准入回归均已通过独立复审与全量测试。
-2. **下一步（M2）**：实现 `src/adapters/{codex,agy,dst}.mjs`（能力探测替代 `0.22.2` / 单模型硬锁、支持独占工作树 `workspace-write` 与无 8 KiB 上限的只读审核），并异步化 `workflow-validation.mjs` 测试执行与显式 `repo` 参数。
+1. **正在推进 M3**：实现最小 R8 本地执行宿主（`src/workflow-host.mjs` + `workmux-callback workflow run <plan>`），支持三后端（Codex/agy/dst）绑定与 CLI 入口，串联 `driveWorkflow`、`src/adapters/`、Workmux 建树、`runCheckAsync` 与本地 Git 提交/推送回读。
+2. **M3 验收门槛**：在隔离临时仓库 + 真实 CLI 完整跑通 **agy 主持 + dst 多文件直接开发/测试/原树退回修复 + 另一 agy 独立审核** 全程无 Codex L0–L3 闭环。

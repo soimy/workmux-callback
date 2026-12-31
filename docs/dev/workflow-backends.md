@@ -92,8 +92,8 @@ flowchart LR
 
 | 能力 | 状态 | 说明 |
 | --- | --- | --- |
-| R8 权限契约、配置编译、事件状态机、资源占位、L0–L3 验证框架 | `unit-only` | 已实现（`src/workflow-*.mjs`），M1 已解除 `workflow-config` 中按后端锁死权限的硬编码并支持 `brief` 与边界 Grant |
-| 仓库级角色 Skill 片段与加载器 | `unit-only` | M1 已实现 `skills/workmux-callback/roles/` 与 `src/workflow-skill.mjs` |
-| 统一后端适配器 `src/adapters/{codex,agy,dst}.mjs`（含 agy/dst `workspace-write`） | `未开始（M2）` | 现行验证仍兼容旧 Codex rollout 与单文件提案路径；agy/dst 真实多文件写入待 M2 接入 |
-| 生产级本地执行宿主（`workflow run` / daemon） | `未开始（M3）` | `driveWorkflow`、`coordinateWorkflow`、`runPacketReview` 当前仅有单测调用，尚未接入真实 CLI/Rex/Workmux 执行循环 |
+| R8 权限契约、配置编译、事件状态机、资源占位、L0–L3 验证框架 | `unit-only` | M1 解除后端硬编码并支持 `brief` 与边界 Grant；M2 已接入 `adapter-v1` 复算、异步 `runCheckAsync` 与显式 `ctx.repo` |
+| 仓库级角色 Skill 片段与加载器 | `已接入适配器` | M1 实现 `skills/workmux-callback/roles/` 与 `src/workflow-skill.mjs`，M2 已接入三后端统一启动与回执核验 |
+| 统一后端适配器 `src/adapters/{index,codex,agy,dst}.mjs`（含 agy/dst `workspace-write`） | `真实 CLI 已实测（M2）` | 零版本号/单模型硬锁，破除 8 KiB 审核上限；`R8_REAL_CLI=1` 已实测 `codex` / `agy` / `dsh` 各完成 >22 KiB 只读与双文件自主写入 |
+| 生产级本地执行宿主（`workflow run`） | `进行中（M3）` | 正在构建串联 `driveWorkflow`、适配器、Workmux/Rex 与三后端 CLI 的最小执行宿主 |
 | R8.5 真实登录跨回合与 80% 降本验收 | `未验收（M4）` | 需在 M3 宿主就绪后关闭 persistent 实测 |

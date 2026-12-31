@@ -23,19 +23,18 @@ R1–R7（维护冻结区）及早期 R8.0–R8.4 的历史计划与交付记录
 
 **通过门槛**：固定多文件 `workspace-write` 权限下 27 组准入测试全绿（无 `harness` 条件分支）；角色 Skill 首题注入与防串仓测试全绿；全量 `node --test` 与文档链接检查通过。
 
-### M2 · 三后端统一适配器（`src/adapters/`）
+### M2 · 三后端统一适配器（`src/adapters/`，已完成，独立复审通过）
 
 **目标**：把 Codex、agy、dst 的探测、启动、观测、停止差异完全收口到统一适配器，打破版本硬锁与审核 8 KiB 瓶颈。
 
-- 实现 `src/adapters/{codex,agy,dst}.mjs`（`probe` / `launch` / `observe` / `stop`）。
-- 以能力探测替代 `dsh-tui === 0.22.2`、`dsh === 0.4.0-rc.2` 与单模型名硬锁。
-- 放开 `agy` 与 `dst` 在独占工作树内的 `workspace-write` 多文件自主开发（本地验证器核查 Git 实际 diff 与独立测试）。
-- 独立只读审核改为基于只读工作树/候选快照目录核查，破除 DSH 8 KiB stdout 截断限制。
-- 同步异步化 `workflow-validation.mjs` 的测试执行（`spawn` 替代 600s `spawnSync`）并将隐式 `process.cwd()` 改为显式 `repo`。
+- [x] 实现 `src/adapters/{index,codex,agy,dst}.mjs`（`probe` / `launch` / `observe` / `stop` / `verifyReceipt`），以能力探测替代 `0.22.2` / `0.4.0-rc.2` 与单模型名硬锁。
+- [x] 放开 `agy` 与 `dst` 在独占工作树内的 `workspace-write` 多文件自主开发，并破除只读审核的 8 KiB `tool_result` 截断限制。
+- [x] 在 `src/workflow-validation.mjs` 接入基于原始 `transcript` 完整重算的 `adapter-v1` 回执核验与非阻塞异步验证器 `runCheckAsync`。
+- [x] 在 `workflow-events`、`workflow-resources`、`workflow-runner`、`workflow-validation` 补齐显式 `ctx.repo` 参数，解除隐式 `process.cwd()` 耦合。
 
-**通过门槛**：三个真实本机 CLI 各自在隔离临时 worktree 中完成一次「多文件直接修改 + 测试」和一次「独立只读审核」（不依赖 Mock 进程）。
+**实测证据**：全量离线 `node --test` **662/662 通过**；`R8_REAL_CLI=1` 隔离实测确认 `codex 0.180.0`、`agy 1.6.7`、`dsh 0.4.0-rc.2` 均完成 >22 KiB 只读审核与双文件自主 `workspace-write`。
 
-### M3 · 最小 R8 本地执行宿主与无 Codex 端到端闭环
+### M3 · 最小 R8 本地执行宿主与无 Codex 端到端闭环（进行中）
 
 **目标**：补齐缺失的生产执行层，让 R8 不再停留在单测夹具中。
 
