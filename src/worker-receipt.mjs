@@ -92,6 +92,20 @@ export function receipt(task, id) {
   if (match) return { id, turn: match.turn };
 }
 
+export function activeReceipt(task, accepted) {
+  if (!uuid.test(accepted?.id) || !uuid.test(accepted.turn)) return false;
+  const file = rollout(task, accepted.id);
+  if (!file) return false;
+  const rows = records(file, "complete");
+  return matchReceipt(task, accepted.id, rows)?.turn === accepted.turn &&
+    rows.every(({ type, payload }) =>
+      (type !== "turn_context" || (payload.turn_id === accepted.turn &&
+        payload.cwd === task.workspace.path && payload.approval_policy === "never" &&
+        payload.sandbox_policy?.type === task.sandbox && !payload.sandbox_policy.network_access)) &&
+      (type !== "event_msg" || (!["task_complete", "turn_aborted"].includes(payload.type) &&
+        (!payload.turn_id || payload.turn_id === accepted.turn))));
+}
+
 function matchReceipt(task, id, items, reservation) {
   const meta = items[0]?.payload;
   const turn = items.find((r) => r.type === "turn_context")?.payload;
@@ -125,7 +139,9 @@ function matchReceipt(task, id, items, reservation) {
   let commits = [];
   if (task.prReview === true)
     commits = reservation ? storedReviewCommits(task, reservation) : reviewCommits(task);
-  if (commits) return { turn: turn.turn_id, commits };
+  if (commits) return { turn: turn.turn_id, commits,
+    inspect: task.pin && msg.item.content[0].text.split("\n").find(line =>
+      line.includes(" worker inspect " + task.id + " --repo ")) };
 }
 
 const rejected = (code) => ({ passed: false, failure: failure(code) });
@@ -159,7 +175,7 @@ function verifiedReport(task, accepted, file, reservation) {
   const events = items.filter((r) => r.type === "event_msg" && r.payload.turn_id === accepted.turn);
   const end = events.find((r) => r.payload.type === "task_complete")?.payload;
   if (!end || items.at(-1)?.payload !== end) return rejected("turn-changed");
-  if (reservation) {
+  if (reservation || task.chain) {
     // Slot accounting must not depend on whether the final prose parsed.
     const open = new Set();
     for (const { payload: { type, item } } of events) {
@@ -185,7 +201,25 @@ function verifiedReport(task, accepted, file, reservation) {
     else if (last.exit_code !== 0) commandError = "command-failed";
   }
   if (reservation && commandError === "command-directory") return rejected("command-directory");
-  const report = validateReport(end.last_agent_message, last && !commandError, match.commits);
+  const audit = task.chain && task.sandbox === "read-only" && task.agent === "codex";
+  const report = validateReport(end.last_agent_message, last && !commandError, match.commits, audit, audit ? task.pin : undefined);
+  if (task.chain && report.passed) {
+    if (!report.checked) return rejected("command-incomplete");
+    const commands = events.filter(r => r.payload.item?.type === "CommandExecution");
+    if (task.pin && !commands.some(({ payload: { type, item } }) => {
+      const cmd = item.command;
+      return type === "item_completed" && item.exit_code === 0 && terminalCommand(item) &&
+        item.cwd === pathToFileURL(task.workspace.path).href && Array.isArray(cmd) &&
+        cmd.length === 3 && ["/bin/zsh", "/bin/bash", "/bin/sh"].includes(cmd[0]) &&
+        ["-lc", "-c"].includes(cmd[1]) && match.inspect && cmd[2] === match.inspect &&
+        typeof item.aggregated_output === "string" &&
+        item.aggregated_output.split(/\r?\n/).some(line => hash(line) === task.inspection);
+    })) return rejected("command-incomplete");
+    if (task.pin && !audit && (!Array.isArray(last.command) || !last.command.length ||
+        last.command.some(arg => typeof arg !== "string" || arg.includes(" worker inspect "))))
+      return rejected("command-incomplete");
+    report.command = digest(commands);
+  }
   if (commandError && report.checked === false) report.failure = failure(commandError);
   return report;
 }
@@ -257,7 +291,7 @@ export function nativeReport(t, p, message) {
   return { result, tests: "node --test " + t.testFile, checked: true, passed: true };
 }
 
-function validateReport(message, checked, commits, exact = false) {
+function validateReport(message, checked, commits, exact = false, pin) {
   if (typeof message !== "string") return rejected("invalid-json");
   let value;
   try {
@@ -269,7 +303,7 @@ function validateReport(message, checked, commits, exact = false) {
   if (
     typeof passed !== "boolean" ||
     ![result, tests].every((v) => typeof v === "string" && v.trim()) ||
-    (exact && (Object.keys(value).length !== 3 || !result.isWellFormed() || !tests.isWellFormed()))
+    (exact && (Object.keys(value).length !== (pin ? 5 : 3) || !result.isWellFormed() || !tests.isWellFormed()))
   )
     return rejected("invalid-fields");
   for (const field of [result, tests]) {
@@ -282,6 +316,12 @@ function validateReport(message, checked, commits, exact = false) {
     if (sensitive.test(scan)) return rejected("sensitive-content");
   }
   const report = { result, tests, passed: passed && checked !== false, checked };
+  if (pin) {
+    if (!["pass", "changes"].includes(value.verdict) || typeof value.candidate !== "string" ||
+        value.candidate !== pin.candidate) return rejected("invalid-fields");
+    report.verdict = value.verdict;
+    report.candidate = value.candidate;
+  }
   if (!report.passed)
     report.failure = failure(checked === false ? "command-failed" : "reported-failure");
   return report;
@@ -356,6 +396,8 @@ function matchesEvidence(t, p) {
     report?.passed &&
     report.result === p.report.result &&
     report.tests === p.report.tests &&
-    report.checked === p.report.checked
+    report.checked === p.report.checked &&
+    report.command === p.report.command && report.candidate === p.report.candidate &&
+    report.verdict === p.report.verdict
   );
 }

@@ -268,7 +268,8 @@ async function dispatch(t, { effort = [], automatic = false, edit = false, waiti
   if (automatic) f.terminal("enable", "--auto-review", "--auto-cleanup", "--delay", "1");
   const stop = await f.start();
   const { config, env, root, id, lines, state } = f;
-  if (planned) f.run("worker", "plan", "guide", "--steps", "audit", "--parallel", "1", "--minutes", "15");
+  if (planned) f.run("worker", "plan", "guide", "--steps", "audit", "--parallel", "1", "--minutes", "15",
+    ...(edit ? ["--audit", "audit+review"] : []));
   const args = [...(edit ? editFlags : flags), ...(planned ? ["--plan", "guide"] : [])];
   const child = spawn(process.execPath, [cli, "worker", "dispatch", "audit", ...f.args, ...args, ...effort], f.opts);
   const exit = once(child, "close");
@@ -1084,4 +1085,29 @@ test("native agy takeover leaves the TUI open and disallows approval of a previo
   assert.equal(f.cmd("status").resource.reason, "takeover");
   assert.equal(f.lines("launches").length, 1);
   assert.deepEqual(f.lines("unexpected"), []);
+});
+
+test("audited agy proposals need an explicit application and a new review after testing", async t => {
+  const f = await dispatch(t, { edit: true, planned: true, automatic: true });
+  if (process.env.NATIVE_SANDBOX === "1") f.env.NATIVE_SANDBOX = "1";
+  const pending = () => JSON.parse(f.run("worker", "pending", "guide"));
+  const take = () => {
+    const [batch] = pending().batches;
+    assert.equal(batch.action, "next");
+    const [event] = JSON.parse(f.run("worker", "next", batch.id));
+    assert.equal(event.request, undefined);
+    f.run("worker", "ack", batch.id);
+    return event.state;
+  };
+  assert.equal(take(), "pending-apply");
+  assert.equal(f.state("audit.apply"), false);
+  assert.equal(pending().steps[1].ready, false);
+  await f.start();
+  assert.equal(f.cmd("apply").state, "tested");
+  await until(() => f.state("audit.progress")?.state === "pending-review" &&
+    f.state("audit.progress")?.delivery === "queued");
+  assert.equal(take(), "pending-review");
+  assert.equal(pending().steps[1].ready, true);
+  assert.equal(f.cmd("review").report.checked, true);
+  assert.throws(() => f.cmd("verify", "--checks", "Missing independent verdict"));
 });

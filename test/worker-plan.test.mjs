@@ -135,3 +135,14 @@ test("an invalid clock, missing deadline or missing state map cannot permit disp
   assert.equal(canStart({ ...plan, deadline: undefined }, "build", states, 1), false);
   assert.equal(canStart(plan, "build", undefined, 1), false);
 });
+
+test("audit chains reserve unique reviewers and at most one separately named repair", () => {
+  const opt = { ...options, audit: "build+qa+fix+again,docs+editor" };
+  const plan = parsePlan("run", opt);
+  assert.deepEqual(plan.audits, [["build", "qa", "fix", "again"], ["docs", "editor"]]);
+  for (const audit of ["", "build", "build+qa+fix", "build+qa+fix+again+extra", "build+build",
+    "build+qa,docs+qa", "build+qa,build+again", "build+docs", "absent+qa", "build+sk-example",
+    "build+qa,qa+another", "build+qa+fix+qa", "build+qa,", "build+qa:build"])
+    assert.throws(() => parsePlan("run", { ...options, audit }));
+  assert.throws(() => parsePlan("run", { ...opt, steps: Array.from({ length: 32 }, (_, i) => "t" + i).join(","), audit: "t1+test" }));
+});

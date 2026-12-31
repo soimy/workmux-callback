@@ -40,9 +40,10 @@ const help = `workmux-callback · Workmux → Rex → Codex / agy / dst
   worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] [--plan NAME] --headless --agent agy|dst --edit FILE --test-file FILE
   worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] [--plan NAME] --interactive --agent agy|dst
       --edit FILE [--edit FILE ...] --test-file test/NAME.test.mjs [--model MODEL] [--effort LEVEL]
-  worker plan NAME --steps LIST --minutes N --parallel N
+  worker plan NAME --steps LIST --minutes N --parallel N [--audit DEV+REVIEW[+FIX+RECHECK]]
   worker pending NAME
-  worker collect|ack BATCH
+  worker collect|next|ack BATCH
+  worker inspect TASK
   worker apply NAME
   worker status|cancel TASK
   worker review NAME [--commit SHA]
@@ -86,6 +87,8 @@ Legacy listeners use Worker-UUID. Use id for all operations, never label.
 Only running, pending-apply or pending-review confirms receipt. Verify separately after independent checks.
 A local plan groups notifications. Use --steps build,docs,check:build+docs with earlier dependencies.
 Use --plan NAME on each local dispatch. No automatic execution, review approval or publishing.
+An audit chain reserves extra names in the development slot. Use a read-only Codex reviewer.
+Only planned audit workflows receive next signals. Never infer permission from a signal.
 Worker automation is off by default. Local maintainers can opt in for new attempts.
 Review is read-only. Cleanup waits 60 seconds by default and preserves all worktrees.
 GitHub polling is read-only. Sending alerts requires github route and --deliver.
@@ -170,6 +173,7 @@ async function main() {
       parallel: { type: "string" },
       plan: { type: "string" },
       steps: { type: "string" },
+      audit: { type: "string" },
       result: { type: "string" },
       review: { type: "string" },
       brief: { type: "string" },
@@ -192,7 +196,9 @@ async function main() {
     const allowed = {
       dispatch: ["plan", "session", "brief", "title", "read-only", "agent", "edit", "test-file", "interactive", "headless", "model", "effort"],
       enable: ["auto-review", "auto-cleanup", "delay"],
-      plan: ["steps", "minutes", "parallel"],
+      plan: ["steps", "minutes", "parallel", "audit"],
+      next: [],
+      inspect: [],
       pending: [],
       collect: [],
       ack: [],
@@ -212,17 +218,17 @@ async function main() {
       Object.keys(v).some(
         (key) =>
           key !== "repo" &&
-          !(key === "thread" && !["policy", "enable", "disable", "plan", "pending", "collect", "ack"].includes(action)) &&
+          !(key === "thread" && !["policy", "enable", "disable", "plan", "pending", "collect", "next", "inspect", "ack"].includes(action)) &&
           !allowed[action].includes(key),
       )
     )
       throw new Error(help);
     if (
-      ["agent", "model", "effort", "session", "test-file", "thread", "brief", "plan", "steps", "minutes", "parallel"].some(
+      ["agent", "model", "effort", "session", "test-file", "thread", "brief", "plan", "steps", "minutes", "parallel", "audit"].some(
         (key) => tokens.filter((token) => token.kind === "option" && token.name === key).length > 1,
       )
     )
-      throw new Error("Duplicate interactive engine or model option.");
+      throw new Error("Duplicate Worker option.");
     useRepository(v.repo);
     if (v.edit && !v.interactive) {
       if (v.edit.length !== 1) throw new Error("A one-shot Worker supports exactly one --edit.");

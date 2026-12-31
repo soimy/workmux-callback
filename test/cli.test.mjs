@@ -8,6 +8,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   renameSync,
   realpathSync,
   rmSync,
@@ -713,6 +714,11 @@ function workerProject(t) {
         const branch=args.at(-1), path=join(home,branch);
         log("adds",args);
         exec("git",["worktree","add","-q","-b",branch,path,args[args.indexOf("--base")+1]],opts);
+        if(f.dropAudits) {
+          const marker=join(root,".local/workmux-callback/worker-listener");
+          const {audits,...old}=JSON.parse(fs.readFileSync(marker));
+          fs.writeFileSync(marker,json(old));
+        }
         return json({branch,worktree_path:path,post_create_hooks_run:0});
       }
       const folder=join(root,".local/workmux-callback");
@@ -836,8 +842,8 @@ function workerProject(t) {
     return stop;
   };
   const progress = () => JSON.parse(read(join(inbox, id + ".progress")) || "{}");
-  const record = ({ wrong, done, failed, badExit, wrongSandbox, extra, longOutput, answer } = {}) => {
-    const task = JSON.parse(read(join(inbox, id + ".worker")));
+  const record = ({ wrong, done, failed, badExit, wrongSandbox, extra, longOutput, answer, inspect, skipTest } = {}) => {
+    const task = JSON.parse(read(join(inbox, (config.workerId ?? id) + ".worker")));
     const dir = join(env.XDG_STATE_HOME, "workmux/agents");
     mkdirSync(dir, { recursive: true });
     const { pane, thread, turn } = config;
@@ -878,17 +884,19 @@ function workerProject(t) {
       },
       event({
         type: "UserMessage",
-        content: [{ type: "text", text: wrong ? "old prompt" : lines("launches")[0].at(-1) }],
+        content: [{ type: "text", text: wrong ? "old prompt" : lines("launches").at(-1).at(-1) }],
       }),
     ];
-    if (done)
+    if (done) {
+      const command = { type: "CommandExecution", status: "completed",
+        cwd: pathToFileURL(path).href, exit_code: badExit ? 1 : 0 };
+      if (inspect) rows.push(event({
+        ...command, aggregated_output: inspect,
+        command: ["/bin/zsh", "-lc", lines("launches").at(-1).at(-1).split("\n").find(s => s.includes(" worker inspect "))],
+      }));
+      if (!inspect || (task.sandbox === "workspace-write" && !skipTest))
+        rows.push(event({ ...command, command: ["/bin/zsh", "-lc", "node --test"] }));
       rows.push(
-        event({
-          type: "CommandExecution",
-          status: "completed",
-          cwd: pathToFileURL(path).href,
-          exit_code: badExit ? 1 : 0,
-        }),
         {
           type: "event_msg",
           payload: {
@@ -902,6 +910,7 @@ function workerProject(t) {
           },
         },
       );
+    }
     if (longOutput)
       rows.splice(-1, 0, { type: "response_item", payload: { output: "x".repeat(300 * 1024) } });
     if (extra) rows.push({ type: "turn_context", payload: { turn_id: randomUUID() } });
@@ -2382,4 +2391,397 @@ test("a rejected first plan leaves ordinary local dispatch usable", async (t) =>
   await until(() => f.progress().delivery === "queued");
   assert.equal(task.plan, undefined);
   assert.match(f.lines("queue")[0].at(-1), /worker status draft-docs/);
+});
+
+async function auditFixture(t, audit = "draft-docs+audit+revise+again", extra = false) {
+  const f = workerProject(t);
+  f.terminal("enable", "--auto-review");
+  const stop = await f.start();
+  const call = (...args) => JSON.parse(f.run(cli, "worker", ...args));
+  call("plan", "sprint", "--steps", "draft-docs,finish:draft-docs" + (extra ? ",publish:finish" : ""),
+    "--minutes", "15", "--parallel", extra ? "2" : "1", "--audit", audit);
+  const pending = () => call("pending", "sprint");
+  const step = id => pending().steps.find(s => s.id === id);
+  const inspections = new Map();
+  const dispatch = async (id, ...flags) => {
+    f.update({ workerId: id, thread: randomUUID(), turn: randomUUID(), status: "working",
+      pane: "block:" + randomUUID(), window: "window:" + randomUUID() });
+    const child = spawn(process.execPath, [cli, "worker", "dispatch", id, ...f.args, "--plan", id === "plain" ? "normal" : "sprint", ...flags], f.options);
+    const exit = once(child, "close");
+    let out = "", err = "";
+    child.stdout.on("data", data => out += data);
+    child.stderr.on("data", data => err += data);
+    const file = join(f.inbox, id + ".worker");
+    await until(() => child.exitCode !== null || (existsSync(file) && JSON.parse(readFileSync(file)).pane));
+    if (child.exitCode === null) f.record();
+    assert.equal((await exit)[0], 0, err + out);
+    const status = JSON.parse(out);
+    assert.equal(status.state, "running");
+    if (status.auditSource) {
+      inspections.set(id, execFileSync(process.execPath, [cli, "worker", "inspect", id, "--repo", f.cwd], {
+        ...f.options, cwd: status.workspace.path, env: { ...f.env, CODEX_THREAD_ID: f.config.thread },
+      }).toString());
+    }
+    return status;
+  };
+  const done = async (id, fields = {}, fault) => {
+    let inspect = inspections.get(id);
+    if (fault === "skip") inspect = undefined;
+    if (fault === "cut") inspect = inspect.slice(0, inspect.indexOf('"files"')) + "...";
+    if (fault === "pin") inspect = JSON.stringify(JSON.parse(readFileSync(join(f.inbox, id + ".worker"))).pin);
+    if (fault === "tests") inspect = JSON.stringify({ ...JSON.parse(inspect), tests: undefined });
+    f.record({ done: true, inspect, skipTest: fault === "test", answer: JSON.stringify({ result: "Read guide", tests: "Checked title", passed: true, ...fields }) });
+    await until(() => call("status", id).delivery === "queued");
+  };
+  const source = async () => {
+    const { workspace } = await dispatch("draft-docs");
+    writeFileSync(join(workspace.path, "guide.md"), "Guide draft\n");
+    await done("draft-docs");
+    return workspace.path;
+  };
+  const commit = (path) => {
+    f.git("-C", path, "add", "guide.md");
+    f.git("-C", path, "commit", "-qm", "guide");
+    return f.git("-C", path, "rev-parse", "HEAD").trim();
+  };
+  const verify = (id, sha) => call("verify", id, "--checks", "Checked title", ...(sha ? ["--commit", sha] : []));
+  return { ...f, call, pending, dispatch, done, source, step, commit, verify, stop };
+}
+
+test("audited development gates the downstream slot on independent evidence and the reviewed commit", async t => {
+  const f = await auditFixture(t);
+  assert.throws(() => f.call("dispatch", "audit", ...f.args, "--read-only", "--plan", "sprint"), /not ready/);
+  assert.throws(() => f.call("dispatch", "draft-docs", ...f.args, "--read-only", "--plan", "sprint"), /development/);
+  const path = await f.source();
+  assert.equal(f.step("audit").ready, true);
+  assert.equal(f.step("finish").ready, false);
+  assert.throws(() => f.call("dispatch", "audit", ...f.args, "--plan", "sprint"), /read-only/);
+  const reviewer = await f.dispatch("audit", "--read-only");
+  const view = f.call("inspect", "audit");
+  assert.equal(view.files[0].after, "Guide draft\n");
+  assert.equal(view.files[0].before, null);
+  assert.doesNotMatch(f.lines("launches").at(-1).at(-1), /Guide draft/);
+  await f.done("audit", { verdict: "pass", candidate: view.candidate });
+  const batch = f.pending().batches[0].id;
+  assert.equal(f.lines("queue").length, 1);
+  assert.match(f.lines("queue")[0].at(-1), /worker next /);
+  assert.doesNotMatch(f.lines("queue")[0].at(-1), /Guide draft|draft-docs|touch injected/);
+  assert.throws(() => f.call("collect", batch));
+  const items = f.call("next", batch);
+  assert.deepEqual(items.map(item => item.id), ["audit"]);
+  assert.ok(items.every(item => !item.request));
+  assert.deepEqual(f.call("next", batch), []);
+  f.call("ack", batch);
+  assert.equal(f.call("review", "audit").report.verdict, "pass");
+  assert.throws(() => f.call("review", "audit", "--request", reviewer.attempt));
+  f.verify("audit");
+  assert.equal(f.step("finish").ready, false);
+  assert.equal(f.step("revise").ready, false);
+  assert.equal(f.verify("draft-docs", f.commit(path)).state, "completed");
+  assert.equal(f.step("finish").ready, true);
+});
+
+test("audited changes require a fresh repair and recheck before releasing the logical step", async t => {
+  const f = await auditFixture(t);
+  const path = await f.source();
+  await f.dispatch("audit", "--read-only");
+  const view = f.call("inspect", "audit");
+  await f.done("audit", { candidate: view.candidate, verdict: "changes", result: "Fix heading" });
+  assert.equal(f.step("revise").ready, false);
+  f.verify("audit");
+  assert.equal(f.step("revise").ready, true);
+  assert.equal(f.step("finish").ready, false);
+  assert.throws(() => f.verify("draft-docs"), /Inactive/);
+  const fix = await f.dispatch("revise");
+  const requested = f.call("inspect", "revise");
+  assert.equal(requested.feedback, "Fix heading");
+  assert.equal(requested.candidate, view.candidate);
+  assert.notEqual(path, fix.workspace.path);
+  writeFileSync(join(fix.workspace.path, "guide.md"), "Fixed\n");
+  await f.done("revise");
+  assert.equal(f.step("again").ready, true);
+  await f.dispatch("again", "--read-only");
+  const changed = f.call("inspect", "again");
+  assert.notEqual(changed.candidate, view.candidate);
+  await f.done("again", { candidate: changed.candidate, verdict: "pass" });
+  f.verify("again");
+  assert.equal(f.step("finish").ready, false);
+  const commit = f.commit(fix.workspace.path);
+  f.verify("revise", commit);
+  assert.equal(f.step("finish").ready, true);
+  assert.equal(f.step("draft-docs").state, "completed");
+  assert.equal(f.call("status", "draft-docs").state, "pending-review");
+  assert.throws(() => f.verify("draft-docs", commit));
+  assert.equal(f.lines("launches").length, 4);
+});
+
+test("audited plan refuses a changed candidate before or after the review", async t => {
+  const f = await auditFixture(t);
+  const path = await f.source();
+  await f.dispatch("audit", "--read-only");
+  const view = f.call("inspect", "audit");
+  const file = join(path, "private.md");
+  writeFileSync(file, "PRIVATE");
+  assert.throws(() => f.call("inspect", "audit"), /audit evidence/);
+  await f.done("audit", { verdict: "pass", candidate: view.candidate });
+  assert.throws(() => f.verify("audit"));
+  rmSync(file);
+  f.verify("audit");
+  writeFileSync(join(path, "guide.md"), "Someone edited this");
+  assert.throws(() => f.verify("draft-docs", f.commit(path)), /audit evidence/);
+  assert.equal(f.step("finish").ready, false);
+});
+
+test("audited reviewers must return a matching structured verdict and a checked command", async t => {
+  const f = await auditFixture(t);
+  await f.source();
+  await f.dispatch("audit", "--read-only");
+  await f.done("audit", { verdict: "pass", candidate: "0".repeat(64) });
+  assert.equal(f.call("status", "audit").state, "blocked");
+  assert.throws(() => f.verify("audit"));
+  assert.equal(f.step("revise").ready, false);
+  assert.equal(f.step("finish").ready, false);
+});
+
+test("audited plan checks caller, takeover, policy and deadline at inspection and verification", async t => {
+  const f = await auditFixture(t);
+  await f.source();
+  await f.dispatch("audit", "--read-only");
+  const owner = f.env.CODEX_THREAD_ID;
+  f.env.CODEX_THREAD_ID = randomUUID();
+  assert.throws(() => f.call("inspect", "audit"));
+  f.env.CODEX_THREAD_ID = f.config.thread;
+  const view = f.call("inspect", "audit");
+  f.env.CODEX_THREAD_ID = owner;
+  await f.done("audit", { verdict: "pass", candidate: view.candidate });
+  f.terminal("keep", "draft-docs");
+  assert.throws(() => f.verify("audit"));
+  assert.throws(() => f.call("inspect", "audit"));
+  assert.equal(f.step("finish").ready, false);
+});
+
+test("audited and ordinary batches are isolated even when the ordinary receiver is delayed", async t => {
+  const f = await auditFixture(t, "draft-docs+audit");
+  f.call("plan", "normal", "--steps", "plain", "--parallel", "1", "--minutes", "5");
+  await f.dispatch("plain", "--read-only");
+  await f.done("plain");
+  await f.source();
+  assert.equal(f.lines("queue").length, 2);
+  const batches = f.pending().batches;
+  const normal = batches.find(b => b.action === "collect").id;
+  const next = batches.find(b => b.action === "next").id;
+  assert.throws(() => f.call("next", normal));
+  assert.throws(() => f.call("collect", next));
+  const [event] = f.call("collect", normal);
+  assert.equal(event.id, "plain");
+  assert.equal(event.request, event.attempt);
+  f.call("ack", normal);
+  assert.equal(f.pending().batches.length, 1);
+  const [item] = f.call("next", next);
+  assert.equal(item.id, "draft-docs");
+  assert.equal(item.request, undefined);
+  assert.equal(f.step("audit").ready, true);
+});
+
+test("audited decisions resume once after restart and skip work already picked up", async t => {
+  const f = await auditFixture(t);
+  const path = await f.source();
+  await f.dispatch("audit", "--read-only");
+  const { candidate } = f.call("inspect", "audit");
+  await f.done("audit", { candidate, verdict: "pass" });
+  const [batch] = f.pending().batches;
+  f.call("next", batch.id);
+  f.call("ack", batch.id);
+  await f.stop();
+  f.verify("audit");
+  const stop = await f.start();
+  await until(() => f.lines("queue").length === 2);
+  await stop();
+  await f.start();
+  const [follow] = f.pending().batches;
+  const results = f.call("next", follow.id);
+  assert.equal(results.length, 1);
+  assert.deepEqual(results[0].ready, ["draft-docs"]);
+  f.call("ack", follow.id);
+  assert.equal(f.lines("queue").length, 2);
+  f.verify("draft-docs", f.commit(path));
+  await until(() => f.lines("queue").length === 3);
+  const [released] = f.pending().batches;
+  assert.deepEqual(f.call("next", released.id)[0].ready, ["finish"]);
+  assert.equal(f.lines("launches").length, 2);
+});
+
+test("audited plan policy changes block reads and writes before starting another task", async t => {
+  const f = await auditFixture(t);
+  await f.source();
+  await f.dispatch("audit", "--read-only");
+  const { candidate } = f.call("inspect", "audit");
+  await f.done("audit", { candidate, verdict: "changes" });
+  f.terminal("disable");
+  f.terminal("enable", "--auto-review");
+  assert.throws(() => f.call("inspect", "audit"));
+  assert.throws(() => f.verify("audit"));
+  assert.equal(f.pending().active, false);
+  assert.deepEqual(f.call("next", f.pending().batches[0].id), []);
+  assert.equal(f.lines("launches").length, 2);
+});
+
+test("audited reads require an actual inspect command and the original author turn", async t => {
+  const f = await auditFixture(t);
+  await f.source();
+  const first = f.config.thread;
+  await f.dispatch("audit", "--read-only");
+  const { candidate } = f.call("inspect", "audit");
+  await f.done("audit", { candidate, verdict: "pass" }, "skip");
+  assert.equal(f.call("status", "audit").state, "blocked");
+  assert.throws(() => f.verify("audit"));
+  changeTurn(f, first);
+  assert.throws(() => f.call("inspect", "audit"));
+  assert.deepEqual(f.call("next", f.pending().batches[0].id), []);
+  assert.equal(f.step("finish").ready, false);
+});
+
+function changeTurn(f, thread) {
+  const file = readdirSync(f.env.CODEX_HOME, { recursive: true }).find(p => p.endsWith(thread + ".jsonl"));
+  writeFileSync(join(f.env.CODEX_HOME, file), '{"type":"turn_context","payload":{}}\n', { flag: "a" });
+}
+
+test("audited dependencies freeze when a delivered reviewer has started a new turn", async t => {
+  const f = await auditFixture(t);
+  const path = await f.source();
+  await f.dispatch("audit", "--read-only");
+  const { candidate } = f.call("inspect", "audit");
+  await f.done("audit", { candidate, verdict: "pass" });
+  f.verify("audit");
+  f.verify("draft-docs", f.commit(path));
+  assert.equal(f.step("finish").ready, true);
+  changeTurn(f, f.config.thread);
+  assert.equal(f.step("finish").ready, false);
+  assert.throws(() => f.call("dispatch", "finish", ...f.args, "--plan", "sprint"), /not ready/);
+});
+
+test("audited rechecks require both original and repaired candidates", async t => {
+  const f = await auditFixture(t);
+  const path = await f.source();
+  await f.dispatch("audit", "--read-only");
+  const { candidate } = f.call("inspect", "audit");
+  await f.done("audit", { candidate, verdict: "changes" });
+  f.verify("audit");
+  const repair = await f.dispatch("revise");
+  writeFileSync(join(repair.workspace.path, "guide.md"), "Fixed\n");
+  await f.done("revise");
+  const late = join(path, "late");
+  writeFileSync(late, "late");
+  assert.throws(() => f.call("dispatch", "again", ...f.args, "--read-only", "--plan", "sprint"));
+  rmSync(late);
+  await f.dispatch("again", "--read-only");
+  const view = f.call("inspect", "again");
+  await f.done("again", { candidate: view.candidate, verdict: "pass" });
+  writeFileSync(late, "late");
+  assert.throws(() => f.call("inspect", "again"));
+  assert.throws(() => f.verify("again"));
+  assert.equal(f.step("finish").ready, false);
+});
+
+test("audited expiration blocks inspection, verdict and continuation", async t => {
+  const f = await auditFixture(t);
+  await f.source();
+  await f.dispatch("audit", "--read-only");
+  const { candidate } = f.call("inspect", "audit");
+  await f.done("audit", { candidate, verdict: "changes" });
+  f.evaluate(`const {DatabaseSync}=process.getBuiltinModule("node:sqlite");
+    const db=new DatabaseSync(".local/workmux-callback/worker-plans.sqlite");
+    db.exec("UPDATE plans SET created=1");db.close();`);
+  assert.throws(() => f.call("inspect", "audit"));
+  assert.throws(() => f.verify("audit"));
+  assert.equal(f.pending().active, false);
+  assert.deepEqual(f.call("next", f.pending().batches[0].id), []);
+});
+
+test("audited pass wake remains valid across an authorized commit before author verification", async t => {
+  const f = await auditFixture(t);
+  const path = await f.source();
+  await f.dispatch("audit", "--read-only");
+  const { candidate } = f.call("inspect", "audit");
+  await f.done("audit", { candidate, verdict: "pass" });
+  const [batch] = f.pending().batches;
+  f.call("next", batch.id);
+  f.call("ack", batch.id);
+  f.verify("audit");
+  await until(() => f.lines("queue").length === 2);
+  const sha = f.commit(path);
+  const [follow] = f.pending().batches;
+  assert.deepEqual(f.call("next", follow.id).map(e => e.ready), [["draft-docs"]]);
+  assert.equal(f.verify("draft-docs", sha).state, "completed");
+  assert.equal(f.step("finish").ready, true);
+});
+
+test("audited viewer loses access on a new turn even while the listener still sees running", async t => {
+  const f = await auditFixture(t);
+  await f.source();
+  await f.dispatch("audit", "--read-only");
+  f.env.CODEX_THREAD_ID = f.config.thread;
+  assert.ok(f.call("inspect", "audit").candidate);
+  await f.stop();
+  const file = join(f.inbox, "audit.progress");
+  const progress = readFileSync(file);
+  const missing = JSON.parse(progress);
+  delete missing.accepted.turn;
+  writeFileSync(file, JSON.stringify(missing));
+  assert.throws(() => f.call("inspect", "audit"));
+  writeFileSync(file, progress);
+  changeTurn(f, f.config.thread);
+  assert.throws(() => f.call("inspect", "audit"));
+});
+
+for (const fault of ["cut", "pin", "tests"]) {
+  test("audited inspector must return the complete candidate packet " + fault, async t => {
+    const f = await auditFixture(t);
+    await f.source();
+    await f.dispatch("audit", "--read-only");
+    const { candidate } = f.call("inspect", "audit");
+    await f.done("audit", { candidate, verdict: "pass" }, fault);
+    assert.equal(f.call("status", "audit").state, "blocked");
+    assert.throws(() => f.verify("audit"));
+  });
+}
+
+test("audited repair cannot count the inspection itself as the final validation", async t => {
+  const f = await auditFixture(t);
+  await f.source();
+  await f.dispatch("audit", "--read-only");
+  const { candidate } = f.call("inspect", "audit");
+  await f.done("audit", { candidate, verdict: "changes" });
+  f.verify("audit");
+  await f.dispatch("revise");
+  await f.done("revise", {}, "test");
+  assert.equal(f.call("status", "revise").state, "blocked");
+  assert.equal(f.step("again").ready, false);
+});
+
+test("audited dependencies propagate invalidation through completed intermediate steps", async t => {
+  const f = await auditFixture(t, "draft-docs+audit", true);
+  const path = await f.source();
+  await f.dispatch("audit", "--read-only");
+  const reviewer = f.config.thread;
+  const { candidate } = f.call("inspect", "audit");
+  await f.done("audit", { candidate, verdict: "pass" });
+  f.verify("audit");
+  f.verify("draft-docs", f.commit(path));
+  await f.dispatch("finish", "--read-only");
+  await f.done("finish");
+  f.verify("finish");
+  assert.equal(f.step("publish").ready, true);
+  changeTurn(f, reviewer);
+  assert.equal(f.step("publish").ready, false);
+  assert.throws(() => f.call("dispatch", "publish", ...f.args, "--plan", "sprint"), /not ready/);
+  assert.deepEqual(f.call("next", f.pending().batches[0].id), []);
+});
+
+test("audited plans stop if an older listener takes over while creating the worktree", async t => {
+  const f = await auditFixture(t);
+  f.update({ dropAudits: true });
+  assert.throws(() => f.call("dispatch", "draft-docs", ...f.args, "--plan", "sprint"));
+  assert.equal(f.lines("adds").length, 1);
+  assert.equal(f.lines("launches").length, 0);
 });

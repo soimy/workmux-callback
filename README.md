@@ -73,7 +73,9 @@ workmux-callback worker dispatch draft --plan guide --session "$SID" --brief '�
 workmux-callback worker pending guide
 ```
 
-声明计划只登记步骤、依赖和预算。仍需按授权逐项显式派发、独立复核和验收。此版本不会自行执行下一项或提交代码。
+声明计划只登记步骤、依赖和预算。仍需按授权逐项显式派发、独立复核和验收。
+
+需要独立审核并跨回合继续时，创建计划可加 `--audit draft+review+fix+recheck`。审核者用 `worker inspect` 只读核对固定候选。退回后在新工作树修复，复审通过并验收对应提交后才释放依赖。按[独立审核与续接](docs/setup.md#独立审核与续接)区分 `worker next` 和普通只读批次。无需 persistent 模式，监听器不会自行派发或提交。
 
 ## 选择 Worker 引擎和执行方式
 

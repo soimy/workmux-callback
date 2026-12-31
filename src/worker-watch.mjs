@@ -226,8 +226,12 @@ function remind(t, wait, phase) {
 function observeCurrent(t, agents, thread, advisor) {
   const decision = workerDecision(t);
   if (decision) {
-    if (decision.state === "completed") return cleanup(t, decision, true);
-    return;
+    if (decision.state !== "completed") return;
+    if (t.continuation && decision.event && read(t.id + ".continued")?.event !== decision.event) {
+      const delivery = deliverEvent(t, decision);
+      save(t.id + ".continued", { event: decision.event, delivery });
+    }
+    return cleanup(t, decision, true);
   }
   const key = t.id + ".progress";
   const p = read(key) ?? { attempt: t.attempt };
@@ -275,7 +279,7 @@ function observeCurrent(t, agents, thread, advisor) {
   if (local) wait[phase] = "sending";
   if (alert) {
     p.notified[p.stage] = stamp;
-    if (!advisor && p.state === "pending-review" && workerPolicy(t)?.review && !takenOver(t))
+    if (!advisor && !t.continuation && p.state === "pending-review" && workerPolicy(t)?.review && !takenOver(t))
       p.reviewRequested = true;
     if (t.plan) p.event = randomUUID();
     p.delivery = "sending";

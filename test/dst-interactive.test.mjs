@@ -29,7 +29,7 @@ const { observeWorker } = await import("../src/worker-watch.mjs");
 const { keep } = await import("../src/worker-cleanup.mjs");
 const { bind, lock } = await import("../src/tickets.mjs");
 const { read, save } = await import("../src/worker-state.mjs");
-const { launch, reserve, reviewWorker, summary, verifyWorker } = await import("../src/workers.mjs");
+const { launch, reserve, reviewWorker, summary, verifyWorker, workerCommand } = await import("../src/workers.mjs");
 
 // The base CLI supports older Node releases than this dsh distribution.
 const nativeTest = dstRuntimeSupported() ? test : test.skip;
@@ -678,7 +678,7 @@ function turn(f, task, paths = task.edits) {
   const observe = () => {
     update();
     observeWorker(task, [], task.thread, task.session);
-    return read("audit.progress");
+    return read(task.id + ".progress");
   };
   return { task, view, file, events, observe, write, update, projectDir, root };
 }
@@ -1096,4 +1096,28 @@ nativeTest("dst verify rechecks the foreground PID after the final workspace sta
   assert.equal(readFileSync("status-checks", "utf8"), "x".repeat(verifyChecks));
   assert.equal(json(join(process.env.HOME, "view")).processInfo.foreground.pid, 1);
   assert.equal(read("audit.decision"), undefined);
+});
+
+nativeTest("audited dst proposals cannot grant workspace write to a repair", async t => {
+  const f = project(t, true);
+  install(f);
+  save("worker-listener", { ...read("worker-listener"), plans: 1, audits: 1 });
+  const plan = { steps: "audit", minutes: "15", parallel: "1" };
+  await workerCommand("plan", "guide", { ...plan, audit: "audit+review+fix+again" });
+  assert.throws(() => reserve("audit", { ...editRequest, plan: "guide" }), /Repairs/);
+  assert.equal(read("audit.worker"), undefined);
+  await workerCommand("plan", "notes", { ...plan, steps: "update", audit: "update+check" });
+  const request = { ...editRequest, plan: "notes" };
+  const { task } = reserve("update", request);
+  launch(task, request);
+  const { events, view, write, observe } = turn(f, task);
+  view.records[0].state = "done";
+  write(events);
+  assert.equal(observe().state, "pending-apply");
+  const { batches, steps } = await workerCommand("pending", "notes", {});
+  assert.equal(steps[1].ready, false);
+  assert.equal(batches[0].action, "next");
+  const [item] = await workerCommand("next", batches[0].id, {});
+  assert.equal(item.state, "pending-apply");
+  assert.equal(read("update.apply"), undefined);
 });

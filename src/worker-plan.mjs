@@ -45,7 +45,24 @@ export function parsePlan(name, options, now = Date.now()) {
     seen.add(id);
     return { id, needs };
   });
-  return { name, steps, deadline, parallel };
+  const plan = { name, steps, deadline, parallel };
+  const audit = option("audit");
+  if (audit !== undefined) {
+    if (typeof audit !== "string") throw new Error("Invalid Worker audit chain.");
+    const original = new Set(seen);
+    plan.audits = audit.split(",", maxSteps + 1).map(item => {
+      const ids = item.split("+", 5);
+      if (![2, 4].includes(ids.length) || !original.delete(ids[0]))
+        throw new Error("Expected a development step and an independent reviewer, optionally a repair and recheck.");
+      for (const id of ids.slice(1)) {
+        checkName(id);
+        if (seen.has(id) || seen.size >= maxSteps) throw new Error("Invalid or reused audit step.");
+        seen.add(id);
+      }
+      return ids;
+    });
+  }
+  return plan;
 }
 
 export function canStart(plan, id, states, now = Date.now()) {
