@@ -3007,3 +3007,88 @@ test("audited plans stop if an older listener takes over while creating the work
   assert.equal(f.lines("adds").length, 1);
   assert.equal(f.lines("launches").length, 0);
 });
+
+for (const next of [false, true]) {
+  test("a claimed " + (next ? "continuation" : "ordinary batch") +
+    " tracks only verified progress across the 310/444 second timeline", async t => {
+    const f = next ? await auditFixture(t) : await plannedFixture(t);
+    if (next) {
+      await f.source();
+      await f.dispatch("audit", "--read-only");
+      await f.done("audit", { candidate: f.call("inspect", "audit").candidate, verdict: "pass" });
+    } else {
+      f.dispatch("draft-docs");
+      await until(() => f.progress().delivery === "queued");
+    }
+    await f.stop();
+    const current = () => f.call("pending", "sprint");
+    const batch = current().batches[0].id;
+    const deadline = current().deadline;
+    assert.ok(f.call(next ? "next" : "collect", batch).length);
+    const start = current().batches[0].claimed;
+    const module = pathToFileURL(resolve(import.meta.dirname, "../src/worker-inbox.mjs")).href;
+    const check = seconds => f.evaluate(`
+      import { remindBatches } from "${module}";
+      Date.now = () => ${start + seconds * 1000};
+      remindBatches(process.env.CODEX_THREAD_ID);`);
+    const task = next ? "audit" : "draft-docs";
+    const worker = pathToFileURL(resolve(import.meta.dirname, "../src/workers.mjs")).href;
+    f.evaluate(`import { workerCommand } from "${worker}";
+      Date.now = () => ${start + 200000};
+      await workerCommand("verify", "${task}", { checks: "Independent review" });`);
+    check(310);
+    check(444);
+    assert.equal(current().batches[0].reminded, null);
+    assert.equal(current().deadline, deadline);
+    f.call("ack", batch);
+    check(800);
+    assert.deepEqual(current().batches, []);
+    assert.equal(f.lines("notifications").length, 0);
+  });
+}
+
+test("a stalled claim reminds only once after restart and ACK only records receipt", async t => {
+  const f = await plannedFixture(t);
+  f.dispatch("draft-docs");
+  await until(() => f.progress().delivery === "queued");
+  await f.stop();
+  const batch = f.wake();
+  f.call("collect", batch);
+  f.db("UPDATE batches SET claimed=claimed-310000");
+  const m = pathToFileURL(resolve(import.meta.dirname, "../src/worker-inbox.mjs")).href;
+  const check = () => f.evaluate(`import { remindBatches } from "${m}";
+    remindBatches(process.env.CODEX_THREAD_ID);`);
+  check();
+  check();
+  assert.equal(f.lines("notifications").length, 1);
+  f.call("ack", batch);
+  check();
+  assert.equal(f.lines("notifications").length, 1);
+  assert.equal(f.call("status", "draft-docs").state, "pending-review");
+  assert.equal(f.lines("queue").length, 1);
+});
+
+test("a continuation after audit tracks verified progress on its ready author", async t => {
+  const f = await auditFixture(t);
+  const path = await f.source();
+  await f.dispatch("audit", "--read-only");
+  await f.done("audit", { candidate: f.call("inspect", "audit").candidate, verdict: "pass" });
+  const first = f.pending().batches[0].id;
+  f.call("next", first);
+  f.call("ack", first);
+  f.verify("audit");
+  await until(() => f.pending().batches.length === 1);
+  await f.stop();
+  const id = f.pending().batches[0].id;
+  assert.deepEqual(f.call("next", id)[0].ready, ["draft-docs"]);
+  const claimed = f.pending().batches[0].claimed;
+  const src = new URL("../src/", import.meta.url);
+  const commit = f.commit(path);
+  f.evaluate(`import { workerCommand } from "${src}workers.mjs";
+    import { remindBatches } from "${src}worker-inbox.mjs";
+    Date.now = () => ${claimed + 200000};
+    await workerCommand("verify", "draft-docs", { checks: "Independent review", commit: "${commit}" });
+    Date.now = () => ${claimed + 310000};
+    remindBatches(process.env.CODEX_THREAD_ID);`);
+  assert.equal(f.pending().batches[0].reminded, null);
+});

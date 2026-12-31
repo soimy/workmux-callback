@@ -13,7 +13,7 @@ process.env.GIT_CONFIG_NOSYSTEM = "1";
 const { digest } = await import("../src/local-policy.mjs");
 const { candidateSnapshot } = await import("../src/worker-candidate.mjs");
 const { workflowStore } = await import("../src/workflow-store.mjs");
-const { enqueue, startJob, reconcileJob, returnJob, acceptJob, retireTree, retireWindow, resource } =
+const { enqueue, startJob, reconcileJob, returnJob, acceptJob, retireTree, retireWindow, recoverJob, resource } =
   await import("../src/workflow-resources.mjs");
 
 const cap = { developer: 2, reviewer: 2, trees: 5, windows: 6 };
@@ -293,4 +293,48 @@ test("a queued new round rechecks the original writer immediately before launch"
   ctx.observe = job => ({ ...observe(job), released: false });
   assert.throws(() => launch("again"));
   assert.equal(calls.length, 1);
+});
+
+test("a lost launch response needs a verified original handle, never a second launch", t => {
+  const { db, ctx, queue, launch, calls } = fixture(t);
+  queue("lost");
+  const real = ctx.launch;
+  let handle;
+  ctx.launch = j => {
+    handle = real(j);
+    throw Error("lost");
+  };
+  assert.throws(() => launch("lost"), /lost/);
+  const job = resource(db, "lost");
+  ctx.find = () => ({ instance: "other" });
+  assert.throws(() => recoverJob(db, ctx, job));
+  ctx.find = () => handle;
+  assert.equal(recoverJob(db, ctx, job).state, "running");
+  assert.throws(() => recoverJob(db, ctx, job));
+  assert.equal(calls.length, 1);
+});
+
+test("lost final acknowledgement of removal rechecks absence and the retained branch", t => {
+  const { db, ctx, git, queue, launch, end } = fixture(t);
+  queue("removed");
+  const job = launch("removed");
+  const { path, name } = job.workspace;
+  writeFileSync(join(path, "a"), "new");
+  const closed = end(job);
+  git("-C", path, "commit", "-qam", "candidate");
+  const commit = git("-C", path, "rev-parse", "HEAD");
+  ctx.verify = j => ({ attempt: j.attempt, candidate: j.candidate, verdict: "pass", commit, dependencies: 0 });
+  const accepted = acceptJob(db, ctx, closed);
+  ctx.treeDelay = 0;
+  ctx.check = (j, action) => action !== "removed";
+  assert.throws(() => retireTree(db, ctx, accepted));
+  const removing = resource(db, job.id);
+  assert.equal(removing.state, "removing");
+  assert.equal(removing.tree, true);
+  ctx.check = () => true;
+  mkdirSync(path);
+  assert.throws(() => recoverJob(db, ctx, removing));
+  rmSync(path, { recursive: true });
+  assert.equal(recoverJob(db, ctx, removing).tree, false);
+  assert.equal(git("rev-parse", name), commit);
 });

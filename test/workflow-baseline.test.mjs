@@ -152,3 +152,13 @@ test("published totals and nested batches stay separate across 101 turns and 45 
   assert.equal(late.uncached + valid.uncached, 743699);
   assert.equal(incomplete + missingTurns, 0);
 });
+
+test("pure progress calls are included in coordinator totals and exposed for L3", t => {
+  const { db, file, record, turn } = sample(t);
+  turn.run("a", 1, "progress", 10, null);
+  record.run("a", 1, "progress", 3, 2, 1);
+  db.close();
+  const stats = replayUsage(file);
+  assert.equal(stats.progress, 1);
+  assert.equal(stats.coordinator.calls, 1);
+});

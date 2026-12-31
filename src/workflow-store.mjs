@@ -11,6 +11,21 @@ export function workflowStore(readOnly = false) {
   try {
     db.exec("PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=5000");
     if (!readOnly) db.exec(`
+      CREATE TABLE IF NOT EXISTS flows (
+        repo TEXT, plan TEXT, data TEXT NOT NULL, PRIMARY KEY(repo,plan)
+      );
+      CREATE TABLE IF NOT EXISTS flow_events (
+        scope TEXT, source TEXT, id TEXT, PRIMARY KEY(scope,source,id)
+      );
+      CREATE TABLE IF NOT EXISTS flow_evidence (
+        scope TEXT, task TEXT, id TEXT PRIMARY KEY, data TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS flow_checks (
+        attempt TEXT, kind TEXT, receipt TEXT NOT NULL, PRIMARY KEY(attempt,kind)
+      );
+      CREATE TABLE IF NOT EXISTS effects (
+        scope TEXT, id TEXT PRIMARY KEY, intent TEXT NOT NULL, confirmed INTEGER
+      );
       CREATE TABLE IF NOT EXISTS allocations (
         repo TEXT, id TEXT, data TEXT NOT NULL, PRIMARY KEY(repo,id)
       );

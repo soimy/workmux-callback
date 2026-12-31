@@ -142,7 +142,7 @@ function matchReceipt(task, id, items, reservation) {
     commits = reservation ? storedReviewCommits(task, reservation) : reviewCommits(task);
   if (commits) return { turn: turn.turn_id, commits,
     inspect: task.pin && msg.item.content[0].text.split("\n").find(line =>
-      line.includes(" worker inspect " + task.id + " --repo ")) };
+      line.includes((task.workflow === 1 ? " workflow inspect " : " worker inspect ") + task.id + " --repo ")) };
 }
 
 const rejected = (code) => ({ passed: false, failure: failure(code) });

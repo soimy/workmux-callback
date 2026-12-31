@@ -214,7 +214,7 @@ export function retireTree(db, ctx, expected) {
   const job = current(db, ctx, expected, "retire", "accepted");
   requireJob(Number.isSafeInteger(ctx.treeDelay) && ctx.treeDelay >= 0 &&
     ctx.now() - job.accepted >= ctx.treeDelay);
-  const { path, name } = job.workspace;
+  const { path } = job.workspace;
   const view = candidateSnapshot(job, job.commit);
   const review = verdict(ctx, job, "pass");
   requireJob(review.dependencies === 0 && review.commit === job.commit && view.hash === job.candidate);
@@ -228,10 +228,27 @@ export function retireTree(db, ctx, expected) {
   current(db, ctx, reserved, "retire", "removing");
   view.unchanged();
   run("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "worktree", "remove", "--", path]);
+  return recoverJob(db, ctx, reserved);
+}
+
+// A lookup may prove an earlier side effect, never perform it a second time.
+export function recoverJob(db, ctx, expected) {
+  if (expected.state === "starting") {
+    const job = current(db, ctx, expected, "recover", "starting");
+    requireJob(!job.tree || job.workspace);
+    const handle = ctx.find(job);
+    requireJob(handle?.instance === job.attempt);
+    return atomic(db, () => {
+      current(db, ctx, job, "recover", "starting");
+      return save(db, job, { handle, previous: undefined, state: "running" });
+    });
+  }
+  const job = current(db, ctx, expected, "removed", "removing");
+  const { name, path } = job.workspace;
   requireJob(!worktree(name) && !lstatSync(path, { throwIfNoEntry: false }) &&
     run("git", ["rev-parse", "refs/heads/" + name]).trim() === job.commit);
   return atomic(db, () => {
-    current(db, ctx, reserved, "removed", "removing");
+    current(db, ctx, job, "removed", "removing");
     return save(db, job, { state: "removed", tree: false });
   });
 }

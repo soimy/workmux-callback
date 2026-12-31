@@ -48,10 +48,14 @@ export function replayUsage(file) {
     const turns = unique(db.prepare("SELECT thread,turn,role,started,batch FROM turns").iterate(), key);
     const batches = unique(db.prepare("SELECT id,sent,ack,expires FROM callbacks").iterate(), r => r.id);
     const stats = { coordinator: counters(), worker: counters(), total: counters(),
-      unmatched: counters(), incomplete: 0, missingTurns: 0, callbacks: {} };
+      unmatched: counters(), progress: 0, incomplete: 0, missingTurns: 0, callbacks: {} };
     for (const type of ["late", "expired", "valid", "unknown"])
       stats.callbacks[type] = { turns: 0, ...counters() };
     for (const t of turns.values()) {
+      if (t.role === "progress") {
+        t.role = "coordinator";
+        t.progress = true;
+      }
       if (t.role === "coordinator" && t.batch !== null) {
         t.bucket = stats.callbacks[classify(batches.get(t.batch), t.started)];
         t.bucket.turns++;
@@ -70,6 +74,7 @@ export function replayUsage(file) {
         add(stats.unmatched, row);
         continue;
       }
+      if (t.progress) stats.progress++;
       t.matched = true;
       add(stats[t.role], row);
       add(stats.total, row);

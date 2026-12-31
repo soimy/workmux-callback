@@ -312,6 +312,34 @@ export function deliverEvent(t, p) {
   return result;
 }
 
+// A later event can replace members.batch. Keep the original claimed attempts immutable.
+function stalled(db, key, thread, now) {
+  const rows = db.prepare(`SELECT id, claimed FROM batches WHERE scope IN (?,?) AND ack IS NULL
+    AND reminded IS NULL AND coalesce(claimed,since)<=?`).all(key, nextScope(key), now - overdue);
+  const tracked = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='claimed_items'").get();
+  let count = 0;
+  for (const batch of rows) {
+    if (batch.claimed && tracked) {
+      const items = db.prepare("SELECT * FROM claimed_items WHERE batch=?").all(batch.id);
+      const recent = items.some(row => {
+        try {
+          const t = member(row, thread);
+          const d = workerDecision(t);
+          return d?.state === "completed" && Number.isSafeInteger(d.verifiedAt) &&
+            d.verifiedAt >= batch.claimed && d.verifiedAt <= now && d.verifiedAt > now - overdue &&
+            (workerPolicy()?.id ?? null) === (t.policy ?? null) && !planBlocked(t);
+        } catch {
+          return false;
+        }
+      });
+      if (recent) continue;
+    }
+    db.prepare("UPDATE batches SET reminded=? WHERE id=?").run(now, batch.id);
+    count++;
+  }
+  return count;
+}
+
 export function remindBatches(thread) {
   const now = Date.now();
   const { expired, count } = transaction(thread, (db, key) => {
@@ -326,9 +354,7 @@ export function remindBatches(thread) {
         expired = true;
       }
     }
-    const count = db.prepare(`UPDATE batches SET reminded=? WHERE scope IN (?,?) AND ack IS NULL AND reminded IS NULL
-      AND coalesce(claimed,since)<=?`).run(now, key, nextScope(key), now - overdue).changes;
-    return { expired, count };
+    return { expired, count: stalled(db, key, thread, now) };
   });
   if (expired) notify("Worker", "本地计划已到期，已停止新步骤。运行中的进程仍需核对。");
   if (count) notify("Worker", "仍有批次未领取或未确认，请在原主目录核对待办。");
@@ -438,6 +464,19 @@ export function planCommand(action, id, options, thread, currentEvent) {
     }
     db.prepare("UPDATE members SET batch=? WHERE scope=? AND event IS NOT NULL AND batch IS ?")
       .run(id, key, pending);
+    if (events.length) {
+      db.exec(`CREATE TABLE IF NOT EXISTS claimed_items (
+        batch TEXT, plan TEXT, id TEXT, attempt TEXT, PRIMARY KEY(batch,id))`);
+      const insert = db.prepare("INSERT OR IGNORE INTO claimed_items VALUES(?,?,?,?)");
+      const target = db.prepare("SELECT attempt FROM members WHERE scope=? AND plan=? AND id=?");
+      for (const event of events) {
+        insert.run(id, event.plan, event.id, event.attempt);
+        for (const ready of event.ready ?? []) {
+          const attempt = target.get(key, event.plan, ready)?.attempt;
+          if (attempt) insert.run(id, event.plan, ready, attempt);
+        }
+      }
+    }
     db.prepare("UPDATE batches SET claimed=?,reminded=NULL,ack=? WHERE id=?")
       .run(now, events.length ? null : now, id);
     return events;
