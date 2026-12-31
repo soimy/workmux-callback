@@ -48,9 +48,9 @@ const help = `workmux-callback · Workmux → Rex → Codex / agy / dst
   worker status|cancel TASK
   worker review NAME [--commit SHA]
   worker verify NAME --checks TEXT [--commit SHA]
-  worker enable [--auto-review] [--auto-cleanup [--delay SECONDS] [--include agy,dst]]
-  worker sweep NAME[,NAME...]
-  worker resources --session NAME|ID
+  worker enable [--auto-review] [--auto-cleanup [--delay SECONDS] [--include agy,dst] [--auto-retire]]
+  worker sweep NAME[,NAME...] [--retire]
+  worker resources --session NAME|ID [--retire]
   worker policy|disable
   worker keep|cleanup TASK
   github dispatch TASK --session NAME|ID --brief TEXT [--title TITLE] [--fix]
@@ -93,6 +93,7 @@ An audit chain reserves extra names in the development slot. Use a read-only Cod
 Only planned audit workflows receive next signals. Never infer permission from a signal.
 Worker automation is off by default. Local maintainers can opt in for new attempts.
 Review is read-only. Cleanup waits 60 seconds by default and preserves all worktrees.
+Preview retired local Codex panes with resources --retire. Failed turns wait three times the delay.
 GitHub polling is read-only. Sending alerts requires github route and --deliver.
 Tasks require separate local enablement. Only a maintainer terminal may grant permissions.
 github tasks shows execution, holdsSlot and previousWorker. Confirmed turns free slots before review.
@@ -162,6 +163,8 @@ async function main() {
       "auto-choose": { type: "boolean" },
       "auto-review": { type: "boolean" },
       "auto-cleanup": { type: "boolean" },
+      "auto-retire": { type: "boolean" },
+      retire: { type: "boolean" },
       delay: { type: "string" },
       request: { type: "string" },
       choose: { type: "string" },
@@ -197,9 +200,9 @@ async function main() {
     const [action, id] = args;
     const allowed = {
       dispatch: ["plan", "session", "brief", "title", "read-only", "agent", "edit", "test-file", "interactive", "headless", "model", "effort"],
-      enable: ["auto-review", "auto-cleanup", "delay", "include"],
-      sweep: [],
-      resources: ["session"],
+      enable: ["auto-review", "auto-cleanup", "delay", "include", "auto-retire"],
+      sweep: ["retire"],
+      resources: ["session", "retire"],
       plan: ["steps", "minutes", "parallel", "audit"],
       next: [],
       inspect: [],

@@ -179,6 +179,10 @@ export function completedAudit(t, decision) {
   return view.current;
 }
 
+export function returnedAudit(t) {
+  reviewed(t, capture(t), "changes");
+}
+
 export function auditDecision(t) {
   if (!t.chain || t.sandbox !== "read-only" || t.agent !== "codex") return;
   const p = read(t.id + ".progress");

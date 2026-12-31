@@ -169,11 +169,10 @@ function changes(path, sha, commit, { watched, disk, directories }) {
       afterMode,
     }));
   }
-  requireValid(files.length);
-  return Object.freeze(files);
+  return { files: Object.freeze(files), index };
 }
 
-function capture(t, commit) {
+function capture(t, commit, retiring = false) {
   const { path, name, sha } = t.workspace;
   const primary = process.cwd();
   const head = commit === undefined ? sha : commit;
@@ -183,7 +182,7 @@ function capture(t, commit) {
     commit !== sha && realpathSync(path) === path && !process.env.GIT_INDEX_FILE);
   const { dir, sameHead } = checkWorkspaceLocation(t, head);
   const state = inventory(path, dir);
-  const files = changes(path, sha, commit, state);
+  const { files, index } = changes(path, sha, commit, state);
   requireValid(checkWorkspaceLocation(t, head).dir === dir);
   function unchanged() {
     try {
@@ -198,16 +197,23 @@ function capture(t, commit) {
       throw new Error("Worker candidate changed.");
     }
   }
-  const hash = digest([sha, files]);
+  const hash = digest(retiring ? [sha, files, [...index]] : [sha, files]);
   unchanged();
   return { hash, files, unchanged };
 }
 
 export function candidateSnapshot(t, commit) {
   try {
-    return capture(t, commit);
+    const result = capture(t, commit);
+    requireValid(result.files.length);
+    return result;
   } catch {
     // Filesystem and Git errors may carry private paths, stderr and raw data.
     throw new Error("Cannot verify Worker candidate.");
   }
+}
+
+// A cancelled or unsuccessful turn can leave an unchanged working tree.
+export function retirementSnapshot(t, commit) {
+  return capture(t, commit, true);
 }

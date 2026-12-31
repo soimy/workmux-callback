@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -326,5 +326,157 @@ test("manual keep wins over deferred checks", (t) => {
   f.sweep();
   f.sweep(false);
   assert.equal(f.status().reason, "takeover");
+  assert.equal(f.closes, 0);
+});
+
+const { pinRetirement, lateCancellation } = await import("../src/worker-retirement.mjs");
+function cancelled(t, late = false) {
+  const f = fixture(t, 60, 10);
+  f.task.stage = "registration";
+  f.policy.retire = true;
+  writePolicy(".workers", f.policy);
+  f.decision = { state: "cancelled", cancelledAt: now - 60000, attempt: f.task.attempt };
+  save("sample.worker", f.task);
+  save("sample.decision", f.decision);
+  const p = { ...read("sample.progress"), at: now - 60000, stage: "done" };
+  if (late) {
+    const { report, ...working } = p;
+    Object.assign(working, { state: "running", stage: "working" });
+    save("sample.progress", working);
+    lateCancellation(f.task, working, f.decision, { state: p.state, stage: p.stage, report });
+    f.now += 12000;
+  } else {
+    pinRetirement(f.task, p);
+    save("sample.progress", p);
+  }
+  f.named = (preview = false, current = () => true) =>
+    cleanup(f.task, f.decision, true, f.policy, current, preview ? "preview" : "retire");
+  return f;
+}
+
+test("Retirement pins commandless reports even before serialization", t => {
+  const f = cancelled(t);
+  const p = read("sample.progress");
+  p.report.checked = undefined;
+  delete p.retirementHash;
+  pinRetirement(f.task, p);
+  assert.ok(p.retirementHash);
+});
+
+test("Retirement never adopts later transcript edits during a named sweep", t => {
+  const f = cancelled(t);
+  const file = readFileSync(f.file, "utf8");
+  writeFileSync(f.file, file.replace('"type":"task_complete"', '"extra":true,"type":"task_complete"'));
+  assert.equal(f.named(true)?.state, "retained");
+  f.named();
+  assert.equal(f.closes, 0);
+});
+
+test("Retirement keeps a late cancellation linked to the original observation", t => {
+  const f = cancelled(t, true);
+  const p = read("sample.progress");
+  assert.equal(p.state, "running");
+  assert.equal(f.named(true).state, "ready");
+  p.accepted.turn = randomUUID();
+  save("sample.progress", p);
+  f.named();
+  assert.equal(f.closes, 0);
+});
+
+test("Retirement cannot replace a failed first observation with later evidence", t => {
+  const f = cancelled(t);
+  const { report, accepted, attempt, window, pane } = read("sample.progress");
+  const p = { accepted, attempt, window, pane, state: "running", stage: "working" };
+  save("sample.progress", p);
+  const finish = () => lateCancellation(f.task, p, f.decision, { state: "pending-review", stage: "done", report });
+  const file = readFileSync(f.file);
+  writeFileSync(f.file, "");
+  finish();
+  writeFileSync(f.file, file);
+  finish();
+  f.now += 12000;
+  f.named();
+  assert.equal(f.closes, 0);
+  assert.deepEqual(read("sample.progress"), p);
+});
+
+for (const [name, change] of Object.entries({
+  draft: f => { f.input = true; },
+  owner: f => { f.pid++; },
+  base: f => { f.base = "advanced"; },
+})) test("Retirement catches a changed " + name + " during the second listener check", t => {
+  const f = cancelled(t);
+  let checks = 0;
+  f.named(false, () => { if (++checks === 2) change(f); return true; });
+  assert.equal(checks, 2);
+  assert.equal(f.closes, 0);
+});
+
+for (const [name, change] of Object.entries({
+  focus: f => { f.focus = true; },
+  policy: () => writePolicy(".workers"),
+  keep: f => keep(f.task, "takeover"),
+  decision: f => save("sample.decision", { ...f.decision, cancelledAt: 0 }),
+  turn: f => writeFileSync(f.file, ""),
+})) test("Retirement rechecks " + name + " after slow final listener validation", t => {
+  const f = cancelled(t);
+  assert.equal(f.named(true).state, "ready");
+  const result = f.named(true, () => { change(f); return true; });
+  assert.notEqual(result.state, "ready");
+  f.named();
+  assert.equal(f.closes, 0);
+});
+
+test("Retirement rechecks actual auto authorization and preserves an uncertain close", t => {
+  const f = cancelled(t);
+  cleanup(f.task, f.decision, true);
+  assert.equal(f.closes, 1);
+  assert.equal(read("sample.intent").state, "unconfirmed");
+  cleanup(f.task, f.decision, true);
+  f.named();
+  assert.equal(f.closes, 1);
+  f.absent = true;
+  cleanup(f.task, f.decision, true);
+  assert.equal(read("sample.resource").state, "cleaned");
+  assert.deepEqual(read("sample.decision"), f.decision);
+});
+
+for (const [name, change] of Object.entries({
+  "new owner": f => { f.pid++; },
+  "new done time": f => { f.agent.updated_ts = seconds; },
+  "changed working state": f => { f.agent.status = "working"; },
+  "changed head": f => { f.base = "advanced"; },
+  "revoked policy": () => writePolicy(".workers"),
+})) test("Retirement rejects " + name + " during the final screen read", t => {
+  const f = cancelled(t);
+  f.onFormat = n => { if (n === 3) change(f); };
+  f.named();
+  assert.equal(f.screens, 3);
+  assert.equal(f.closes, 0);
+});
+
+test("Retirement checks strict turn termination and never closes a draft or a taken-over pane", t => {
+  const f = cancelled(t);
+  const rows = readFileSync(f.file, "utf8").trim().split("\n").map(s => JSON.parse(s));
+  const original = rows.pop();
+  const p = read("sample.progress");
+  delete p.retirementHash;
+  delete p.retirementReceipt;
+  save("sample.progress", p);
+  for (const item of [
+    { type: "turn_context", payload: { turn_id: randomUUID() } },
+    { type: "event_msg", payload: { type: "item_started", turn_id: p.accepted.turn,
+      item: { type: "CommandExecution", id: "unfinished" } } },
+    { type: "event_msg", payload: { type: "turn_aborted", turn_id: p.accepted.turn } },
+  ]) {
+    writeFileSync(f.file, [...rows, item, original].map(s => JSON.stringify(s)).join("\n") + "\n");
+    assert.equal(f.named().state, "retained");
+  }
+  writeFileSync(f.file, [...rows, original].map(s => JSON.stringify(s)).join("\n") + "\n");
+  f.input = true;
+  assert.equal(f.named().state, "deferred");
+  f.input = false;
+  keep(f.task, "takeover");
+  assert.equal(f.named().reason, "takeover");
   assert.equal(f.closes, 0);
 });

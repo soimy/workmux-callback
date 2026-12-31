@@ -8,10 +8,10 @@ import { program } from "./headless.mjs";
 import { applyInteractive } from "./interactive-apply.mjs";
 import { agyCommand, agyOptions } from "./agy-interactive.mjs";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   local,
+  listener,
   read,
   save,
   bindingID,
@@ -25,7 +25,7 @@ import { operator } from "./local-policy.mjs";
 import { auditDecision, auditPrompt, checkAudit, inspectCandidate, prepareAudit } from "./worker-audit.mjs";
 import { cleanup, keep, resource, takenOver } from "./worker-cleanup.mjs";
 import { background, resolveSession, run, uuid } from "./runtime.mjs";
-import { checkInbox, lock, requireCoordinator, running } from "./tickets.mjs";
+import { checkInbox, requireCoordinator } from "./tickets.mjs";
 import { checkWorkspace, createWorkspace, worktree } from "./workspace.mjs";
 import { sensitive } from "./prompt.mjs";
 import { hash, evidence, nativeReceipt, nativeReport } from "./worker-receipt.mjs";
@@ -49,12 +49,6 @@ function owner(expected) {
   }
   if (!uuid.test(process.env.CODEX_THREAD_ID)) throw new Error("Run inside the bound coordinator.");
   return requireCoordinator(process.env.CODEX_THREAD_ID);
-}
-
-function listener(session) {
-  const live = read("worker-listener");
-  if (live?.session === session && running() && String(live.pid) === readFileSync(lock, "utf8"))
-    return live;
 }
 
 function prompt(t, brief, scope) {
@@ -362,7 +356,7 @@ function permissionStatus(t, wait) {
   };
 }
 
-export function summary(t) {
+export function summary(t, inventory = false) {
   const observation = read(t.id + ".progress");
   const decision = workerDecision(t);
   const live = listener(t.session);
@@ -377,7 +371,7 @@ export function summary(t) {
   const retained = wait && takenOver(t);
   // A live TUI can acquire another user turn after the listener has saved a report.
   // Redact stale evidence in this view without changing the listener's receipt.
-  if (t.interactive && !decision && (
+  if (!inventory && t.interactive && !decision && (
     (progress?.state === "pending-review" && (takenOver(t) || !evidence(t, progress))) ||
     (progress?.state === "pending-apply" && !proposalCurrent(t, progress))
   )) {
@@ -420,7 +414,7 @@ export function summary(t) {
     delivery: progress?.delivery,
     reviewRequested: progress?.reviewRequested,
     resource: resource(t, decision, state),
-    report: displayReport(t, progress),
+    report: inventory ? undefined : displayReport(t, progress),
     commit: decision?.commit,
     checks: decision?.checks,
   };
@@ -456,7 +450,9 @@ export function cancelWorker(id) {
   if (!t) return;
   const decision = workerDecision(t);
   if (decision?.state === "completed") keep(t, "cancelled");
-  else if (!decision) save(id + ".decision", { state: "cancelled", attempt: t.attempt }, true);
+  else if (!decision) save(id + ".decision", {
+    state: "cancelled", attempt: t.attempt, cancelledAt: Date.now(),
+  }, true);
 }
 
 function checkDelivery(t, commit) {
@@ -649,20 +645,27 @@ function currentEvent(t, p) {
 }
 
 // Show only owned, still visible local tabs. Dashboard age alone grants no rights.
-function resources(target) {
+function resources(target, retire) {
   if (!process.env.CODEX_THREAD_ID) operator();
   checkInbox();
   const thread = requireCoordinator(process.env.CODEX_THREAD_ID || undefined);
   const binding = bindingID();
   const session = rexSession(resolveSession(target));
-  if (!listener(session.session_id)) throw new Error("Expected the bound listener session.");
+  const live = listener(session.session_id);
+  if (!live) throw new Error("Expected the bound listener session.");
+  const policy = retire && workerPolicy();
+  if (retire && !policy?.cleanup) throw new Error("Expected enabled cleanup.");
   const result = [];
   for (const t of managedWorkers(true)) {
     if (!local.test(t.id) || uuid.test(t.id) || t.binding !== binding || t.thread !== thread ||
         t.session !== session.session_id || !t.pane || !t.window ||
         workerWindow(t, session) !== t.window) continue;
-    const { id, label, agent, state, delivery, resource: r } = summary(t);
+    if (retire && (t.agent !== "codex" || t.interactive)) continue;
+    const { id, label, agent, state, delivery, resource: r } = summary(t, true);
+    const preview = retire && cleanup(t, workerDecision(t), true, policy,
+      () => isDeepStrictEqual(live, listener(t.session)), "preview");
     result.push({ id, label, agent, state, delivery, foreground: session.active_window_id === t.window,
+      retirement: preview && { state: preview.state, reason: preview.reason, due: preview.due },
       resource: { state: r.state, reason: r.reason, due: r.due } });
   }
   return result;
@@ -670,7 +673,7 @@ function resources(target) {
 
 // One maintainer request, one set of pinned local attempts. No saved policy or
 // task is rewritten, and an old plan never gains execution or review rights.
-function sweep(list) {
+function sweep(list, retire) {
   operator();
   checkInbox();
   const policy = workerPolicy();
@@ -680,10 +683,12 @@ function sweep(list) {
     throw new Error("Expected enabled cleanup and up to 32 distinct local Worker names.");
   const tasks = names.map((name) => {
     const task = current(name, undefined, true);
+    if (retire && (task.agent !== "codex" || task.interactive))
+      throw new Error("Retirement requires local Codex Workers only.");
     const decision = workerDecision(task);
     const live = listener(task.session);
-    if (!live || decision?.state !== "completed" ||
-        !Number.isSafeInteger(decision.verifiedAt))
+    if (!live || (!retire && (decision?.state !== "completed" ||
+        !Number.isSafeInteger(decision.verifiedAt))))
       throw new Error("Expected verified Workers in the bound listener session.");
     return { task, decision, live };
   });
@@ -691,14 +696,14 @@ function sweep(list) {
     const listenerCurrent = () => isDeepStrictEqual(listener(task.session), live);
     if (!listenerCurrent() || !isDeepStrictEqual(workerPolicy(), policy))
       throw new Error("Listener or policy changed during sweep.");
-    cleanup(task, decision, true, policy, listenerCurrent);
-    return { id: task.id, resource: resource(task, decision, undefined, policy) };
+    const result = cleanup(task, decision, true, policy, listenerCurrent, retire ? "retire" : undefined);
+    return { id: task.id, resource: (retire && result) || resource(task, decision, undefined, policy, retire) };
   });
 }
 
 export async function workerCommand(action, id, options) {
-  if (action === "resources") return resources(options.session);
-  if (action === "sweep") return sweep(id);
+  if (action === "resources") return resources(options.session, options.retire);
+  if (action === "sweep") return sweep(id, options.retire);
   if (["policy", "enable", "disable"].includes(action)) return configureWorker(action, options);
   if (action === "inspect") return inspectCandidate(id, checkStep);
   if (["plan", "pending", "collect", "next", "ack"].includes(action))

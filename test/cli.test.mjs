@@ -933,8 +933,14 @@ function workerProject(t) {
         env: { ...env, CODEX_THREAD_ID: "", TERMINAL: "1" },
       }),
     );
+  // Fixture writes share the plan database with the running listener.
+  const db = (sql) => f.evaluate(`const {DatabaseSync}=process.getBuiltinModule("node:sqlite");
+    const db=new DatabaseSync(".local/workmux-callback/worker-plans.sqlite");
+    db.exec("PRAGMA busy_timeout=2000");
+    db.exec(${JSON.stringify(sql)});db.close();`);
   return {
     ...f,
+    db,
     terminal,
     config,
     inbox,
@@ -1586,7 +1592,11 @@ test("a terminal can dispatch a read-only dst Worker under an agy advisor withou
   assert.equal(f.cmd("verify", "--thread", id, "--checks", "Reviewed").state, "completed");
 });
 
-async function finishedWorker(t, ...flags) {
+function finishedWorker(t, ...flags) {
+  return finishTurn(t, {}, ...flags);
+}
+
+async function finishTurn(t, result, ...flags) {
   const f = workerProject(t);
   if (flags.length) f.terminal("enable", ...flags);
   f.stop = await f.start();
@@ -1603,8 +1613,8 @@ async function finishedWorker(t, ...flags) {
     if (child.exitCode === null) child.kill();
   });
   await until(() => f.lines("launches").length && existsSync(join(f.inbox, "worker-change")));
-  f.record({ done: true });
-  assert.equal((await exit)[0], 0, output);
+  f.record({ done: true, ...result });
+  assert.equal((await exit)[0], result.failed ? 1 : 0, output);
   await until(() => f.progress().delivery === "queued");
   f.verify = () => f.cmd("verify", "--checks", "Independently compared heading");
   f.cleanup = () => f.terminal("cleanup", "draft-docs").resource;
@@ -1697,6 +1707,43 @@ test("Native cleanup requires explicit engine selection and is independent from 
   f.terminal("enable", "--auto-cleanup", "--include", "agy,dst");
   assert.deepEqual(f.terminal("policy").include, ["agy", "dst"]);
   assert.equal(f.terminal("enable", "--auto-cleanup").include, undefined);
+});
+
+test("Retirement is opt-in and never promotes a cancelled task or an active review", async t => {
+  const f = await finishedWorker(t, "--auto-cleanup", "--delay", "1");
+  const preview = () => f.terminal("resources", "--session", f.config.sid, "--retire")[0].retirement;
+  assert.equal(preview().state, "retained");
+  assert.throws(() => f.terminal("enable", "--auto-review", "--auto-retire"));
+  assert.equal(f.cmd("cancel").state, "cancelled");
+  await delay(1600);
+  assert.equal(f.status().resource.state, "retained");
+  assert.equal(preview().state, "ready");
+  assert.throws(() => f.cmd("sweep", "--retire"), /maintainer/);
+  assert.throws(() => f.terminal("sweep", "draft-docs"));
+  const task = JSON.parse(readFileSync(join(f.inbox, "draft-docs.worker")));
+  const native = { ...task, id: "native", agent: "dst", interactive: true, attempt: randomUUID() };
+  writeFileSync(join(f.inbox, "native.worker"), JSON.stringify(native), { mode: 0o600 });
+  assert.throws(() => f.terminal("sweep", "draft-docs,native", "--retire"), /Codex/);
+  assert.equal(f.lines("closes").length, 0);
+  assert.equal(f.terminal("sweep", "draft-docs", "--retire")[0].resource.state, "cleaned");
+  assert.equal(f.status().state, "cancelled");
+  assert.equal(f.lines("closes").length, 1);
+  assert.throws(() => f.verify());
+});
+
+test("Retirement waits triple the configured delay for a failed report and preserves it", async t => {
+  const f = await finishTurn(t, { failed: true }, "--auto-cleanup", "--auto-retire", "--delay", "1");
+  const original = f.progress();
+  assert.equal(f.terminal("policy").retire, true);
+  assert.equal(f.status().state, "blocked");
+  await delay(1400);
+  assert.equal(f.lines("closes").length, 0);
+  assert.equal(f.status().resource.due, original.at + 3000);
+  await until(() => f.status().resource.state === "cleaned");
+  assert.equal(f.lines("closes").length, 1);
+  assert.deepEqual(f.progress(), original);
+  assert.equal(f.status().state, "blocked");
+  assert.equal(existsSync(join(f.inbox, "draft-docs.decision")), false);
 });
 
 test("Worker sweep stops if the listener changes during the screen read", async t => {
@@ -2227,10 +2274,7 @@ async function plannedFixture(t, { automatic = false, queued = true, steps = "dr
     return call("dispatch", id, ...f.args, "--plan", "sprint", "--agent", "dst", "--headless", "--read-only");
   };
   const wake = (n = 0) => f.lines("queue")[n].at(-1).match(/worker collect ([a-f0-9-]{36})/)[1];
-  const db = (sql) => f.evaluate(`const {DatabaseSync}=process.getBuiltinModule("node:sqlite");
-    const db=new DatabaseSync(".local/workmux-callback/worker-plans.sqlite");
-    db.exec(${JSON.stringify(sql)});db.close();`);
-  return { ...f, call, dispatch, stop, wake, db };
+  return { ...f, call, dispatch, stop, wake };
 }
 
 test("a terminal resource hold freezes ordinary dependencies without a manual keep", async t => {
@@ -2470,9 +2514,9 @@ test("a rejected first plan leaves ordinary local dispatch usable", async (t) =>
   assert.match(f.lines("queue")[0].at(-1), /worker status draft-docs/);
 });
 
-async function auditFixture(t, audit = "draft-docs+audit+revise+again", extra = false) {
+async function auditFixture(t, audit = "draft-docs+audit+revise+again", extra = false, retirement = false) {
   const f = workerProject(t);
-  f.terminal("enable", "--auto-review");
+  f.terminal("enable", "--auto-review", ...(retirement ? ["--auto-cleanup", "--auto-retire", "--delay", "1"] : []));
   const stop = await f.start();
   const call = (...args) => JSON.parse(f.run(cli, "worker", ...args));
   call("plan", "sprint", "--steps", "draft-docs,finish:draft-docs" + (extra ? ",publish:finish" : ""),
@@ -2524,6 +2568,109 @@ async function auditFixture(t, audit = "draft-docs+audit+revise+again", extra = 
   const verify = (id, sha) => call("verify", id, "--checks", "Checked title", ...(sha ? ["--commit", sha] : []));
   return { ...f, call, pending, dispatch, done, source, step, commit, verify, stop };
 }
+
+for (const change of [false, true])
+test("Retirement of expired local work requires receipt of the batch and a stable worktree " + change, async t => {
+  const f = await auditFixture(t, undefined, false, true);
+  const path = await f.source();
+  const batch = f.pending().batches[0].id;
+  f.call("next", batch);
+  const preview = () => f.terminal("resources", "--session", f.config.sid, "--retire")[0].retirement;
+  await delay(1200);
+  assert.equal(preview().state, "retained");
+  if (change) writeFileSync(join(path, "guide.md"), "Unrelated edit\n");
+  f.db("UPDATE plans SET created=created-950000");
+  assert.equal(preview().state, "retained");
+  assert.equal(f.lines("closes").length, 0);
+  f.call("ack", batch);
+  if (change) {
+    assert.equal(preview().state, "retained");
+    assert.equal(f.terminal("sweep", "draft-docs", "--retire")[0].resource.state, "retained");
+    assert.equal(f.lines("closes").length, 0);
+  } else {
+    await until(() => f.status().resource.state === "cleaned");
+    assert.equal(f.lines("closes").length, 1);
+    assert.equal(f.status().state, "pending-review");
+    assert.equal(f.step("finish").ready, false);
+  }
+  assert.equal(readFileSync(join(path, "guide.md"), "utf8"), change ? "Unrelated edit\n" : "Guide draft\n");
+});
+
+test("Retirement records a cancelled plan's late finish without delivering a result", async t => {
+  const f = await auditFixture(t, undefined, false, true);
+  await f.dispatch("draft-docs");
+  f.cmd("cancel");
+  const before = f.progress();
+  assert.equal(before.state, "running");
+  assert.equal(f.lines("closes").length, 0);
+  f.record({ done: true });
+  await until(() => f.status().resource.state === "cleaned");
+  assert.equal(f.lines("closes").length, 1);
+  assert.deepEqual(f.progress(), before);
+  assert.equal(f.status().state, "cancelled");
+  assert.equal(f.lines("queue").length, 0);
+  assert.equal(f.step("finish").ready, false);
+});
+
+test("Retirement of a cancelled plan still checks acknowledgment and the reservation", async t => {
+  const f = await auditFixture(t);
+  await f.source();
+  const batch = f.pending().batches[0].id;
+  f.call("next", batch);
+  f.cmd("cancel");
+  f.terminal("enable", "--auto-cleanup", "--delay", "1");
+  await delay(1200);
+  const preview = () => f.terminal("resources", "--session", f.config.sid, "--retire")[0].retirement;
+  assert.equal(preview().state, "retained");
+  f.call("ack", batch);
+  assert.equal(preview().state, "ready");
+  f.db("UPDATE members SET invalid=1");
+  assert.equal(preview().state, "retained");
+  assert.equal(f.lines("closes").length, 0);
+});
+
+test("Retirement preview of a verified commit never invokes a Git clean filter", async t => {
+  const f = await auditFixture(t);
+  const path = await f.source();
+  const original = { ...f.config };
+  await f.dispatch("audit", "--read-only");
+  const { candidate } = f.call("inspect", "audit");
+  await f.done("audit", { verdict: "pass", candidate });
+  f.verify("audit");
+  f.update(original);
+  f.verify("draft-docs", f.commit(path));
+  f.terminal("enable", "--auto-cleanup", "--delay", "1");
+  const attrs = f.git("rev-parse", "--absolute-git-dir").trim();
+  writeFileSync(join(attrs, "info", "attributes"), "guide.md filter=check\n");
+  f.git("config", "filter.check.clean", 'touch "$HOME/filter-triggered" && cat');
+  await delay(1300);
+  writeFileSync(join(path, "guide.md"), "Guide draft\n");
+  const result = f.terminal("resources", "--session", f.config.sid, "--retire");
+  assert.equal(existsSync(join(f.env.HOME, "filter-triggered")), false);
+  assert.equal(result.find(r => r.id === "draft-docs").retirement.state, "ready");
+  assert.equal(f.lines("closes").length, 0);
+});
+
+test("Retirement of a rejected original does not accept it or revoke the repair", async t => {
+  const f = await auditFixture(t, undefined, false, true);
+  const path = await f.source();
+  const original = { ...f.config };
+  const batch = f.pending().batches[0].id;
+  f.call("next", batch);
+  f.call("ack", batch);
+  await f.dispatch("audit", "--read-only");
+  const { candidate } = f.call("inspect", "audit");
+  await f.done("audit", { verdict: "changes", candidate });
+  // The fixture models only one visible tab. Show the original before verification.
+  f.update(original);
+  f.verify("audit");
+  await until(() => f.status().resource.state === "cleaned");
+  assert.equal(f.lines("closes").length, 1);
+  assert.equal(f.status().state, "pending-review");
+  assert.equal(f.step("revise").ready, true);
+  assert.equal(f.step("finish").ready, false);
+  assert.equal(readFileSync(join(path, "guide.md"), "utf8"), "Guide draft\n");
+});
 
 test("audited development gates the downstream slot on independent evidence and the reviewed commit", async t => {
   const f = await auditFixture(t);
@@ -2766,9 +2913,7 @@ test("audited expiration blocks inspection, verdict and continuation", async t =
   await f.dispatch("audit", "--read-only");
   const { candidate } = f.call("inspect", "audit");
   await f.done("audit", { candidate, verdict: "changes" });
-  f.evaluate(`const {DatabaseSync}=process.getBuiltinModule("node:sqlite");
-    const db=new DatabaseSync(".local/workmux-callback/worker-plans.sqlite");
-    db.exec("UPDATE plans SET created=1");db.close();`);
+  f.db("UPDATE plans SET created=1");
   assert.throws(() => f.call("inspect", "audit"));
   assert.throws(() => f.verify("audit"));
   assert.equal(f.pending().active, false);

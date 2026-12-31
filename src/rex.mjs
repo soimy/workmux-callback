@@ -83,14 +83,18 @@ const channel = "(?:[1-9]?[0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])";
 const rgb = `${channel};${channel};${channel}m`;
 const composerColors = new RegExp(String.raw`^\x1b\[0m(\x1b\[38;2;${rgb}\x1b\[48;2;${rgb})`);
 
-function idleRgbComposer(rows, prompt) {
-  // Only the observed width and footer combinations are known to be idle.
+function idleRgbComposer(rows, prompt, agent, complete) {
+  // Older Rex replies omit eof. Keep the calibrated sizes for those frames.
   const widths = { 5: [80, 124, 141], 6: [49, 80] }[rows.length - prompt];
   const colors = composerColors.exec(rows[prompt - 1])?.[1];
   if (!widths || !colors) return false;
   const base = `\x1b[0m${colors}`;
   const width = rows[prompt - 1].length - base.length - "\x1b[0m".length;
-  if (!widths.includes(width)) return false;
+  if (!widths.includes(width)) {
+    if (rows.length - prompt !== 5 || !complete || width < 80 || width > 512) return false;
+    const size = block(agent, "size");
+    if (size?.columns !== width || !Number.isSafeInteger(size.rows) || size.rows < rows.length) return false;
+  }
   const edge = `${base}${" ".repeat(width)}\x1b[0m`;
   const middle =
     `\x1b[0m\x1b[1m${colors}›${base} ` +
@@ -134,6 +138,6 @@ export function idleComposer(agent) {
     [4, 5, 6].includes(rows.length - prompt) &&
     ((rows[prompt] === "\x1b[0m\x1b[1m›\x1b[0m \x1b[0m\x1b[2mAsk Codex to do anything\x1b[0m" &&
       [rows[prompt - 1], rows[prompt + 1]].every((row) => row?.includes("────────"))) ||
-      idleRgbComposer(rows, prompt))
+      idleRgbComposer(rows, prompt, agent, screen.eof === true))
   );
 }

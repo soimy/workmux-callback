@@ -8,7 +8,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { candidateSnapshot } from "../src/worker-candidate.mjs";
+import { candidateSnapshot, retirementSnapshot } from "../src/worker-candidate.mjs";
 
 function project(t, extra = {}) {
   const cwd = process.cwd();
@@ -49,6 +49,18 @@ function project(t, extra = {}) {
   };
   return { file, write, worker, task, commit, snapshot, sha };
 }
+
+test("Retirement pins the index independently of the review candidate", t => {
+  const { task, write, worker, snapshot } = project(t);
+  write("a", "draft");
+  const before = retirementSnapshot(task);
+  const reviewed = snapshot();
+  write("a", "only staged");
+  worker("add", "a");
+  write("a", "draft");
+  assert.notEqual(retirementSnapshot(task).hash, before.hash);
+  assert.equal(snapshot().hash, reviewed.hash);
+});
 
 test("the complete raw working tree and its single-parent commit have the same digest", (t) => {
   const { file, write, worker, snapshot, commit } = project(t);

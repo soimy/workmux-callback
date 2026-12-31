@@ -7,7 +7,7 @@ import { digest } from "./local-policy.mjs";
 import { cli, inbox, notify, queue, uuid } from "./runtime.mjs";
 import { requireCoordinator } from "./tickets.mjs";
 import { bindingID, local, read, worker, workerDecision, workerPolicy } from "./worker-state.mjs";
-import { completedAudit, checkAudit, pendingAcceptance } from "./worker-audit.mjs";
+import { completedAudit, checkAudit, pendingAcceptance, returnedAudit } from "./worker-audit.mjs";
 import { planBlocked } from "./worker-cleanup.mjs";
 import { canStart, parsePlan } from "./worker-plan.mjs";
 
@@ -234,6 +234,37 @@ export function checkStep(t, { review = false } = {}) {
   transaction(t.thread, (db, key) => {
     if (!stepActive(db, key, t, review))
       throw new Error("Inactive Worker plan or changed dependencies.");
+  }, false, true);
+}
+
+// Expiry, an acknowledged failure and a verified changes verdict are distinct
+// from an inactive policy or an unclaimed notification.
+export function retirementPlan(t, p, cancelled = false) {
+  return transaction(t.thread, (db, key) => {
+    const row = db.prepare("SELECT * FROM members WHERE scope=? AND id=?").get(key, t.id);
+    if (!row || row.invalid || !isDeepStrictEqual(member(row, t.thread), t)) return;
+    const plan = definition(db, key, t.plan);
+    if (plan.policy !== (t.policy ?? null) || !isDeepStrictEqual(t.chain, chainFor(plan, t.id))) return;
+    const expired = Date.now() >= plan.deadline;
+    if (cancelled && p.original && !p.event && !p.delivery && !row.event && !row.batch)
+      return "cancelled";
+    if (p.delivery === "inactive" && expired && !row.event && !row.batch) return "expired";
+    if (!uuid.test(p.event) || row.event !== p.event || !uuid.test(row.batch) ||
+        !db.prepare("SELECT ack FROM batches WHERE scope=? AND id=?")
+          .get(t.continuation ? nextScope(key) : key, row.batch)?.ack) return;
+    if (cancelled) return "cancelled";
+    if (expired) return "expired";
+    if (p.state === "blocked") return "failed";
+    const index = t.chain?.indexOf(t.id);
+    if (index !== 0 && index !== 2) return;
+    const peer = db.prepare("SELECT * FROM members WHERE scope=? AND id=?").get(key, t.chain[index + 1]);
+    if (!peer?.attempt || peer.invalid || peer.plan !== t.plan) return;
+    const review = member(peer, t.thread);
+    const decision = workerDecision(review);
+    if (decision?.state !== "completed" || decision.verdict !== "changes") return;
+    // Recompute the candidate, the independent reviewer's turn and the verdict.
+    returnedAudit(t);
+    return "returned";
   }, false, true);
 }
 

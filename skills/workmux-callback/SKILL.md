@@ -38,6 +38,8 @@ description: Connect a main Codex conversation to Workmux agents in Rex on macOS
 - 查询时分别报告执行状态 `state`、通知投递 `delivery` 和资源状态 `resource`。遇到 `blocked` 时简报 `stage` 及已有的 `failure.stage`、`failure.code`。旧记录缺少原因码时说明无法确认，勿猜测或改写。不要转述原始事件、参数、异常或未通过校验的报告。
 - 派发前、收回结果和交接时按已知 ID 用 `worker status TASK` 区分执行、通知与资源。自动回收同时满足验收延迟和完成状态持续时间，复查原进程、回执、后台与空输入。前台或无法确认空输入时 `deferred`，到期重查。`retained` 保留，`unconfirmed` 只对账。默认仅 Codex，原生回收另由维护者在启用自动回收时选择 `--include agy,dst`，与普通监听分开。手动 `worker cleanup TASK`、对旧任务点名执行一次 `worker sweep NAME[,NAME...]` 和接管均仅限本机维护者终端。禁止代改授权、关窗、杀进程、删除工作树、重做任务或重复发布。
 
+- 本地 Codex 的取消、失败、审核退回及计划过期另需维护者选择 `--auto-retire`，与 `--auto-cleanup` 一起启用，只适用新轮次。重新启用会替换旧策略。失败等待三倍延迟。不能仅凭 Dashboard 的 `done` 或计划过期回收。协调员可用 `worker resources --session SID --retire` 只读预检。仅维护者可在 Codex 外点名 `worker sweep NAME[,NAME...] --retire`。禁止代执行或把预检、关闭、取消当作验收。保留历史记录和工作树。
+
 ## 本地计划与批次
 
 - 用户要求编排本地任务时，先核对主目录、Codex 绑定、监听器 `plans: 1` 和获准的任务范围。可用 `worker plan NAME --steps a,b,c:a+b --minutes 60 --parallel 2` 登记依赖、时间与并发限制，实际参数按用户预算确定。步骤 ID 必须全新。每次 `worker dispatch` 显式加 `--plan NAME`，用 `worker pending NAME` 查看就绪项。计划不授权执行，不自动派发、应用、验收或提交。

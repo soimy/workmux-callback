@@ -25,6 +25,7 @@ function idle(panel, fromBottom, overrides = {}) {
       foreground: { ...proc, ...overrides.foreground },
     },
     format: { content: rows.join("\r\n"), ...overrides.screen },
+    size: overrides.size,
   };
   const original = childProcess.execFileSync;
   try {
@@ -146,6 +147,18 @@ test("requires a consistent pair of legal RGB colors across all spans", () => {
   ]) {
     assert.equal(idle(rgb(80, colors), 6), false);
   }
+});
+
+test("resized fifth-row composer needs a complete frame and the exact physical width", () => {
+  const sized = { screen: { eof: true }, size: { columns: 132, rows: 84 } };
+  const panel = rgb(132);
+  assert.equal(idle(panel, 5, sized), true);
+  for (const n of [131, 133]) assert.equal(idle(rgb(n), 5, sized), false);
+  assert.equal(idle(panel, 6, sized), false);
+  assert.equal(idle(panel, 5, { size: sized.size }), false);
+  assert.equal(idle(panel.with(1, panel[1].replace(placeholder, "typed")), 5, sized), false);
+  assert.equal(idle(panel.map(r => r.replaceAll(fg, dim + fg)), 5, sized), false);
+  assert.equal(idle(rgb(79), 5, { ...sized, size: { columns: 79, rows: 24 } }), false);
 });
 
 test("rejects misaligned padding, unobserved layouts and a later prompt", () => {

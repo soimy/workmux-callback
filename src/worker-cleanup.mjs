@@ -1,17 +1,19 @@
 import { isDeepStrictEqual } from "node:util";
 import { log, run, scopedAgents, uuid } from "./runtime.mjs";
 import { requireCoordinator } from "./tickets.mjs";
-import { bindingID, read, save, worker, workerDecision, workerPolicy } from "./worker-state.mjs";
-import { evidence, registration } from "./worker-receipt.mjs";
+import { bindingID, listener, read, save, worker, workerDecision, workerPolicy } from "./worker-state.mjs";
+import { evidence, registration, retirementReceipt } from "./worker-receipt.mjs";
+import { digest } from "./local-policy.mjs";
 import { checkWorkspace } from "./workspace.mjs";
 import { idleComposer, idleWorkerProcess } from "./rex.mjs";
+import { retirement, retirementProof } from "./worker-retirement.mjs";
 import { nativeReadiness } from "./worker-native-idle.mjs";
 import { rexSession, windowBlocks, workerLabel, workerWindow } from "./worker-label.mjs";
 
 const recheckMs = 30_000;
 
-function audit(t, suffix, state, reason, automatic, due) {
-  const entry = { attempt: t.attempt, state, reason, at: Date.now(), automatic, due };
+function audit(t, suffix, state, reason, automatic, due, retired) {
+  const entry = { attempt: t.attempt, state, reason, at: Date.now(), automatic, due, retired };
   save(t.id + suffix, entry, suffix !== ".resource");
   log(`Worker ${t.id} ${t.attempt} ${state} ${reason}`);
 }
@@ -36,8 +38,10 @@ function reservation(t) {
 export const takenOver = (t) => recorded(t, ".intent")?.state === "retained";
 
 // A focus or input deferral does not invalidate an accepted dependency.
-export const planBlocked = (t) => takenOver(t) ||
-  ["retained", "failed"].includes(recorded(t, ".resource")?.state);
+export function planBlocked(t) {
+  const r = recorded(t, ".resource");
+  return takenOver(t) || (!r?.retired && ["retained", "failed"].includes(r?.state));
+}
 
 export function keep(t, reason) {
   const { key, intent } = reservation(t);
@@ -47,26 +51,26 @@ export function keep(t, reason) {
   audit(t, key, "retained", reason, false);
 }
 
-function verified(t, decision, now) {
+function verified(t, at, now) {
   return Number.isSafeInteger(t.started) && t.started > 0 &&
-    Number.isSafeInteger(decision.verifiedAt) &&
-    decision.verifiedAt >= t.started && decision.verifiedAt <= now;
+    Number.isSafeInteger(at) &&
+    at >= t.started && at <= now;
 }
 
 // Workmux timestamps are Unix seconds. All three clocks run concurrently.
-function waitForDone(t, decision, view, delay) {
+function waitForDone(t, at, view, delay) {
   const { elapsed_secs, updated_ts } = view.agent;
   const { observedAt } = view;
   const start = Math.floor(t.started / 1000);
   const current = Math.floor(observedAt / 1000);
   if (
-    !verified(t, decision, observedAt) ||
+    !verified(t, at, observedAt) ||
     !Number.isSafeInteger(updated_ts) || updated_ts <= 0 || updated_ts < start || updated_ts > current ||
     !Number.isSafeInteger(elapsed_secs) || elapsed_secs < 0 || elapsed_secs > current - start
   )
     return { reason: "invalid-done-time" };
   const due = Math.max(
-    decision.verifiedAt + delay * 1000,
+    at + delay * 1000,
     (updated_ts + delay) * 1000,
     observedAt + (delay - elapsed_secs) * 1000,
   );
@@ -74,29 +78,47 @@ function waitForDone(t, decision, view, delay) {
   if (view.foreground) return { reason: "foreground", due: Date.now() + recheckMs };
 }
 
-export function resource(t, decision, state, sweep) {
+function progress(t, decision) {
+  const original = read(t.id + ".progress");
+  const late = decision?.state === "cancelled" && recorded(t, ".retired-turn");
+  if (!late) return original;
+  return original && late.original === digest(original) ? late : undefined;
+}
+
+export function resource(t, decision, state, sweep, named = false) {
   const result = recorded(t, ".resource");
   if (result?.state === "cleaned") return result;
   const { intent, old } = reservation(t);
   if (intent) return intent;
-  if (old && !sweep) return old;
+  if (old && (!sweep || named)) return old;
   if (result && result.state !== "deferred") return result;
-  if (decision?.state !== "completed") return { state: "retained", reason: state };
   const p = sweep ?? (t.policy && workerPolicy(t));
+  let end;
+  if (named || decision?.state !== "completed") {
+    if (named || p?.retire) {
+      try {
+        end = retirement(t, progress(t, decision), decision, p, named);
+      } catch {
+        return { state: "retained", reason: "retirement-unconfirmed" };
+      }
+    }
+    if (!end) return { state: "retained", reason: state ?? "not-retirable" };
+  }
   if (t.interactive) {
     if (t.chain) return { state: "retained", reason: "live-audit-required" };
     if (!p?.include?.includes(t.agent)) return { state: "retained", reason: "interactive" };
   } else if (t.agent !== undefined && t.agent !== "codex")
     return { state: "retained", reason: "headless-runner" };
   if (!p?.cleanup) return { state: "retained", reason: "automatic-cleanup-disabled" };
-  if (!verified(t, decision, Date.now()))
+  const at = end?.at ?? decision.verifiedAt;
+  if (!verified(t, at, Date.now()))
     return { state: "retained", reason: "invalid-verification-time" };
-  const due = decision.verifiedAt + p.delay * 1000;
-  if (!result) return { state: "pending", due };
-  if (result.automatic !== true || !Number.isSafeInteger(result.at) || result.at < decision.verifiedAt ||
+  const due = at + (end?.delay ?? p.delay) * 1000;
+  if (!result) return { state: "pending", due, end };
+  if (result.automatic !== true || !Number.isSafeInteger(result.at) || result.at < at ||
       !Number.isSafeInteger(result.due) || result.due <= 0)
     return { state: "retained", reason: "invalid-deferral" };
-  return { ...result, due: Math.max(due, result.due) };
+  return { ...result, due: Math.max(due, result.due), end };
 }
 
 function location(t) {
@@ -150,7 +172,7 @@ function gone(pid) {
   }
 }
 
-function unsafe(t, p, decision, view, automatic) {
+function unsafe(t, p, decision, view, automatic, guard) {
   const { agent } = view;
   const { started, pid, id, instance } = p.accepted;
   const { name, path, sha } = t.workspace;
@@ -165,7 +187,8 @@ function unsafe(t, p, decision, view, automatic) {
     return "agent-changed";
   if (name) {
     try {
-      checkWorkspace(t, decision.commit);
+      if (guard) guard.proof.unchanged();
+      else checkWorkspace(t, decision.commit);
     } catch {
       return "workspace-changed";
     }
@@ -182,7 +205,7 @@ function unsafe(t, p, decision, view, automatic) {
     return "owner-changed";
 }
 
-function checkAuthorization(t, p, decision, automatic, sweep) {
+function authority(t, p, decision, automatic, sweep) {
   const policy = automatic && workerPolicy(sweep ? undefined : t);
   if (
     (automatic && !policy?.cleanup) ||
@@ -191,22 +214,36 @@ function checkAuthorization(t, p, decision, automatic, sweep) {
     t.binding !== bindingID() ||
     !isDeepStrictEqual(worker(t.id), t) ||
     !isDeepStrictEqual(workerDecision(t), decision) ||
-    !isDeepStrictEqual(read(t.id + ".progress"), p)
+    !isDeepStrictEqual(progress(t, decision), p)
   )
-    return { reason: "authorization-or-task-changed" };
+    return;
+  return policy || true;
+}
+
+function checkAuthorization(t, p, decision, automatic, sweep, guard) {
+  const policy = authority(t, p, decision, automatic, sweep);
+  if (!policy) return { reason: "authorization-or-task-changed" };
+  if (guard) {
+    const { end, proof } = guard;
+    if (proof.receipt !== retirementReceipt(t, p) ||
+        (!sweep && proof.hash !== p.retirementHash))
+      return { reason: "turn-or-evidence-changed" };
+    proof.unchanged?.();
+    return { delay: end.delay };
+  }
   if (!evidence(t, p)) return { reason: "turn-or-evidence-changed" };
   // A local operator may skip the delay, but the done timestamps must still be valid.
   return { delay: automatic ? policy.delay : 0 };
 }
 
-function preflight(t, p, decision, view, automatic, sweep) {
-  const reason = unsafe(t, p, decision, view, automatic);
+function preflight(t, p, decision, view, automatic, sweep, guard) {
+  const reason = unsafe(t, p, decision, view, automatic, guard);
   if (reason) return { reason };
-  const check = checkAuthorization(t, p, decision, automatic, sweep);
+  const check = checkAuthorization(t, p, decision, automatic, sweep, guard);
   if (check.reason) return check;
-  const wait = waitForDone(t, decision, view, check.delay);
+  const wait = waitForDone(t, guard?.end.at ?? decision.verifiedAt, view, check.delay);
   if (wait) return wait;
-  if (!idleWorkerProcess(view.agent, p.accepted.pid, decision.verifiedAt))
+  if (!idleWorkerProcess(view.agent, p.accepted.pid, guard?.cutoff ?? decision.verifiedAt))
     return { reason: automatic ? "process-changed" : "process-or-input-changed" };
   try {
     if (idleComposer(view.agent)) return;
@@ -219,8 +256,8 @@ function preflight(t, p, decision, view, automatic, sweep) {
     : { reason: "process-or-input-changed" };
 }
 
-function matchingProgress(t) {
-  const p = read(t.id + ".progress");
+function matchingProgress(t, decision) {
+  const p = progress(t, decision);
   const pid = p?.accepted?.pid;
   if (
     !Number.isSafeInteger(pid) ||
@@ -242,34 +279,60 @@ function matchingProgress(t) {
   return p;
 }
 
-export function cleanup(t, decision, automatic, sweep, listenerCurrent) {
-  if (decision?.state !== "completed") return;
+export function cleanup(t, decision, automatic, sweep, listenerCurrent, mode) {
+  const named = mode === "retire" || mode === "preview";
+  const preview = mode === "preview";
+  if (named && (!sweep || !automatic)) throw new Error("Expected a named cleanup policy.");
+  if (!named && decision?.state !== "completed" && (!automatic || sweep || t.agent !== "codex" || uuid.test(t.id))) return;
   if (!t.interactive && t.agent !== undefined && t.agent !== "codex") return;
   const { key, old, intent } = reservation(t);
-  const state = resource(t, decision, undefined, sweep);
-  if (state.state === "cleaned" || intent?.state === "retained") return;
+  const state = resource(t, decision, undefined, sweep, named);
+  const { end } = state;
+  if (state.state === "cleaned" || intent?.state === "retained") return named ? state : undefined;
   const reconcile = state.state === "unconfirmed";
-  if (!reconcile && ((old && !sweep) || (!automatic && t.interactive) ||
-      !verified(t, decision, Date.now()))) return;
+  if (preview && reconcile) return state;
+  if (!reconcile && !end && (named || decision?.state !== "completed"))
+    return named ? { state: "retained", reason: "not-retirable" } : undefined;
+  if (!reconcile && (old && (!sweep || named) || (!automatic && t.interactive))) return named ? state : undefined;
+  if (!automatic && !reconcile && !verified(t, decision.verifiedAt, Date.now())) return;
   if (automatic && !reconcile) {
-    if (!["pending", "deferred"].includes(state.state)) return;
-    if (Date.now() < state.due) return state.due;
+    if (!["pending", "deferred"].includes(state.state)) return named ? state : undefined;
+    if (Date.now() < state.due) return named ? state : state.due;
   }
   function retain(reason) {
+    if (named) return { state: "retained", reason };
     if (!automatic) return keep(t, reason);
     // GitHub publication and slot accounting require the original hold until exit.
     if (uuid.test(t.id)) return audit(t, key, "retained", reason, true);
-    if (!recorded(t, key)) audit(t, ".resource", "retained", reason, true);
+    if (!recorded(t, key)) audit(t, ".resource", "retained", reason, true, undefined, end?.reason);
+  }
+  function defer(hold) {
+    if (named) return { state: "deferred", ...hold };
+    if (recorded(t, key)) return;
+    audit(t, ".resource", "deferred", hold.reason, true, hold.due, end?.reason);
+    return hold.due;
   }
   try {
-    const p = t.interactive ? read(t.id + ".progress") : matchingProgress(t);
+    const p = t.interactive ? read(t.id + ".progress") : matchingProgress(t, decision);
     if (!p) {
-      if (!reconcile) retain("missing-identity");
+      if (!reconcile) return retain("missing-identity");
       return;
+    }
+    let guard;
+    if (end) {
+      const proof = retirementProof(t, p, decision);
+      if (!proof) return retain("turn-or-evidence-changed");
+      // A named terminal sweep can recheck a later idle timestamp only after
+      // another full quiet interval, with the same original turn and no input.
+      const cutoff = named ? Date.now() - end.delay * 1000 : end.at;
+      guard = { end, proof, cutoff };
+      const check = checkAuthorization(t, p, decision, automatic, sweep, guard);
+      if (check.reason) return retain(check.reason);
     }
     const absent = () => t.interactive ? nativeAbsent(t, p) : snapshot(t, p.accepted).absent;
     let view = t.interactive ? undefined : snapshot(t, p.accepted);
     if (view?.absent || (t.interactive && reconcile && absent())) {
+      if (preview) return retain("already-absent");
       audit(t, ".resource", "cleaned", reconcile ? "close-confirmed" : "already-absent", automatic);
       return;
     }
@@ -289,22 +352,22 @@ export function cleanup(t, decision, automatic, sweep, listenerCurrent) {
       }
       if (readiness !== "idle") return retain("native-idle-unconfirmed");
     } else {
-      let hold = preflight(t, p, decision, view, automatic, sweep);
+      let hold = preflight(t, p, decision, view, automatic, sweep, guard);
       if (!hold) {
         // A slow inspection can span a new turn, process or Workmux update.
         view = snapshot(t, p.accepted);
-        hold = preflight(t, p, decision, view, automatic, sweep);
+        hold = preflight(t, p, decision, view, automatic, sweep, guard);
       }
       if (hold && hold.due === undefined) return retain(hold.reason);
       if (!hold) {
         // Screen reads may span a new Workmux turn or changes to the workspace.
         const final = snapshot(t, p.accepted);
         if (final.observedAt < view.observedAt) return retain("invalid-done-time");
-        const changed = unsafe(t, p, decision, final, automatic);
+        const changed = unsafe(t, p, decision, final, automatic, guard);
         if (changed) return retain(changed);
         view = final;
       }
-      if (!idleWorkerProcess(view.agent, p.accepted.pid, decision.verifiedAt))
+      if (!idleWorkerProcess(view.agent, p.accepted.pid, guard?.cutoff ?? decision.verifiedAt))
         return retain(automatic ? "process-changed" : "process-or-input-changed");
       if (!hold) {
         const focus = location(t);
@@ -312,19 +375,39 @@ export function cleanup(t, decision, automatic, sweep, listenerCurrent) {
         else if (!focus.background) return retain("window-or-focus-changed");
       }
       // Screen and focus reads can outlive the authorization or the accepted turn.
-      const check = checkAuthorization(t, p, decision, automatic, sweep);
+      const check = checkAuthorization(t, p, decision, automatic, sweep, guard);
       if (check.reason) return retain(check.reason);
       if (Date.now() < view.observedAt) return retain("invalid-done-time");
-      hold ??= waitForDone(t, decision, view, check.delay);
-      if (hold) {
-        if (recorded(t, key)) return;
-        audit(t, ".resource", "deferred", hold.reason, true, hold.due);
-        return hold.due;
-      }
+      hold ??= waitForDone(t, guard?.end.at ?? decision.verifiedAt, view, check.delay);
+      if (hold) return defer(hold);
     }
     if (sweep && !listenerCurrent?.()) return retain("listener-changed");
+    if (guard) {
+      if (!isDeepStrictEqual(end, retirement(t, p, decision, sweep ?? workerPolicy(t), named)))
+        return retain("retirement-changed");
+      const live = sweep && listener(t.session);
+      if (sweep && !listenerCurrent()) return retain("listener-changed");
+      if (!idleComposer(view.agent)) return defer({ reason: "input-unconfirmed", due: Date.now() + recheckMs });
+      const final = snapshot(t, p.accepted);
+      if (final.observedAt < view.observedAt) return retain("invalid-done-time");
+      const reason = unsafe(t, p, decision, final, automatic, guard);
+      if (reason) return retain(reason);
+      const hold = waitForDone(t, end.at, final, end.delay);
+      if (hold) return hold.due ? defer(hold) : retain(hold.reason);
+      if (!idleWorkerProcess(final.agent, p.accepted.pid, guard.cutoff))
+        return retain("process-changed");
+      const focus = location(t);
+      if (focus.foreground) return defer({ reason: "foreground", due: Date.now() + recheckMs });
+      if (!focus.background) return retain("window-or-focus-changed");
+      const check = checkAuthorization(t, p, decision, automatic, sweep, guard);
+      if (check.reason) return retain(check.reason);
+      if (!authority(t, p, decision, automatic, sweep) || recorded(t, key) || Date.now() < final.observedAt)
+        return retain("authorization-or-task-changed");
+      if (sweep && !isDeepStrictEqual(live, listener(t.session))) return retain("listener-changed");
+    }
+    if (preview) return { state: "ready", reason: end.reason };
     // Takeover and close share one exclusive slot. After reservation only read-back is safe.
-    audit(t, key, "unconfirmed", "close-unconfirmed", automatic);
+    audit(t, key, "unconfirmed", "close-unconfirmed", automatic, undefined, end?.reason);
     try {
       run("rex", ["--autostart=false", "block", "close", "-s", t.session, "-w", t.window, t.pane]);
     } catch {
@@ -333,7 +416,8 @@ export function cleanup(t, decision, automatic, sweep, listenerCurrent) {
     if (absent())
       audit(t, ".resource", "cleaned", "close-confirmed", automatic);
   } catch {
-    if (!recorded(t, key)) audit(t, ".resource", "failed", "inspection-failed", automatic);
+    if (named && !recorded(t, key)) return retain("inspection-failed");
+    if (!recorded(t, key)) audit(t, ".resource", "failed", "inspection-failed", automatic, undefined, end?.reason);
   }
 }
 

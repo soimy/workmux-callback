@@ -61,7 +61,7 @@ Rex 标签和回执的 `label` 显示 `R1 快速开始 · 开发 · Codex`。后
 
 GitHub 只读 PR 审核报告可以单独引用本轮派发时核实的完整基线提交号和 PR head。其他长标识仍受过滤，协调员的检查说明也沿用原限制。发布需要另行授权。
 
-协调员用 `worker review draft-docs` 核对原始依据，独立复查后用 `worker verify` 记录完成。默认保留窗格。用 `worker resources --session "$SID"` 查看本会话各本地任务的回收状态。可由维护者在本机终端启用 `worker enable --auto-review --auto-cleanup --delay 600`，此后新派发的 Codex 任务在验收和 Workmux 的 `done` 状态都满 10 分钟后检查回收条件。前台或暂时无法辨认空输入框时延后重查。接管前确认 `worker keep TASK` 成功。原生 agy、dst 需另选引擎，历史任务可按名称核查一次。详见[复核与回收策略](docs/setup.md#复核与回收策略)。
+协调员用 `worker review draft-docs` 核对原始依据，独立复查后用 `worker verify` 记录完成。默认保留窗格。用 `worker resources --session "$SID"` 查看本会话各本地任务的回收状态。可由维护者在本机终端启用 `worker enable --auto-review --auto-cleanup --delay 600`，此后新派发的 Codex 任务在验收和 Workmux 的 `done` 状态都满 10 分钟后检查回收条件。前台或暂时无法辨认空输入框时延后重查。接管前确认 `worker keep TASK` 成功。原生 agy、dst 需另选引擎。可用 `worker resources --session "$SID" --retire` 预检历史 Codex 窗格。维护者可点名 `worker sweep NAME --retire`，或在启用自动回收时加 `--auto-retire` 处理以后取消、退回、失败和过期的任务。详见[复核与回收策略](docs/setup.md#复核与回收策略)。
 
 ### 合并本地 Worker 提醒
 

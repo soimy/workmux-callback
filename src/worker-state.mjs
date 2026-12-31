@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { linkSync, rmSync, lstatSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { inbox, uuid } from "./runtime.mjs";
-import { requireCoordinator } from "./tickets.mjs";
+import { lock, requireCoordinator, running } from "./tickets.mjs";
 import { loadPolicy, operator, writePolicy } from "./local-policy.mjs";
 
 export const local = /^[a-z][a-z0-9-]{0,27}$/;
@@ -48,6 +48,12 @@ export function bindingID() {
   return stat.ino + "-" + stat.birthtimeNs;
 }
 
+export function listener(session) {
+  const live = read("worker-listener");
+  if (live?.session === session && running() && String(live.pid) === readFileSync(lock, "utf8"))
+    return live;
+}
+
 export function worker(id) {
   if (!local.test(id) && !uuid.test(id)) throw new Error("Invalid Worker task ID.");
   const task = read(id + ".worker");
@@ -86,6 +92,7 @@ export function workerPolicy(task) {
       p.thread === requireCoordinator(task?.thread) &&
       typeof p.review === "boolean" &&
       typeof p.cleanup === "boolean" &&
+      (p.retire === undefined || (p.cleanup && p.retire === true)) &&
       (p.include === undefined || (p.cleanup && validEngines(p.include))) &&
       Number.isInteger(p.delay) &&
       p.delay >= 1 &&
@@ -104,6 +111,8 @@ export function configureWorker(action, options) {
     if (!uuid.test(requireCoordinator())) throw new Error("Automation requires a Codex coordinator.");
     const review = !!options["auto-review"];
     const cleanup = !!options["auto-cleanup"];
+    const retire = options["auto-retire"];
+    if (retire && !cleanup) throw new Error("Use --auto-retire only with --auto-cleanup.");
     const include = options.include?.split(",");
     if (include && (!cleanup || !validEngines(include)))
       throw new Error("Use --include agy,dst only with --auto-cleanup.");
@@ -123,12 +132,13 @@ export function configureWorker(action, options) {
       binding: bindingID(),
       review,
       cleanup,
+      retire,
       include,
       delay: Number(delay),
     });
   }
   const p = workerPolicy();
   return p
-    ? { enabled: true, review: p.review, cleanup: p.cleanup, delay: p.delay, include: p.include }
+    ? { enabled: true, review: p.review, cleanup: p.cleanup, delay: p.delay, include: p.include, retire: p.retire }
     : { enabled: false };
 }

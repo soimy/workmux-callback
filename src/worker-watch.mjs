@@ -7,6 +7,7 @@ import { runnerPresent, status } from "./rex.mjs";
 import { sensitive, stateOf } from "./prompt.mjs";
 import { bindingID, read, save, worker, workerDecision, workerPolicy } from "./worker-state.mjs";
 import { cleanup, takenOver } from "./worker-cleanup.mjs";
+import { lateCancellation, pinRetirement } from "./worker-retirement.mjs";
 import { digest } from "./local-policy.mjs";
 import {
   nativeReceipt, nativeReport, outcome, receipt, registration, runnerRecord, runnerReport,
@@ -226,6 +227,16 @@ function remind(t, wait, phase) {
 function observeCurrent(t, agents, thread, advisor) {
   const decision = workerDecision(t);
   if (decision) {
+    if (decision.state === "cancelled" && t.agent === "codex" && !uuid.test(t.id) &&
+        workerPolicy(t)?.retire) {
+      const p = read(t.id + ".progress");
+      if (p?.attempt === t.attempt && p.accepted && !p.report && !takenOver(t) &&
+          !read(t.id + ".retired-turn")) {
+        const result = outcome(t, p.accepted);
+        if (result) lateCancellation(t, p, decision, completed(result));
+      }
+      return cleanup(t, decision, true);
+    }
     if (decision.state !== "completed") return;
     if (t.continuation && decision.event && read(t.id + ".continued")?.event !== decision.event) {
       const delivery = deliverEvent(t, decision);
@@ -244,7 +255,8 @@ function observeCurrent(t, agents, thread, advisor) {
   const previousWait = p.permissionWait;
   if (previousWait && (previousWait.endedAt || !activeWait(t))) return;
   if (p.report) {
-    if (!t.edits || p.state !== "pending-apply" || read(t.id + ".tested") === undefined) return;
+    if (!t.edits || p.state !== "pending-apply" || read(t.id + ".tested") === undefined)
+      return cleanup(t, decision, true);
     delete p.report;
   }
   let next;
@@ -260,6 +272,7 @@ function observeCurrent(t, agents, thread, advisor) {
   const phase = permissionPhase(wait, next, now);
   if (p.stage !== next.stage) p.since = now;
   Object.assign(p, { state: "blocked", at: now, listener: process.pid, failure: undefined }, next);
+  if (p.report) pinRetirement(t, p);
   // Workmux can publish done a little before Codex flushes the final record.
   const settling = ["result", "inspection"].includes(p.stage) && now - p.since < 3000;
   const stamp = next.stamp ?? true;

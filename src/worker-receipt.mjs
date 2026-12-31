@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   existsSync,
   closeSync,
@@ -167,30 +168,48 @@ function terminalCommand(item) {
     (item.status === "completed" || (item.status === "failed" && item.exit_code !== 0));
 }
 
-function verifiedReport(task, accepted, file, reservation) {
-  const items = records(file, "complete");
+function commandsEnded(events) {
+  const open = new Set();
+  for (const { payload: { type, item } } of events) {
+    if (item?.type !== "CommandExecution") continue;
+    if (type === "item_started") {
+      if (!item.id || open.has(item.id)) return false;
+      open.add(item.id);
+    } else if (type === "item_completed") {
+      if (!terminalCommand(item)) return false;
+      open.delete(item.id);
+    }
+  }
+  return open.size === 0;
+}
+
+// A failed report can prove the end of a pane's turn, never a successful delivery.
+export function retirementReceipt(t, p) {
+  const a = p.accepted;
+  if (!uuid.test(a?.id) || !uuid.test(a.turn) || t.prReview) return;
+  const file = rollout(t, a.id);
+  if (!file) return;
+  const rows = records(file, "complete");
+  const events = rows.filter(r => r.type === "event_msg");
+  if (rows.filter(r => r.type === "turn_context").length !== 1 ||
+      events.some(({ payload }) => (payload.turn_id && payload.turn_id !== a.turn) ||
+        payload.type === "turn_aborted") || !commandsEnded(events)) return;
+  const { failure, ...report } = verifiedReport(t, a, file, undefined, rows);
+  if (failure?.stage === "receipt" ||
+      !isDeepStrictEqual(failure, p.failure) ||
+      !isDeepStrictEqual(JSON.parse(JSON.stringify([report])), JSON.parse(JSON.stringify([p.report]))) ||
+      p.state !== (report.passed ? "pending-review" : "blocked")) return;
+  return digest(rows);
+}
+
+function verifiedReport(task, accepted, file, reservation, items = records(file, "complete")) {
   if (!items.length) return rejected("record-incomplete");
   const match = matchReceipt(task, accepted.id, items, reservation);
   if (!match || match.turn !== accepted.turn) return rejected("receipt-mismatch");
   const events = items.filter((r) => r.type === "event_msg" && r.payload.turn_id === accepted.turn);
   const end = events.find((r) => r.payload.type === "task_complete")?.payload;
   if (!end || items.at(-1)?.payload !== end) return rejected("turn-changed");
-  if (reservation || task.chain) {
-    // Slot accounting must not depend on whether the final prose parsed.
-    const open = new Set();
-    for (const { payload: { type, item } } of events) {
-      if (item?.type !== "CommandExecution") continue;
-      if (type === "item_started") {
-        if (!item.id || open.has(item.id)) return rejected("command-incomplete");
-        open.add(item.id);
-      } else if (type === "item_completed") {
-        if (!terminalCommand(item))
-          return rejected("command-incomplete");
-        open.delete(item.id);
-      }
-    }
-    if (open.size) return rejected("command-incomplete");
-  }
+  if ((reservation || task.chain) && !commandsEnded(events)) return rejected("command-incomplete");
   const last = events.findLast(
     (r) => r.payload.type === "item_completed" && r.payload.item?.type === "CommandExecution",
   )?.payload.item;

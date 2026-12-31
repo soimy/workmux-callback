@@ -933,6 +933,25 @@ nativeTest("a complete log and a done signal without the pre-request identity ca
   assert.throws(() => reviewWorker("audit", {}));
 });
 
+nativeTest("Retirement inventory skips native verification and its Git filters", async t => {
+  const { task, view, events, observe, write } = live(t);
+  view.records[0].state = "done";
+  write(events);
+  assert.equal(observe().state, "pending-review");
+  const { writePolicy } = await import("../src/local-policy.mjs");
+  writePolicy(".workers", { id: randomUUID(), binding: task.binding, thread: task.thread,
+    review: false, cleanup: true, delay: 600 });
+  writeFileSync(".git/info/attributes", "README.md filter=check\n");
+  execFileSync("git", ["config", "filter.check.clean", 'touch "$HOME/filter-triggered" && cat']);
+  writeFileSync(join(task.workspace.path, "README.md"), "hello");
+  const list = retire => workerCommand("resources", undefined, { session: task.session, retire });
+  const preview = await list(true);
+  assert.equal(existsSync(join(process.env.HOME, "filter-triggered")), false);
+  assert.deepEqual(preview, []);
+  assert.equal((await list(false))[0].id, task.id);
+  assert.equal(existsSync(join(process.env.HOME, "filter-triggered")), false);
+});
+
 nativeTest("Rex identity and a complete sole turn are both required through review and verification", (t) => {
   const { task, view, file, events, observe, write, update, projectDir } = live(t);
   assert.equal(observe().state, "blocked");
