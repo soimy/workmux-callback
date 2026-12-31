@@ -163,10 +163,14 @@ export function reserve(id, options, github) {
   if (request.plan && live.plans !== 1) throw new Error("Restart the Worker listener with plan support.");
   if (request.interactive && (live.labels !== labelVersion || live.interactive !== 1 || (edits && live.edits !== 1)))
     throw new Error("Restart the Worker listener with interactive support.");
+  const policy = workerPolicy();
+  const handoff = !github && policy?.handoff ? 1 : undefined;
+  if (handoff && live.handoff !== 1) throw new Error("Worker listener lacks short handoff support.");
   const t = {
     id,
     ...request,
-    policy: workerPolicy()?.id,
+    policy: policy?.id,
+    handoff,
     attempt: randomUUID(),
     stage: "workspace",
   };
@@ -216,7 +220,7 @@ export function launch(t, { brief, title }, github) {
     else if (t.workspace.name) checkWorkspace(t, t.workspace.sha);
     t.stage = "listener";
     const live = listener(session);
-    if (!live || (t.edits && live.edits !== 1) ||
+    if (!live || (t.handoff && (live.handoff !== 1 || !workerPolicy(t)?.handoff)) || (t.edits && live.edits !== 1) ||
         (t.interactive && (live.interactive !== 1 || live.labels !== labelVersion)))
       throw new Error("Worker listener stopped or incompatible.");
     if (t.plan && live.plans !== 1) throw new Error("Worker plan listener stopped.");
@@ -240,7 +244,8 @@ export function launch(t, { brief, title }, github) {
     )
       throw new Error("Worker listener or authorization changed.");
     const refreshed = listener(session);
-    if (refreshed?.pid !== live.pid || refreshed.labels !== live.labels || refreshed.interactive !== live.interactive ||
+    if (refreshed?.pid !== live.pid || (t.handoff && (refreshed.handoff !== 1 || !workerPolicy(t)?.handoff)) ||
+        refreshed.labels !== live.labels || refreshed.interactive !== live.interactive ||
         (t.edits && refreshed.edits !== live.edits))
       throw new Error("Worker listener changed.");
     if (t.plan) {
@@ -706,7 +711,7 @@ export async function workerCommand(action, id, options) {
   if (action === "sweep") return sweep(id, options.retire);
   if (["policy", "enable", "disable"].includes(action)) return configureWorker(action, options);
   if (action === "inspect") return inspectCandidate(id, checkStep);
-  if (["plan", "pending", "collect", "next", "ack"].includes(action))
+  if (["plan", "pending", "collect", "next", "ack", "handoff"].includes(action))
     return planCommand(action, id, options, owner(), currentEvent);
   if (action === "dispatch") {
     const { task, fresh } = reserve(id, options);

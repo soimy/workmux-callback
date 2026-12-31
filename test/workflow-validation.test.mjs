@@ -55,7 +55,7 @@ function project(t, managed = false) {
     mkdirSync(dir, { recursive: true });
     const id = randomUUID(), turn = randomUUID();
     const task = { ...job, worker: review ? "independent" : "author", started, sandbox: "workspace-write", agent: "codex",
-      chain: ["draft", "audit"], pane: randomUUID(), window: randomUUID(), thread: "owner" };
+      chain: ["draft", "audit"], pane: randomUUID(), window: randomUUID(), thread: ctx.owner ?? "owner" };
     const report = { result: "checked", tests: "unit", passed: true };
     const reviewer = slot?.id ?? "audit";
     const inspect = "callback workflow inspect " + reviewer + " --repo local";
@@ -92,7 +92,7 @@ function project(t, managed = false) {
     const proof = retirementReceipt(task, progress);
     assert.ok(proof);
     if (!review) job.proof = proof;
-    return { task, progress, proof };
+    return { task, progress, proof, file, rows };
   }
   if (!managed) seen.author = record(false);
   const validate = () => validateGoal(ctx, step, seen);
@@ -183,13 +183,15 @@ test("required artifacts, full diff and actual test results outrank model report
   assert.equal(validate().outcome, "fail");
 });
 
-for (const deny of ["withdraw", "withdraw-review", "inspect", "commit", "push", "lost-commit", "lost-push",
+for (const deny of ["withdraw", "withdraw-review", "inspect", "wrong-viewer", "wrong-turn", "commit", "push", "lost-commit", "lost-push",
   "pause", "pause-resume", "changed-review", null])
 test("local rejection, repair and recheck with " + (deny ?? "verified Git delivery"), async t => {
   const { driveWorkflow, recoverDelivery } = await import("../src/workflow-runner.mjs");
   const { workflowStore } = await import("../src/workflow-store.mjs");
   const { createFlow, workflowState, setFlowPaused } = await import("../src/workflow-events.mjs");
   const { resource } = await import("../src/workflow-resources.mjs");
+  const { bindingID, save } = await import("../src/worker-state.mjs");
+  const { writePolicy } = await import("../src/local-policy.mjs");
   const { ctx, git, step, root, job, path, seen, record, commit } = project(t, true);
   const db = workflowStore();
   t.after(() => db.close());
@@ -198,6 +200,48 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
   git("remote", "add", "origin", remote);
   const records = new Map();
   const launches = [];
+  const cli = join(import.meta.dirname, "../bin/workmux-callback.mjs");
+  const call = (thread, ...args) => execFileSync(process.execPath, [cli, ...args], {
+    encoding: "utf8", stdio: "pipe", env: { ...process.env, CODEX_THREAD_ID: thread },
+  });
+  let inspections = 0;
+  function inspectActive(raw) {
+    const { task, progress, rows, file } = raw;
+    const running = { attempt: task.attempt, state: "running", accepted: progress.accepted };
+    save(task.attempt + ".workflow-round", { task, progress: running });
+    const write = items => writeFileSync(file, items.map(r => JSON.stringify(r) + "\n").join(""));
+    const command = thread => call(thread, "workflow", "inspect", task.id, "--repo", root);
+    write(rows.slice(0, 3));
+    assert.throws(() => call(ctx.owner, "worker", "status", task.id));
+    assert.throws(() => command(ctx.owner));
+    assert.throws(() => command(randomUUID()));
+    const packet = JSON.parse(command(progress.accepted.id));
+    assert.deepEqual(packet, reviewPacket(job, seen.author));
+    const record = (original, changes, current = original.progress) =>
+      save(original.task.attempt + ".workflow-round", { task: { ...original.task, ...changes }, progress: current });
+    for (const changes of [{ templateHash: "x" }, { workspace: { path: root, sha: "c".repeat(40) } }]) {
+      record(raw, changes, running);
+      assert.throws(() => command(progress.accepted.id));
+    }
+    record(raw, { model: "default" }, running);
+    const other = { ...rows[1], payload: { ...rows[1].payload, model: "other" } };
+    write([rows[0], other, rows[2]]);
+    assert.throws(() => command(progress.accepted.id));
+    record(raw, {}, running);
+    write([...rows.slice(0, 3), other]);
+    assert.throws(() => command(progress.accepted.id));
+    write(rows.slice(0, 3));
+    record(seen.author, { templateHash: "x" });
+    assert.throws(() => command(progress.accepted.id));
+    record(seen.author, {});
+    save(task.id + ".intent", { state: "retained", attempt: task.attempt });
+    assert.throws(() => command(progress.accepted.id));
+    rmSync(join(".local", "workmux-callback", task.id + ".intent"));
+    write(rows);
+    assert.throws(() => command(progress.accepted.id));
+    save(task.attempt + ".workflow-round", { task, progress });
+    inspections++;
+  }
   let commits = 0, pushes = 0;
   const cap = { developer: 1, reviewer: 1, windows: 1, trees: 1 };
   Object.assign(ctx, {
@@ -227,8 +271,13 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
         seen.author = raw = record(false);
       }
       records.set(slot.attempt, raw);
+      if (!deny) {
+        save(raw.task.attempt + ".workflow-round", { task: raw.task, progress: raw.progress });
+      }
       const { id, promptHash, pane, window } = raw.task;
-      return { instance: slot.attempt, id, promptHash, pane, window };
+      return { instance: slot.attempt, id, promptHash, pane, window,
+        viewer: review && deny === "wrong-viewer" ? randomUUID() : raw.progress.accepted.id,
+        turn: review && deny === "wrong-turn" ? randomUUID() : raw.progress.accepted.turn };
     },
     observe(slot) {
       return { ended: true, released: true, gone: true, attempt: slot.attempt, proof: records.get(slot.attempt).proof };
@@ -264,6 +313,11 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
     calls: 24, steps: [{ ...step, needs: [], developer: "author", reviewer: "independent" }] };
   if (!deny) {
     const { compileWorkflow } = await import("../src/workflow-config.mjs");
+    ctx.owner = randomUUID();
+    call(ctx.owner, "bind");
+    ctx.binding = bindingID();
+    ctx.policy = randomUUID();
+    writePolicy(".workflow-" + ctx.plan, { id: ctx.policy, binding: ctx.binding, thread: ctx.owner, grants: ["show"] });
     const common = { harness: "codex", model: "explicit-model", prompt: "Only the assigned task", concurrency: 1 };
     const agents = {
       author: { ...common, role: "developer", permission: "workspace-write" },
@@ -288,6 +342,7 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
     try {
       driveWorkflow(db, ctx, event);
       driveWorkflow(db, ctx, event);
+      if (!deny && inspections * 2 + 2 === launches.length) inspectActive([...records.values()].at(-1));
     } catch (error) {
       if (deny?.startsWith("lost-")) {
         assert.equal(error.message, "lost");
@@ -313,6 +368,11 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
     assert.equal(commits, 0);
     return;
   }
+  if (["wrong-viewer", "wrong-turn"].includes(deny)) {
+    assert.equal(state().tasks.draft.status, "blocked");
+    assert.equal(commits + pushes, 0);
+    return;
+  }
   if (deny === "pause") {
     assert.equal(state().status, "paused");
     assert.deepEqual(launches, []);
@@ -329,6 +389,15 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
   assert.deepEqual(launches, ["developer", "reviewer", "developer", "reviewer"]);
   assert.equal(commits, 1);
   assert.equal(pushes, 1);
+  if (!deny) {
+    assert.equal(inspections, 2);
+    const view = JSON.parse(call(ctx.owner, "workflow", "show", ctx.plan));
+    assert.equal(view.status, "completed");
+    assert.equal(view.tasks[0].level, 3);
+    assert.equal(view.usage.coordinator.calls, 0);
+    assert.equal(view.usage.worker.calls, 4);
+    assert.doesNotMatch(JSON.stringify(view), /explicit-model|Only the assigned|\.test\.mjs|promptHash/);
+  }
   assert.equal(resource(db, "draft").state, "accepted");
   assert.equal(ctx.remote(resource(db, "draft")), git("-C", path, "rev-parse", "HEAD"));
   assert.equal(git("worktree", "list", "--porcelain").match(/^worktree /gm).length, 2);
@@ -336,6 +405,7 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
   driveWorkflow(db, ctx, { source: "resource", id: randomUUID(), sequence: 99, task: "draft",
     revision: state().tasks.draft.revision, expires: ctx.deadline });
   assert.equal(state().tasks.draft.status, "blocked");
+  if (!deny) assert.match(call(ctx.owner, "workflow", "watch", ctx.plan), /远端版本未确认/);
   assert.notEqual(state().status, "completed");
   assert.equal(pushes, 1);
 });

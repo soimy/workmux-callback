@@ -34,6 +34,8 @@ const help = `workmux-callback · Workmux → Rex → Codex / agy / dst
   advise TICKET 'ADVICE' [--choose N]
   workflow authorize NAME PRIVATE_FILE | workflow revoke NAME
   workflow submit NAME FILE | workflow revise NAME VERSION FILE
+  workflow show|watch NAME
+  workflow inspect REVIEW_TASK
   worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] [--plan NAME] --interactive --agent agy --read-only --model gemini-4-neon-high [--effort high]
   worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] [--plan NAME] [--agent codex] [--read-only]
   worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] [--plan NAME] --headless --agent agy|dst --read-only
@@ -45,12 +47,13 @@ const help = `workmux-callback · Workmux → Rex → Codex / agy / dst
   worker plan NAME --steps LIST --minutes N --parallel N [--audit DEV+REVIEW[+FIX+RECHECK]]
   worker pending NAME
   worker collect|next|ack BATCH
+  worker handoff single|collect|next REF
   worker inspect TASK
   worker apply NAME
   worker status|cancel TASK
   worker review NAME [--commit SHA]
   worker verify NAME --checks TEXT [--commit SHA]
-  worker enable [--auto-review] [--auto-cleanup [--delay SECONDS] [--include agy,dst] [--auto-retire]]
+  worker enable [--short-handoff] [--auto-review] [--auto-cleanup [--delay SECONDS] [--include agy,dst] [--auto-retire]]
   worker sweep NAME[,NAME...] [--retire]
   worker resources --session NAME|ID [--retire]
   worker policy|disable
@@ -74,6 +77,8 @@ const help = `workmux-callback · Workmux → Rex → Codex / agy / dst
 
 Run from the primary Git checkout, or pass --repo PATH.
 Workflow grants are local maintainer actions for planning only. No dispatch or Git access.
+Workflow show is read-only. Watch follows changes in a terminal or prints one snapshot in a pipe.
+Short references are one-use, bound to the original channel and coordinator. They grant no action.
 Only bind/rebind default to CODEX_THREAD_ID. Stop the listener before changing the binding.
 start/watch always use the saved coordinator. --thread only checks the binding.
 Codex uses queue --resume. agy/dst require explicit, idle IDs and only return advice.
@@ -165,6 +170,7 @@ async function main() {
       "dry-run": { type: "boolean" },
       "auto-choose": { type: "boolean" },
       "auto-review": { type: "boolean" },
+      "short-handoff": { type: "boolean" },
       "auto-cleanup": { type: "boolean" },
       "auto-retire": { type: "boolean" },
       retire: { type: "boolean" },
@@ -203,14 +209,16 @@ async function main() {
     if (Object.keys(v).some(key => key !== "repo") ||
         tokens.filter(token => token.kind === "option").length > 1) throw new Error("Invalid workflow options.");
     useRepository(v.repo);
-    const { workflowCommand } = await import("../src/workflow-cli.mjs");
+    const { workflowCommand, watchWorkflow } = await import("../src/workflow-cli.mjs");
+    if (args[0] === "watch") return watchWorkflow(args);
     return process.stdout.write(JSON.stringify(workflowCommand(args)) + "\n");
   }
   if (command === "worker") {
     const [action, id] = args;
     const allowed = {
       dispatch: ["plan", "session", "brief", "title", "read-only", "agent", "edit", "test-file", "interactive", "headless", "model", "effort"],
-      enable: ["auto-review", "auto-cleanup", "delay", "include", "auto-retire"],
+      enable: ["short-handoff", "auto-review", "auto-cleanup", "delay", "include", "auto-retire"],
+      handoff: [],
       sweep: ["retire"],
       resources: ["session", "retire"],
       plan: ["steps", "minutes", "parallel", "audit"],
@@ -230,18 +238,18 @@ async function main() {
       verify: ["commit", "checks"],
     };
     if (
-      args.length !== (["policy", "enable", "disable", "resources"].includes(action) ? 1 : 2) ||
+      args.length !== (action === "handoff" ? 3 : ["policy", "enable", "disable", "resources"].includes(action) ? 1 : 2) ||
       !Object.hasOwn(allowed, action) ||
       Object.keys(v).some(
         (key) =>
           key !== "repo" &&
-          !(key === "thread" && !["policy", "enable", "disable", "plan", "pending", "collect", "next", "inspect", "ack", "sweep", "resources"].includes(action)) &&
+          !(key === "thread" && !["policy", "enable", "disable", "plan", "pending", "collect", "next", "inspect", "ack", "sweep", "resources", "handoff"].includes(action)) &&
           !allowed[action].includes(key),
       )
     )
       throw new Error(help);
     if (
-      ["agent", "model", "effort", "session", "test-file", "thread", "brief", "plan", "steps", "minutes", "parallel", "audit", "include", "delay"].some(
+      ["repo", "short-handoff", "agent", "model", "effort", "session", "test-file", "thread", "brief", "plan", "steps", "minutes", "parallel", "audit", "include", "delay"].some(
         (key) => tokens.filter((token) => token.kind === "option" && token.name === key).length > 1,
       )
     )
@@ -252,7 +260,7 @@ async function main() {
       v.edit = v.edit[0];
     }
     const { workerCommand } = await import("../src/workers.mjs");
-    const result = await workerCommand(action, id, v);
+    const result = await workerCommand(action, id, action === "handoff" ? { ref: args[2] } : v);
     if (["dispatch", "apply"].includes(action) && result.state === "blocked") process.exitCode = 1;
     return process.stdout.write(JSON.stringify(result) + "\n");
   }

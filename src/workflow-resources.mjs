@@ -49,13 +49,17 @@ function current(db, ctx, expected, action, ...states) {
   return job;
 }
 
-export function enqueue(db, ctx, { id, role, template, worker }) {
+export function enqueue(db, ctx, { id, role, template, worker, source }) {
   const { binding, policy, plan, base } = ctx;
   requireJob([binding, policy, plan].every(v => typeof v === "string" && v.length) &&
     [id, template, worker].every(v => typeof v === "string" && local.test(v)) &&
     ["developer", "reviewer"].includes(role) && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(base));
   return atomic(db, () => {
     const job = { id, role, template, worker, binding, policy, plan, base, repo: process.cwd() };
+    if (source !== undefined) {
+      requireJob(role === "reviewer" && typeof source === "string" && local.test(source));
+      job.source = source;
+    }
     check(ctx, job, "reserve");
     const existing = resource(db, id);
     if (existing) {

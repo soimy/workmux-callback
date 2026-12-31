@@ -91,6 +91,7 @@ export function workerPolicy(task) {
       p.binding === bindingID() &&
       p.thread === requireCoordinator(task?.thread) &&
       typeof p.review === "boolean" &&
+      (p.handoff === undefined || p.handoff === true) &&
       typeof p.cleanup === "boolean" &&
       (p.retire === undefined || (p.cleanup && p.retire === true)) &&
       (p.include === undefined || (p.cleanup && validEngines(p.include))) &&
@@ -110,6 +111,7 @@ export function configureWorker(action, options) {
   if (action === "enable") {
     if (!uuid.test(requireCoordinator())) throw new Error("Automation requires a Codex coordinator.");
     const review = !!options["auto-review"];
+    const handoff = options["short-handoff"];
     const cleanup = !!options["auto-cleanup"];
     const retire = options["auto-retire"];
     if (retire && !cleanup) throw new Error("Use --auto-retire only with --auto-cleanup.");
@@ -118,19 +120,20 @@ export function configureWorker(action, options) {
       throw new Error("Use --include agy,dst only with --auto-cleanup.");
     const delay = options.delay ?? "60";
     if (
-      (!review && !cleanup) ||
+      (!review && !cleanup && !handoff) ||
       (!cleanup && options.delay !== undefined) ||
       !/^[1-9]\d{0,4}$/.test(delay) ||
       Number(delay) > 86400
     )
       throw new Error(
-        "Select --auto-review or --auto-cleanup with an optional delay of 1–86400 seconds.",
+        "Select --short-handoff, --auto-review or --auto-cleanup with an optional delay of 1–86400 seconds.",
       );
     writePolicy(".workers", {
       id: randomUUID(),
       thread: requireCoordinator(),
       binding: bindingID(),
       review,
+      handoff,
       cleanup,
       retire,
       include,
@@ -139,6 +142,6 @@ export function configureWorker(action, options) {
   }
   const p = workerPolicy();
   return p
-    ? { enabled: true, review: p.review, cleanup: p.cleanup, delay: p.delay, include: p.include, retire: p.retire }
+    ? { enabled: true, review: p.review, cleanup: p.cleanup, delay: p.delay, include: p.include, retire: p.retire, handoff: p.handoff }
     : { enabled: false };
 }

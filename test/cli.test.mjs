@@ -2261,11 +2261,11 @@ test("planned Worker events coalesce while busy and drop already verified delive
   assert.equal(call("pending", "sprint").steps[2].ready, true);
 });
 
-async function plannedFixture(t, { automatic = false, queued = true, steps = "draft-docs,audit,extra" } = {}) {
+async function plannedFixture(t, { automatic = false, short = false, queued = true, steps = "draft-docs,audit,extra" } = {}) {
   const f = workerProject(t);
   f.update({ headless: true, missing: true, queueFail: !queued });
   fakeAgent(f, "dst");
-  if (automatic) f.terminal("enable", "--auto-review");
+  if (automatic || short) f.terminal("enable", ...(automatic ? ["--auto-review"] : []), ...(short ? ["--short-handoff"] : []));
   const stop = await f.start();
   const call = (...args) => JSON.parse(f.run(cli, "worker", ...args));
   call("plan", "sprint", "--steps", steps, "--minutes", "15", "--parallel", "2");
@@ -2514,9 +2514,9 @@ test("a rejected first plan leaves ordinary local dispatch usable", async (t) =>
   assert.match(f.lines("queue")[0].at(-1), /worker status draft-docs/);
 });
 
-async function auditFixture(t, audit = "draft-docs+audit+revise+again", extra = false, retirement = false) {
+async function auditFixture(t, audit = "draft-docs+audit+revise+again", extra = false, retirement = false, short = false) {
   const f = workerProject(t);
-  f.terminal("enable", "--auto-review", ...(retirement ? ["--auto-cleanup", "--auto-retire", "--delay", "1"] : []));
+  f.terminal("enable", "--auto-review", ...(short ? ["--short-handoff"] : []), ...(retirement ? ["--auto-cleanup", "--auto-retire", "--delay", "1"] : []));
   const stop = await f.start();
   const call = (...args) => JSON.parse(f.run(cli, "worker", ...args));
   call("plan", "sprint", "--steps", "draft-docs,finish:draft-docs" + (extra ? ",publish:finish" : ""),
@@ -3091,4 +3091,201 @@ test("a continuation after audit tracks verified progress on its ready author", 
     Date.now = () => ${claimed + 310000};
     remindBatches(process.env.CODEX_THREAD_ID);`);
   assert.equal(f.pending().batches[0].reminded, null);
+});
+
+function shortRef(f, channel, index = 0) {
+  const line = f.lines("queue")[index].at(-1);
+  const kind = { single: "单项", collect: "普通批次", next: "续接" }[channel];
+  const match = line.match(new RegExp("^\\[" + kind + " ([A-Z2-9]{8})" +
+    (channel === "single" ? "" : " 首项快照") + "\\] "));
+  assert.ok(match, line);
+  assert.doesNotMatch(line, /[\/\\]|--|worker |draft-docs|plain|Guide|injected|[a-f0-9-]{30}/i);
+  assert.equal(line.split("｜").length, 4);
+  return match[1];
+}
+
+test("short single callback exposes no command and grants no action without an original request", async t => {
+  const f = await finishedWorker(t, "--short-handoff");
+  const ref = shortRef(f, "single");
+  const call = (...args) => JSON.parse(f.run(cli, "worker", "handoff", ...args));
+  assert.equal(f.terminal("policy").handoff, true);
+  assert.throws(() => call("collect", ref));
+  assert.throws(() => call("single", ref, "--thread", f.env.CODEX_THREAD_ID));
+  assert.throws(() => call("single", ref.toLowerCase().replace(/^./, "!")));
+  const { action, items } = call("single", ref);
+  assert.equal(action, "single");
+  assert.equal(items.length, 1);
+  assert.equal(items[0].id, "draft-docs");
+  assert.equal(items[0].state, "pending-review");
+  assert.equal(items[0].request, undefined);
+  assert.ok(items[0].summary.includes("待复核"));
+  assert.throws(() => call("single", ref));
+  assert.equal(f.status().state, "pending-review");
+  assert.equal(f.lines("queue").length, 1);
+});
+
+test("short callbacks reject a different coordinator and recheck changed original evidence", async t => {
+  const f = await finishedWorker(t, "--auto-review", "--short-handoff");
+  const ref = shortRef(f, "single");
+  const call = () => JSON.parse(f.run(cli, "worker", "handoff", "single", ref));
+  const saved = f.env.CODEX_THREAD_ID;
+  f.env.CODEX_THREAD_ID = randomUUID();
+  assert.throws(call);
+  f.env.CODEX_THREAD_ID = saved;
+  f.record({ done: true, extra: true });
+  assert.deepEqual(call().items, []);
+  assert.throws(call);
+  assert.equal(f.lines("queue").length, 1);
+});
+
+test("short batches isolate audited next from collect, seal once and preserve ACK", async t => {
+  const f = await auditFixture(t, "draft-docs+audit", false, false, true);
+  f.call("plan", "normal", "--steps", "plain", "--parallel", "1", "--minutes", "5");
+  await f.dispatch("plain", "--read-only");
+  await f.done("plain");
+  await f.source();
+  const ordinary = shortRef(f, "collect");
+  const next = shortRef(f, "next", 1);
+  assert.notEqual(ordinary, next);
+  assert.throws(() => f.call("handoff", "next", ordinary));
+  assert.throws(() => f.call("handoff", "collect", next));
+  const first = f.call("handoff", "collect", ordinary);
+  assert.equal(first.items[0].request, first.items[0].attempt);
+  assert.equal(first.items[0].id, "plain");
+  assert.equal(first.action, "collect");
+  assert.throws(() => f.call("handoff", "collect", ordinary));
+  assert.deepEqual(f.call("collect", first.batch), []);
+  f.call("ack", first.batch);
+  const second = f.call("handoff", "next", next);
+  assert.equal(second.items[0].request, undefined);
+  assert.equal(second.items[0].id, "draft-docs");
+  f.call("ack", second.batch);
+  assert.equal(f.pending().batches.length, 0);
+  assert.equal(f.lines("queue").length, 2);
+});
+
+test("first item expires before short claim, but another plan in the same batch still arrives", async t => {
+  const f = await plannedFixture(t, { short: true, automatic: true });
+  f.dispatch("draft-docs");
+  await until(() => f.progress().delivery === "queued");
+  const ref = shortRef(f, "collect");
+  f.call("plan", "later", "--steps", "second", "--minutes", "15", "--parallel", "1");
+  f.update({ workerId: "second", window: "window:" + randomUUID(), pane: "block:" + randomUUID() });
+  f.call("dispatch", "second", ...f.args, "--plan", "later", "--agent", "dst", "--headless", "--read-only");
+  await until(() => f.call("status", "second").delivery === "queued");
+  f.db("UPDATE plans SET created=created-1000000 WHERE name='sprint'");
+  await f.stop();
+  assert.equal(f.lines("queue").length, 1);
+  const { items, batch } = f.call("handoff", "collect", ref);
+  assert.deepEqual(items.map(e => e.id), ["second"]);
+  assert.equal(items[0].request, items[0].attempt);
+  assert.equal(f.call("ack", batch).received, true);
+  assert.throws(() => f.call("handoff", "collect", ref));
+});
+
+for (const reason of ["expiry", "revoke", "prior-claim", "takeover"])
+test("short claim cannot survive " + reason, async t => {
+  const f = await plannedFixture(t, { short: true });
+  f.dispatch("draft-docs");
+  await until(() => f.progress().delivery === "queued");
+  const ref = shortRef(f, "collect");
+  const [batch] = f.call("pending", "sprint").batches;
+  if (reason === "expiry") f.db("UPDATE handoffs SET expires=0");
+  if (reason === "revoke") f.terminal("disable");
+  if (reason === "prior-claim") f.call("collect", batch.id);
+  if (reason === "takeover") f.terminal("keep", "draft-docs");
+  const claim = () => f.call("handoff", "collect", ref);
+  if (reason === "takeover") assert.deepEqual(claim().items, []);
+  assert.throws(claim);
+  if (reason === "expiry") assert.equal(f.call("collect", batch.id).length, 1);
+});
+
+test("an uncertain short wake keeps one permanent reference after restart and a racing claim", async t => {
+  const f = await plannedFixture(t, { short: true, queued: false });
+  f.dispatch("draft-docs");
+  await until(() => ["failed", "unconfirmed"].includes(f.progress().delivery));
+  const ref = shortRef(f, "collect");
+  await f.stop();
+  await f.start();
+  const receive = async () => {
+    const child = spawn(process.execPath, [cli, "worker", "handoff", "collect", ref], f.options);
+    let data = "";
+    child.stdout.on("data", b => data += b);
+    const [code] = await once(child, "close");
+    return code === 0 ? JSON.parse(data).items : [];
+  };
+  const items = (await Promise.all([receive(), receive()])).flat();
+  assert.equal(items.length, 1);
+  assert.equal(items[0].id, "draft-docs");
+  assert.equal(f.lines("queue").length, 1);
+});
+
+test("short handoffs require a compatible listener and explicit local opt-in before launch", async t => {
+  const f = workerProject(t);
+  assert.throws(() => f.run(cli, "worker", "enable", "--short-handoff"), /maintainer/);
+  f.terminal("enable", "--short-handoff");
+  await f.start();
+  const marker = join(f.inbox, "worker-listener");
+  const live = JSON.parse(readFileSync(marker));
+  assert.equal(live.handoff, 1);
+  delete live.handoff;
+  writeFileSync(marker, JSON.stringify(live));
+  assert.throws(() => f.run(cli, "worker", "dispatch", "draft-docs", ...f.args, "--read-only"), /handoff/);
+  assert.equal(f.lines("launches").length, 0);
+});
+
+for (const change of ["expired", "replaced", "legacy"])
+test("a new short batch never joins an incompatible " + change + " wake", async t => {
+  const f = await plannedFixture(t, { short: change !== "legacy" });
+  f.dispatch("draft-docs");
+  await until(() => f.progress().delivery === "queued");
+  const [old] = f.call("pending", "sprint").batches;
+  if (change === "expired") f.db("UPDATE handoffs SET expires=0");
+  else f.terminal("enable", "--short-handoff");
+  f.call("plan", "later", "--steps", "second", "--minutes", "15", "--parallel", "1");
+  f.update({ workerId: "second", window: "window:" + randomUUID(), pane: "block:" + randomUUID() });
+  f.call("dispatch", "second", ...f.args, "--plan", "later", "--agent", "dst", "--headless", "--read-only");
+  await until(() => f.call("status", "second").delivery === "queued");
+  assert.equal(f.lines("queue").length, 2);
+  const ref = shortRef(f, "collect", 1);
+  assert.equal(f.call("collect", old.id).some(e => e.id === "second"), false);
+  const { items } = f.call("handoff", "collect", ref);
+  assert.deepEqual(items.map(e => e.id), ["second"]);
+});
+
+test("short next distinguishes an accepted changes verdict from successful development", async t => {
+  const f = await auditFixture(t, "draft-docs+audit+revise+again", false, false, true);
+  await f.source();
+  await f.dispatch("audit", "--read-only");
+  const { candidate } = f.call("inspect", "audit");
+  await f.done("audit", { candidate, verdict: "changes" });
+  const first = f.call("handoff", "next", shortRef(f, "next"));
+  f.call("ack", first.batch);
+  f.verify("audit");
+  await until(() => f.lines("queue").length === 2);
+  assert.match(f.lines("queue")[1].at(-1), /审核退回｜协调员核对修复条件/);
+  const second = f.call("handoff", "next", shortRef(f, "next", 1));
+  assert.equal(second.items[0].verdict, "changes");
+  assert.match(second.items[0].summary, /审核退回/);
+  assert.deepEqual(second.items[0].ready, ["revise"]);
+  assert.equal(f.step("finish").ready, false);
+});
+
+test("a short single claim survives delivery confirmation during its original evidence check", async t => {
+  const f = await finishedWorker(t, "--short-handoff", "--auto-review");
+  await f.stop();
+  const ref = shortRef(f, "single");
+  const path = join(f.inbox, "draft-docs.progress");
+  const original = f.progress();
+  writeFileSync(path, JSON.stringify({ ...original, delivery: "sending" }));
+  const result = f.evaluate(`
+    import { planCommand } from "${pathToFileURL(resolve(import.meta.dirname, "../src/worker-inbox.mjs")).href}";
+    import { evidence } from "${pathToFileURL(resolve(import.meta.dirname, "../src/worker-receipt.mjs")).href}";
+    import { save } from "${pathToFileURL(resolve(import.meta.dirname, "../src/worker-state.mjs")).href}";
+    const claim = planCommand("handoff", "single", { ref: "${ref}" }, process.env.CODEX_THREAD_ID, (t,p) => {
+      save(t.id + ".progress", { ...p, delivery: "queued" });
+      return evidence(t, p);
+    });
+    process.stdout.write(JSON.stringify(claim));`);
+  assert.equal(JSON.parse(result).items[0].request, original.attempt);
 });

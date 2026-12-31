@@ -1,9 +1,14 @@
-import { run } from "./runtime.mjs";
-import { digest } from "./local-policy.mjs";
+import { isDeepStrictEqual as same } from "node:util";
+import { run, uuid } from "./runtime.mjs";
+import { digest, loadPolicy } from "./local-policy.mjs";
+import { requireCoordinator } from "./tickets.mjs";
+import { bindingID, read, workerDecision } from "./worker-state.mjs";
+import { activeReceipt } from "./worker-receipt.mjs";
+import { planBlocked } from "./worker-cleanup.mjs";
 import { candidateSnapshot } from "./worker-candidate.mjs";
 import { dependenciesCurrent, processEvent, reconcileEffect, workflowState } from "./workflow-events.mjs";
 import { acceptJob, enqueue, reconcileJob, resource, returnJob, startJob } from "./workflow-resources.mjs";
-import { reviewPacket, runCheck, validateGoal } from "./workflow-validation.mjs";
+import { checkTemplate, reviewPacket, runCheck, validateGoal } from "./workflow-validation.mjs";
 import { resolveTeam } from "./workflow-config.mjs";
 
 function verified(ok) {
@@ -14,6 +19,13 @@ const auditId = job => "audit-" + digest([job.id, job.attempt]).slice(0, 18);
 
 function original(db, ctx, job) {
   const raw = ctx.round(job);
+  const { accepted } = raw.progress;
+  const { handle } = job;
+  verified(accepted.id && handle.viewer === accepted.id &&
+    (raw.task.agent === "codex" ? uuid.test(accepted.turn) && handle.turn === accepted.turn :
+      Number.isSafeInteger(accepted.pid) && handle.pid === accepted.pid) &&
+    (job.role !== "reviewer" || (handle.inspection && handle.inspection === raw.task.inspection &&
+      ctx.check(job, "inspect") === true)));
   const row = db.prepare("SELECT * FROM rounds WHERE repo=? AND id=? AND attempt=?")
     .get(job.repo, job.id, job.attempt);
   verified(row && row.generation === job.generation && row.worker === job.worker &&
@@ -42,6 +54,56 @@ function inspect(db, ctx, step, job) {
 
 function packet(db, ctx, job) {
   return reviewPacket(job, original(db, ctx, job));
+}
+
+// A review may only see the packet pinned by its authorized launch in the private ledger.
+export function inspectWorkflow(db, id) {
+  const peer = resource(db, id);
+  const caller = process.env.CODEX_THREAD_ID;
+  verified(peer?.role === "reviewer" && peer.state === "running" && peer.source &&
+    uuid.test(caller) && peer.handle.viewer === caller && uuid.test(peer.handle.turn));
+  const job = resource(db, peer.source);
+  // Separate records keep the legacy listener and Worker commands out of R8 rounds.
+  const round = slot => read(slot.attempt + ".workflow-round");
+  const { task: t, progress: p } = round(peer);
+  const { task: author, progress } = round(job);
+  const ctx = { ...peer, check: () => {
+    const grant = loadPolicy(".workflow-" + peer.plan);
+    return grant?.id === peer.policy && grant.binding === peer.binding && grant.grants.includes("show") &&
+      grant.thread === requireCoordinator(t.thread) && bindingID() === peer.binding;
+  }, round: () => ({ task: author, progress, proof: job.proof }) };
+  function active() {
+    const flow = workflowState(db, ctx);
+    const step = flow.spec.steps.find(s => s.id === job.id);
+    verified(flow.spec.agents && step && job.role === "developer" && job.repo === process.cwd() &&
+      peer.repo === job.repo && peer.base === job.base && t.workspace.sha === job.base &&
+      author.sandbox === "workspace-write" && same(author.workspace, job.workspace) &&
+      ["id", "worker", "attempt", "pane", "window"].every(k => author[k] && t[k] && author[k] !== t[k]));
+    checkTemplate(flow.spec, step, "developer", author);
+    checkTemplate(flow.spec, step, "reviewer", t);
+    verified(flow.status === "active" && flow.tasks[job.id].status === "waiting-result" &&
+      job.state === "closed" && auditId(job) === id && job.plan === peer.plan && job.policy === peer.policy &&
+      job.binding === peer.binding && step.reviewer === peer.template && step.developer === job.template &&
+      uuid.test(t.thread) && caller !== t.thread && caller !== progress.accepted.id && t.thread === author.thread &&
+      t.workflow === 1 && t.agent === "codex" && t.sandbox === "read-only" && t.workspace.path === process.cwd() &&
+      t.binding === peer.binding && t.policy === peer.policy && t.plan === peer.plan &&
+      t.attempt === peer.attempt && t.generation === peer.generation && t.worker === peer.worker &&
+      ["id", "promptHash", "window", "pane", "inspection"].every(k => t[k] && peer.handle[k] === t[k]) &&
+      p.state === "running" && p.attempt === peer.attempt && p.accepted.id === caller &&
+      p.accepted.turn === peer.handle.turn && activeReceipt(t, p.accepted) &&
+      [[t, p], [author, progress]].every(([task, record]) => same(round(task), { task, progress: record }) &&
+        !workerDecision(task) && !planBlocked(task)) &&
+      same(resource(db, id), peer) && same(resource(db, job.id), job) &&
+      same(workflowState(db, ctx), flow) && Date.now() < flow.spec.deadline);
+  }
+  active();
+  const result = packet(db, ctx, job);
+  verified(same(t.pin, result.pin) && digest(result) === t.inspection);
+  const view = candidateSnapshot(job);
+  verified(view.hash === job.candidate);
+  active();
+  view.unchanged();
+  return result;
 }
 
 // Recover only an already applied, reviewed commit. No Git write is retried.
@@ -84,7 +146,7 @@ export function driveWorkflow(db, ctx, event) {
     const blocked = { level: 0, outcome: "blocked", action: null, candidate: job?.candidate ?? null,
       generation: job?.generation ?? 1, attempt: job?.attempt ?? task.revision, proof: digest(["missing", step.id]) };
     if (!job) {
-      if (task.started) return blocked;
+      if (task.started) return { ...blocked, reason: "record" };
       team(step);
       return { ...blocked, outcome: "pass", action: "develop", proof: digest([step.id, task.revision]) };
     }
@@ -100,11 +162,11 @@ export function driveWorkflow(db, ctx, event) {
       result = inspect(db, ctx, step, job);
     } catch {
       // Readback failure must invalidate an earlier pass, even after completion.
-      return blocked;
+      return { ...blocked, reason: "readback" };
     }
     if (result.outcome === "pass" && !result.action && job.state === "closed") result.action = "accept";
     if (result.action && ctx.check(job, result.action) !== true)
-      return { ...result, outcome: "blocked", action: null };
+      return { ...result, outcome: "blocked", action: null, reason: "permission" };
     return result;
   }
   function execute(intent) {
@@ -126,7 +188,8 @@ export function driveWorkflow(db, ctx, event) {
       team(step);
       const dev = action === "develop";
       const role = dev ? "developer" : "reviewer";
-      enqueue(db, ctx, { id: dev ? step.id : auditId(job), role, template: step[role], worker: step[role] });
+      enqueue(db, ctx, { id: dev ? step.id : auditId(job), role, template: step[role], worker: step[role],
+        source: dev ? undefined : step.id });
     } else {
       verified(job.attempt === intent.attempt && job.generation === intent.generation &&
         job.candidate === intent.candidate);
@@ -210,8 +273,9 @@ export function driveWorkflow(db, ctx, event) {
       const candidate = slot.role === "reviewer" ? packet(db, ctx, job) : undefined;
       const selected = team(poll.step)?.[slot.role];
       ready();
-      verified(ctx.check(slot, "launch") === true);
-      return ctx.launch(slot, candidate, selected, poll.step);
+      verified(ctx.check(slot, "launch") === true && (!candidate || ctx.check(slot, "inspect") === true));
+      const handle = ctx.launch(slot, candidate, selected, poll.step);
+      return candidate ? { ...handle, inspection: digest(candidate) } : handle;
     };
     startJob(db, { ...ctx, limits, launch }, pending.id, pending.attempt);
   } else if (["running", "idle", "closing"].includes(pending.state) && ctx.observe(pending)?.ended)

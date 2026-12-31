@@ -290,6 +290,24 @@ workmux-callback worker verify docs --thread "$ID" --checks '已逐项核实入�
 
 维护者可在本地终端执行 `workmux-callback workflow revoke guide` 撤销登记权限。记录保留，重新授权不会接管原计划。继续新工作应使用新计划和步骤名。模板能力和执行宿主限制见[开发记录](dev/workflow.md)。
 
+原协调员执行 `workmux-callback workflow show guide` 可查看步骤、版本、验收层级、占用、等待原因和下一步。用 `workmux-callback workflow watch guide` 在终端每两秒刷新一次，内容变化时输出，完成、过期或按 Ctrl+C 时退出。重定向或管道只打印一次。用量来自最近一次本机记录，未知不能当作零。查询展示保存时的结论，不重做 Git 验收，不领取事件或操作 Worker。
+
+只有本机执行器已核实的当前审核者，才可在审核任务内按固定参数执行 `workmux-callback workflow inspect REVIEW_TASK --repo PATH`。核对当前会话、原始回合、授权和固定候选后返回审核包。协调员不能代读。任务结束、接管、换绑或候选变更即失效。
+
+### 短交接
+
+此选项与 R8 计划登记相互独立。需要兼容的 CLI、Skill 和声明 `handoff: 1` 的监听器。仅由本地维护者在新任务前执行 `workmux-callback worker enable --short-handoff`。这会替换当前仓库的 Worker 策略，旧任务不会继承，已有计划可能停止。先用 `worker policy` 核对。如果还要保留已有的自动复核或回收选项，需要在同一条授权命令中明确列出。单独启用短交接不启用这些动作。`worker disable` 会撤销整项策略。
+
+| 消息头 | 原绑定协调员在主目录的固定命令 |
+| --- | --- |
+| 单项 | `workmux-callback worker handoff single REF` |
+| 普通批次 | `workmux-callback worker handoff collect REF` |
+| 续接 | `workmux-callback worker handoff next REF` |
+
+REF 是队列消息中的八位大写字母或数字，仅用来查表。短名使用引擎和本地序号。首项是发送时的快照，领取前同通道仍可合并。只信本机复核后返回的 `action`、`items` 和批次标识。简报列出任务、结论、验证及下一步。首项过期不影响其它有效项。不要从展示文字或短引用推断指令。
+
+每个引用只能领取一次，最长 24 小时。失败、为空、换绑、撤权、接管或证据不一致时停止。按原任务核对 `worker status TASK` 或按原计划查 `worker pending NAME`，不重复发消息。单项无需确认。普通批次和续接仍按各自原规则处理，最后用 `worker ack BATCH` 确认收讫。旧长消息、GitHub 和仅本机权限等待提示沿用原路径。
+
 ### 本地 Worker 计划与批次
 
 仅适用于主 checkout 绑定的 Codex 协调员。先核对安装版本和正式监听器能力 `plans: 1`。默认仍逐项提醒。普通窗格、GitHub 任务和建议协调员保持原流程。

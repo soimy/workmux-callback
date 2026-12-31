@@ -30,7 +30,7 @@ function turn({ task, progress, proof }, job, commit) {
   requireProof(evidence(task, progress));
 }
 
-function template(ctx, step, role, task) {
+export function checkTemplate(ctx, step, role, task) {
   if (!ctx.agents || !step[role]) return requireProof(task.agent === "codex");
   const agent = ctx.agents[step[role]];
   requireProof(agent.role === role && task.agent === agent.harness && task.model === agent.model &&
@@ -137,16 +137,16 @@ export function validateGoal(ctx, step, seen) {
   let view;
   function guard() {
     requireProof(ctx.check(job, "validate") === true && job.worker === author.task.worker);
-    template(ctx, step, "developer", author.task);
+    checkTemplate(ctx, step, "developer", author.task);
     turn(author, job, commit);
-    if (review) template(ctx, step, "reviewer", review.task);
+    if (review) checkTemplate(ctx, step, "reviewer", review.task);
     if (review) audit(job, author, review, commit);
     view?.unchanged();
   }
   function result(outcome, action) {
     const proof = digest([attempt, generation, candidate, author?.proof, test?.proof, review?.proof,
       full?.proof, commit, remote, e2e?.proof, usage, level, outcome, action]);
-    return { level, outcome, action, proof, generation, attempt, candidate, guard };
+    return { level, outcome, action, proof, generation, attempt, candidate, guard, usage };
   }
   try {
     requireProof(ctx.check(job, "validate") === true && job.id === step.id && job.plan === ctx.plan &&
@@ -155,7 +155,7 @@ export function validateGoal(ctx, step, seen) {
       job.worker && job.worker === author.task.worker &&
       author.task.attempt === attempt && author.task.generation === job.generation && author.task.sandbox === "workspace-write" &&
       isDeepStrictEqual(author.task.workspace, job.workspace));
-    template(ctx, step, "developer", author.task);
+    checkTemplate(ctx, step, "developer", author.task);
     turn(author, job, commit);
     level = 1;
     view = candidateSnapshot(job, commit);
@@ -167,7 +167,7 @@ export function validateGoal(ctx, step, seen) {
     if (!tested(job, step, "test", test)) return result("fail", "repair");
     level = 2;
     if (!review) return result("pass", "review");
-    template(ctx, step, "reviewer", review.task);
+    checkTemplate(ctx, step, "reviewer", review.task);
     const verdict = audit(job, author, review, commit);
     if (verdict === "changes") return result("fail", "repair");
     requireProof(verdict === "pass");

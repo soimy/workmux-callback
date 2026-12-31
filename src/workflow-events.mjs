@@ -154,6 +154,7 @@ function stillValid(step, task, recheck) {
     // Missing evidence freezes only this goal and its downstream work.
   }
   task.status = "blocked";
+  task.reason = "readback";
   task.revision = randomUUID();
   delete task.evidence;
   return false;
@@ -166,7 +167,9 @@ function pinResult(flow, step, result) {
     Number.isSafeInteger(generation) && generation > 0 && typeof attempt === "string" && attempt &&
     (candidate === null || /^[0-9a-f]{64}$/.test(candidate)) &&
     (outcome !== "pass" || action || (level === 3 && candidate)));
-  return { scope: flow.scope, task: step.id, upstream: digest(dependencies(flow, step)), version: step.version ?? flow.spec.version, policy: flow.policy,
+  const reason = outcome === "blocked" && ["readback", "record", "permission"].includes(result.reason)
+    ? result.reason : undefined;
+  return { scope: flow.scope, task: step.id, reason, upstream: digest(dependencies(flow, step)), version: step.version ?? flow.spec.version, policy: flow.policy,
     validators: step.validators, generation, attempt, candidate, outcome, level, action, proof };
 }
 
@@ -206,6 +209,13 @@ function observe(db, ctx, event, evaluate) {
     return;
   }
   const pin = pinResult(flow, step, result);
+  if (result.usage) {
+    const counters = role => Object.fromEntries(["calls", "uncached", "output"].flatMap(key => {
+      const value = result.usage[role]?.[key];
+      return Number.isSafeInteger(value) && value >= 0 ? [[key, value]] : [];
+    }));
+    flow.usage = { coordinator: counters("coordinator"), worker: counters("worker") };
+  }
   const key = digest(pin);
   if (ctx.now() >= Math.min(expires, flow.spec.deadline)) return;
   if (task.evidence === key) {
@@ -218,6 +228,7 @@ function observe(db, ctx, event, evaluate) {
   task.upstream = pin.upstream;
   task.revision = randomUUID();
   task.level = pin.level;
+  task.reason = pin.reason;
   task.status = pin.outcome === "pass" ? (pin.action ? "waiting-result" : "completed") : pin.outcome;
   let intent;
   if (pin.action) {

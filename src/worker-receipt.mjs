@@ -98,6 +98,7 @@ export function activeReceipt(task, accepted) {
   const file = rollout(task, accepted.id);
   if (!file) return false;
   const rows = records(file, "complete");
+  if (task.workflow === 1 && rows.filter(r => r.type === "turn_context").length !== 1) return false;
   return matchReceipt(task, accepted.id, rows)?.turn === accepted.turn &&
     rows.every(({ type, payload }) =>
       (type !== "turn_context" || (payload.turn_id === accepted.turn &&
