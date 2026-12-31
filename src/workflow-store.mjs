@@ -26,6 +26,9 @@ export function workflowStore(readOnly = false) {
       CREATE TABLE IF NOT EXISTS flow_checks (
         attempt TEXT, kind TEXT, receipt TEXT NOT NULL, PRIMARY KEY(attempt,kind)
       );
+      CREATE TABLE IF NOT EXISTS flow_coordinates (
+        id TEXT PRIMARY KEY, owner TEXT UNIQUE, proof TEXT
+      );
       CREATE TABLE IF NOT EXISTS effects (
         scope TEXT, id TEXT PRIMARY KEY, intent TEXT NOT NULL, confirmed INTEGER
       );

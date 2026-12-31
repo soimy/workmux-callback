@@ -3,13 +3,12 @@ import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync }
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseEvent } from "./headless.mjs";
-import { digest, loadPolicy, operator, writePolicy } from "./local-policy.mjs";
+import { loadPolicy, operator, writePolicy } from "./local-policy.mjs";
 import { checkInbox, requireCoordinator } from "./tickets.mjs";
-import { uuid } from "./runtime.mjs";
 import { bindingID, local } from "./worker-state.mjs";
 import { checkTitle } from "./worker-label.mjs";
-import { authorizeIntent } from "./workflow-contract.mjs";
-import { compileWorkflow } from "./workflow-config.mjs";
+import { coordinator } from "./workflow-coordinator.mjs";
+import { compileWorkflow, coordinatorSession } from "./workflow-config.mjs";
 import { createFlow, reviseFlow } from "./workflow-events.mjs";
 import { workflowStore } from "./workflow-store.mjs";
 import { workflowView, describe } from "./workflow-view.mjs";
@@ -38,24 +37,6 @@ function readConfig(file, grant = false) {
   }
 }
 
-function coordinator(plan, kind, action) {
-  const grant = loadPolicy(kind);
-  const thread = process.env.CODEX_THREAD_ID;
-  requireLocal(uuid.test(thread) && grant?.thread === requireCoordinator(thread) &&
-    grant.binding === bindingID() && uuid.test(grant.id));
-  const check = (flow, verb) => {
-    checkInbox();
-    requireLocal([action, "show", "record"].includes(verb) && grant.binding === bindingID() &&
-      grant.thread === requireCoordinator(thread) && digest(loadPolicy(kind)) === digest(grant));
-    const pin = { plan, binding: grant.binding, policy: grant.id, generation: flow.spec.version,
-      attempt: grant.id, candidate: null };
-    authorizeIntent({ role: "coordinator", id: thread }, verb === "record" ? action : verb, pin,
-      { ...pin, coordinator: grant.thread, grants: grant.grants });
-    return true;
-  };
-  return { ctx: { plan, binding: grant.binding, policy: grant.id, now: Date.now, check }, config: grant.config };
-}
-
 export function workflowCommand(args) {
   const [action, plan, input, file] = args;
   const arity = { authorize: 3, revoke: 2, submit: 3, revise: 4, show: 2, inspect: 2 };
@@ -75,13 +56,15 @@ export function workflowCommand(args) {
     const binding = bindingID();
     const text = readConfig(input, true);
     const config = parseEvent(text);
-    requireLocal(uuid.test(thread) && !loadPolicy(kind) && compileWorkflow(text, config, Date.now()).name === plan);
+    const spec = compileWorkflow(text, config, Date.now());
+    requireLocal(!loadPolicy(kind) && spec.name === plan);
+    coordinatorSession(spec, thread);
     requireLocal(binding === bindingID() && thread === requireCoordinator());
     writePolicy(kind, { thread, binding, id: randomUUID(), config, grants: ["submit", "revise", "show"] });
     return { plan, authorized: true };
   }
   if (action === "inspect" || action === "show") {
-    const ctx = action === "show" && coordinator(plan, kind, action).ctx;
+    const ctx = action === "show" && coordinator(plan, action).ctx;
     const db = workflowStore(true);
     try {
       return ctx ? workflowView(db, ctx) : inspectWorkflow(db, plan);
@@ -89,7 +72,7 @@ export function workflowCommand(args) {
       db.close();
     }
   }
-  const { ctx, config } = coordinator(plan, kind, action);
+  const { ctx, config } = coordinator(plan, action);
   const text = readConfig(file ?? input);
   const db = workflowStore();
   try {

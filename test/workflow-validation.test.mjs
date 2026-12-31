@@ -213,7 +213,7 @@ test("required artifacts, full diff and actual test results outrank model report
 
 for (const deny of ["withdraw", "withdraw-review", "inspect", "wrong-viewer", "wrong-turn", "commit", "push", "lost-commit", "lost-push",
   "pause", "pause-resume", "changed-review", "missing-turn", "incomplete-wake", "changed-wake", "valid-wake",
-  "downstream", "retired", "dependent-replan", "R7.2", null])
+  "downstream", "retired", "dependent-replan", "agy-lead", "R7.2", null])
 test("local rejection, repair and recheck with " + (deny ?? "verified Git delivery"), async t => {
   const { driveWorkflow, recoverDelivery } = await import("../src/workflow-runner.mjs");
   const { workflowStore } = await import("../src/workflow-store.mjs");
@@ -222,7 +222,8 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
   const { bindingID, save } = await import("../src/worker-state.mjs");
   const { writePolicy } = await import("../src/local-policy.mjs");
   const { ctx, git, step, root, job, path, seen, record, commit, history } = project(t, true, deny === "R7.2");
-  const configured = !deny || !!history;
+  const lead = deny === "agy-lead";
+  const configured = !deny || !!history || lead;
   const page = history && process.env.R8_REAL_LAB === "1" && localTools(t, home);
   const minutes = page ? 15 : 2;
   const mutation = join(home, "mutant");
@@ -386,11 +387,12 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
   }
   if (configured) {
     const { compileWorkflow } = await import("../src/workflow-config.mjs");
-    ctx.owner = randomUUID();
-    call(ctx.owner, "bind");
+    const session = randomUUID();
+    ctx.owner = lead ? "agy:" + session : session;
+    if (lead) call("", "bind", "--agent", "agy", "--thread", session);
+    else call(ctx.owner, "bind");
     ctx.binding = bindingID();
     ctx.policy = randomUUID();
-    writePolicy(".workflow-" + ctx.plan, { id: ctx.policy, binding: ctx.binding, thread: ctx.owner, grants: ["show"] });
     const common = { harness: "codex", model: "explicit-model", prompt: "Only the assigned task", concurrency: 1 };
     const agents = {
       author: { ...common, role: "developer", permission: "workspace-write" },
@@ -402,6 +404,11 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
       validators: { node: { tests: step.tests, e2e: step.e2e, artifacts: step.files } },
       workflow: { name: ctx.plan, steps: [{ id: "draft", needs: [], files: step.files,
         developer: "author", reviewer: "independent", validator: "node" }] } };
+    if (lead) {
+      agents.lead = { ...common, role: "coordinator", harness: "agy", permission: "intent", model: "default" };
+      config.workflow.coordinator = "lead";
+    }
+    writePolicy(".workflow-" + ctx.plan, { id: ctx.policy, binding: ctx.binding, thread: ctx.owner, grants: ["show"], config });
     spec = compileWorkflow(JSON.stringify(config), config, ctx.deadline - minutes * 60000);
   }
   createFlow(db, ctx, spec);
@@ -537,8 +544,8 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
   assert.deepEqual(launches, ["developer", "reviewer", "developer", "reviewer"]);
   assert.equal(commits, 1);
   assert.equal(pushes, 1);
-  if (configured) {
-    assert.equal(inspections, 2);
+  if (configured) assert.equal(inspections, 2);
+  if (configured && !lead) {
     const view = JSON.parse(call(ctx.owner, "workflow", "show", ctx.plan));
     assert.equal(view.status, "completed");
     assert.equal(view.tasks[0].level, 3);
@@ -578,7 +585,7 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
   driveWorkflow(db, ctx, { source: "resource", id: randomUUID(), sequence: 99, task: "draft",
     revision: state().tasks.draft.revision, expires: ctx.deadline });
   assert.equal(state().tasks.draft.status, "blocked");
-  if (configured) assert.match(call(ctx.owner, "workflow", "watch", ctx.plan), /远端版本未确认/);
+  if (configured && !lead) assert.match(call(ctx.owner, "workflow", "watch", ctx.plan), /远端版本未确认/);
   assert.notEqual(state().status, "completed");
   assert.equal(pushes, 1);
 });
@@ -659,4 +666,80 @@ test("a configured Codex author must match the template and the raw turn model",
   assert.equal(validate().outcome, "blocked");
   task.model = "default";
   assert.equal(validate().outcome, "blocked");
+});
+
+for (const agent of ["agy", "dst"]) test(agent + " peer must read exactly the private packet in a fresh verified round", async t => {
+  const { ctx, step, job, seen, check, validate, record } = project(t);
+  const { installEngine } = await import("./fixtures/workflow-engine.mjs");
+  const { runPacketReview } = await import("../src/workflow-review.mjs");
+  const before = process.env.PATH;
+  t.after(() => {
+    process.env.PATH = before;
+    for (const key of ["SESSION", "FAULT", "VERDICT"]) delete process.env[key];
+  });
+  installEngine(home, agent);
+  process.env.PATH = home + ":" + before;
+  seen.test = check("test");
+  const peer = record(true).task;
+  peer.excludedViewers = [digest(seen.author.progress.accepted.id.toLowerCase())];
+  const template = { harness: agent, permission: "read-only", role: "reviewer", prompt: "核对实际候选",
+    model: agent === "agy" ? "gemini-4-neon-high" : "default", concurrency: 1 };
+  ctx.agents = { independent: template };
+  step.reviewer = "independent";
+  const packet = reviewPacket(job, seen.author);
+  const run = async (fault = "", verdict = "pass", guard = () => true) => {
+    process.env.FAULT = fault;
+    process.env.VERDICT = verdict;
+    process.env.SESSION = (agent === "agy" ? "" : "session-") + randomUUID();
+    return runPacketReview(peer, template, packet, { check: guard, isolated: true });
+  };
+  for (const fault of ["changed", "candidate", "missing", "path", "exit", agent === "agy" ? "model" : "slice"])
+    await assert.rejects(run(fault), undefined, fault);
+  await assert.rejects(run("", "pass", () => false));
+  await assert.rejects(runPacketReview(peer, template, packet, { check: () => true }));
+  const historical = (agent === "agy" ? "" : "session-") + randomUUID();
+  process.env.SESSION = historical;
+  process.env.FAULT = "";
+  let admitted = false;
+  await assert.rejects(runPacketReview({ ...peer, excludedViewers: [digest(historical)] }, template,
+    packet, { check: () => true, isolated: true, accepted() { admitted = true; } }));
+  assert.equal(admitted, false);
+  const huge = { ...packet, files: [{ path: "a", before: null, after: "x".repeat(270000) }] };
+  await assert.rejects(runPacketReview(peer, template, huge, { check: () => true, isolated: true }));
+  seen.review = await run("", "changes");
+  assert.equal(validate().action, "repair");
+  const raw = seen.review = await run();
+  assert.equal(validate().action, "full");
+  for (const alter of [
+    r => r.progress.report.verdict = "changes",
+    r => r.progress.accepted.pid++,
+    r => r.progress.accepted.turn = randomUUID(),
+    r => r.task.pane = seen.author.task.pane,
+    r => r.task.promptHash = "x",
+    r => r.transcript.lines.splice(2, 1),
+  ]) {
+    seen.review = structuredClone(raw);
+    alter(seen.review);
+    assert.equal(validate().outcome, "blocked");
+  }
+  seen.review = raw;
+  const gate = validate();
+  raw.transcript.lines.pop();
+  assert.throws(gate.guard);
+});
+
+test("a coordinator cannot be credited as author or reviewer via a namespaced session", t => {
+  const { validate, check, seen, record, ctx } = project(t);
+  seen.test = check("test");
+  seen.review = record(true);
+  const owner = "agy:" + randomUUID();
+  ctx.owner = owner;
+  assert.equal(validate().outcome, "blocked");
+  for (const peer of [seen.author, seen.review]) {
+    ctx.owner = "agy:" + peer.progress.accepted.id.toUpperCase();
+    seen.author.task.thread = seen.review.task.thread = ctx.owner;
+    assert.equal(validate().outcome, "blocked");
+  }
+  seen.author.task.thread = seen.review.task.thread = ctx.owner = owner;
+  assert.equal(validate().action, "full");
 });

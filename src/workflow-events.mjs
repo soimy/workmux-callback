@@ -29,6 +29,23 @@ export function workflowState(db, ctx) {
   return flow;
 }
 
+// Finish the reservation in the same transaction as the verified plan intent.
+function finishCoordination(db, ctx, flow) {
+  if (!ctx.coordination) return;
+  const { id, owner, proof, verify } = ctx.coordination;
+  const calls = verify();
+  requireFlow(Number.isSafeInteger(calls) && calls >= (flow.callsFloor ?? 1) && calls <= flow.spec.calls &&
+    db.prepare("UPDATE flow_coordinates SET owner=NULL, proof=? WHERE id=? AND owner=? AND proof IS NULL")
+      .run(proof, id, owner).changes === 1);
+  flow.callsFloor = calls;
+}
+
+export function checkNewPlan(db, spec) {
+  const ids = new Set(spec.steps.map(s => s.id));
+  for (const row of db.prepare("SELECT plan,data FROM flows WHERE repo=?").iterate(process.cwd()))
+    requireFlow(row.plan !== spec.name && JSON.parse(row.data).spec.steps.every(step => !ids.has(step.id)));
+}
+
 export function createFlow(db, ctx, spec) {
   const { name, steps, deadline, repairs, supplements, calls, version } = spec;
   requireFlow(Number.isSafeInteger(deadline) && deadline > ctx.now() &&
@@ -45,9 +62,8 @@ export function createFlow(db, ctx, spec) {
   flow.scope = digest([flow.repo, name, flow.binding, flow.policy]);
   atomic(db, () => {
     check(ctx, flow, "submit");
-    const ids = new Set(steps.map(s => s.id));
-    for (const row of db.prepare("SELECT data FROM flows WHERE repo=?").iterate(flow.repo))
-      requireFlow(JSON.parse(row.data).spec.steps.every(step => !ids.has(step.id)));
+    checkNewPlan(db, spec);
+    finishCoordination(db, ctx, flow);
     db.prepare("INSERT INTO flows VALUES(?,?,?)").run(flow.repo, name, JSON.stringify(flow));
   });
 }
@@ -60,7 +76,7 @@ export function reviseFlow(db, ctx, text, grant, expected) {
     requireFlow(old.version === expected && ["active", "paused"].includes(flow.status) &&
       !Object.values(flow.tasks).some(task => task.pending));
     const spec = compileWorkflow(text, grant, old.started, expected + 1);
-    requireFlow(spec.name === old.name && spec.deadline > ctx.now() &&
+    requireFlow(spec.name === old.name && spec.coordinator === old.coordinator && spec.deadline > ctx.now() &&
       ["deadline", "repairs", "supplements", "calls"].every(k => spec[k] <= old[k]) &&
       Object.keys(spec.resources).every(k => spec.resources[k] <= old.resources[k]) &&
       same(spec.agents, old.agents) && spec.steps.length === old.steps.length);
@@ -84,6 +100,7 @@ export function reviseFlow(db, ctx, text, grant, expected) {
       task.status = step.needs.every(dep => flow.tasks[dep].status === "completed") ? "ready" : "waiting";
     }
     flow.spec = spec;
+    finishCoordination(db, ctx, flow);
     save(db, ctx, flow);
     return spec.version;
   });
@@ -243,6 +260,7 @@ function observe(db, ctx, event, evaluate) {
         task.status = "budget";
       else {
         const request = { ...pin, id: token, revision: task.revision };
+        if (pin.action === "replan") request.expires = expires;
         db.prepare("INSERT INTO effects VALUES(?,?,?,NULL)").run(flow.scope, token, JSON.stringify(request));
         check(ctx, flow, pin.action);
         task.started = true;

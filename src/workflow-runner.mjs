@@ -9,7 +9,7 @@ import { candidateSnapshot } from "./worker-candidate.mjs";
 import { dependenciesCurrent, processEvent, reconcileEffect, workflowState } from "./workflow-events.mjs";
 import { acceptJob, enqueue, reconcileJob, resource, returnJob, startJob } from "./workflow-resources.mjs";
 import { checkTemplate, reviewPacket, runCheck, validateGoal } from "./workflow-validation.mjs";
-import { resolveTeam } from "./workflow-config.mjs";
+import { coordinatorSession, resolveTeam, selectAgent } from "./workflow-config.mjs";
 import { cleanCallbacks, usageCovered } from "./workflow-usage.mjs";
 
 function verified(ok) {
@@ -18,12 +18,45 @@ function verified(ok) {
 
 const auditId = job => "audit-" + digest([job.id, job.attempt]).slice(0, 18);
 
+function executionContext(host, spec) {
+  const ctx = { ...host, agents: spec.agents, version: spec.version };
+  if (!spec.coordinator) return ctx;
+  const owner = requireCoordinator();
+  coordinatorSession(spec, owner);
+  verified(!host.owner || host.owner === owner);
+  ctx.owner = owner;
+  ctx.check = (target, action) => {
+    if (host.check(target, action) !== true) return false;
+    const grant = loadPolicy(".workflow-" + host.plan);
+    return grant?.thread === requireCoordinator(owner) && grant.id === host.policy &&
+      grant.binding === host.binding && bindingID() === host.binding && grant.grants.includes("show") &&
+      grant.config.workflow.coordinator === spec.coordinator && same(grant.config.agents, spec.agents);
+  };
+  return ctx;
+}
+
+// The active handle changes on repair. Exclude every opposite-role session, even across generations.
+function excludedViewers(db, job) {
+  const source = job.source ?? job.id;
+  return db.prepare(`SELECT c.receipt FROM rounds r
+    JOIN allocations a ON a.repo=r.repo AND a.id=r.id
+    LEFT JOIN flow_checks c ON c.attempt=r.attempt AND c.kind='viewer'
+    WHERE r.repo=? AND (r.id=? OR json_extract(a.data,'$.source')=?)
+    AND json_extract(a.data,'$.role')<>?`).all(job.repo, source, source, job.role).map(row => {
+      const viewer = JSON.parse(row.receipt);
+      verified(/^[a-f0-9]{64}$/.test(viewer));
+      return viewer;
+    });
+}
+
 function original(db, ctx, job) {
   const raw = ctx.round(job);
   const { accepted } = raw.progress;
   const { handle } = job;
   verified(accepted.id && handle.viewer === accepted.id &&
+    !excludedViewers(db, job).includes(digest(accepted.id.toLowerCase())) &&
     (raw.task.agent === "codex" ? uuid.test(accepted.turn) && handle.turn === accepted.turn :
+      accepted.turn === undefined && handle.turn === undefined &&
       Number.isSafeInteger(accepted.pid) && handle.pid === accepted.pid) &&
     (job.role !== "reviewer" || (handle.inspection && handle.inspection === raw.task.inspection &&
       ctx.check(job, "inspect") === true)));
@@ -42,7 +75,7 @@ function readChecks(db, job) {
 }
 
 // Repairs replace the active handle. Include the original developer and every rejected review.
-function requiredUsage(db, ctx, pending) {
+export function requiredUsage(db, ctx, pending) {
   const { repo, scope, policy, binding, spec, callsFloor = 0 } = workflowState(db, ctx);
   const workers = db.prepare(`SELECT c.receipt FROM rounds r
     JOIN allocations a ON a.repo=r.repo AND a.id=r.id
@@ -71,8 +104,12 @@ function inspect(db, ctx, step, job, pendingWake) {
   return validateGoal(ctx, step, { ...data, job, author, review, usage, required, intervention });
 }
 
-function packet(db, ctx, job) {
-  return reviewPacket(job, original(db, ctx, job));
+function packet(db, ctx, job, step) {
+  const author = original(db, ctx, job);
+  checkTemplate(ctx, step, "developer", author.task);
+  const result = reviewPacket(job, author);
+  verified(result.files.every(file => step.files.includes(file.path)));
+  return result;
 }
 
 // A review may only see the packet pinned by its authorized launch in the private ledger.
@@ -98,12 +135,15 @@ export function inspectWorkflow(db, id) {
       peer.repo === job.repo && peer.base === job.base && t.workspace.sha === job.base &&
       author.sandbox === "workspace-write" && same(author.workspace, job.workspace) &&
       ["id", "worker", "attempt", "pane", "window"].every(k => author[k] && t[k] && author[k] !== t[k]));
+    const owner = coordinatorSession(flow.spec, t.thread);
+    verified(!excludedViewers(db, peer).includes(digest(caller.toLowerCase())));
     checkTemplate(flow.spec, step, "developer", author);
     checkTemplate(flow.spec, step, "reviewer", t);
     verified(flow.status === "active" && flow.tasks[job.id].status === "waiting-result" &&
       job.state === "closed" && auditId(job) === id && job.plan === peer.plan && job.policy === peer.policy &&
       job.binding === peer.binding && step.reviewer === peer.template && step.developer === job.template &&
-      uuid.test(t.thread) && caller !== t.thread && caller !== progress.accepted.id && t.thread === author.thread &&
+      caller.toLowerCase() !== owner.toLowerCase() && caller.toLowerCase() !== progress.accepted.id.toLowerCase() &&
+      t.thread === author.thread &&
       t.workflow === 1 && t.agent === "codex" && t.sandbox === "read-only" && t.workspace.path === process.cwd() &&
       t.binding === peer.binding && t.policy === peer.policy && t.plan === peer.plan &&
       t.attempt === peer.attempt && t.generation === peer.generation && t.worker === peer.worker &&
@@ -116,7 +156,8 @@ export function inspectWorkflow(db, id) {
       same(workflowState(db, ctx), flow) && Date.now() < flow.spec.deadline);
   }
   active();
-  const result = packet(db, ctx, job);
+  const spec = workflowState(db, ctx).spec;
+  const result = packet(db, { ...ctx, agents: spec.agents }, job, spec.steps.find(s => s.id === job.id));
   verified(same(t.pin, result.pin) && digest(result) === t.inspection);
   const view = candidateSnapshot(job);
   verified(view.hash === job.candidate);
@@ -127,6 +168,7 @@ export function inspectWorkflow(db, id) {
 
 // Recover only an already applied, reviewed commit. No Git write is retried.
 export function recoverDelivery(db, ctx, id) {
+  ctx = executionContext(ctx, workflowState(db, ctx).spec);
   reconcileEffect(db, ctx, id, intent => {
     const { action, attempt, task } = intent;
     const job = resource(db, task);
@@ -141,7 +183,7 @@ export function recoverDelivery(db, ctx, id) {
     const author = original(db, ctx, job);
     const review = original(db, ctx, resource(db, auditId(job)));
     const data = readChecks(db, job);
-    const check = validateGoal({ ...ctx, agents: spec.agents }, step, { ...data, job, author, review, commit: sha, remote: null });
+    const check = validateGoal(ctx, step, { ...data, job, author, review, commit: sha, remote: null });
     verified(check.action === "push");
     if (action === "push") verified(data.commit === sha && ctx.remote(job) === sha);
     check.guard();
@@ -156,7 +198,7 @@ export function recoverDelivery(db, ctx, id) {
 export function driveWorkflow(db, ctx, event) {
   const flow = workflowState(db, ctx);
   const { spec } = flow;
-  ctx = { ...ctx, agents: spec.agents, version: spec.version };
+  ctx = executionContext(ctx, spec);
   verified(ctx.deadline === spec.deadline && ctx.repairs === spec.repairs && ctx.calls === spec.calls);
   const team = step => spec.agents && resolveTeam(spec, step, ctx.capabilities());
   let poll;
@@ -254,8 +296,11 @@ export function driveWorkflow(db, ctx, event) {
         record("remote", commit);
         sha = commit;
       } else if (action === "supplement") verified(ctx.supplement(job) === true);
-      else if (action === "replan") verified(ctx.wake(intent) === true);
-      else throw new Error("Unsupported workflow action.");
+      else if (action === "replan") {
+        const coordinator = spec.coordinator && selectAgent(spec, spec.coordinator, ctx.capabilities());
+        if (coordinator) authorize();
+        verified(ctx.wake(intent, coordinator) === true);
+      } else throw new Error("Unsupported workflow action.");
     }
     return { id: intent.id, confirmed: true, sha };
   }
@@ -300,11 +345,11 @@ export function driveWorkflow(db, ctx, event) {
       limits = { ...limits, plan, template };
     }
     const launch = slot => {
-      const candidate = slot.role === "reviewer" ? packet(db, ctx, job) : undefined;
+      const candidate = slot.role === "reviewer" ? packet(db, ctx, job, poll.step) : undefined;
       const selected = team(poll.step)?.[slot.role];
       ready();
       verified(ctx.check(slot, "launch") === true && (!candidate || ctx.check(slot, "inspect") === true));
-      const handle = ctx.launch(slot, candidate, selected, poll.step);
+      const handle = ctx.launch({ ...slot, excludedViewers: excludedViewers(db, slot) }, candidate, selected, poll.step);
       return candidate ? { ...handle, inspection: digest(candidate) } : handle;
     };
     startJob(db, { ...ctx, limits, launch }, pending.id, pending.attempt);

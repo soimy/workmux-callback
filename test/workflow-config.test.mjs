@@ -49,6 +49,43 @@ test("templates select the named authorized engine and model only when capabilit
   }
 });
 
+test("all 27 role assignments select the exact authorized templates, including teams without Codex", () => {
+  const backends = ["codex", "agy", "dst"];
+  for (const lead of backends) for (const developer of backends) for (const reviewer of backends) {
+    const { config } = fixture();
+    const { agents, workflow } = config;
+    workflow.coordinator = "lead";
+    agents.lead = { ...agents.peer, role: "coordinator", harness: lead, permission: "intent" };
+    agents.author.harness = developer;
+    agents.author.permission = developer === "codex" ? "workspace-write" : "proposal";
+    agents.peer.harness = reviewer;
+    const spec = compileWorkflow(JSON.stringify(config), config, 1);
+    assert.equal(spec.coordinator, "lead");
+    const caps = [agents.lead, agents.author, { ...agents.peer, receipt: "packet-v1" }];
+    assert.deepEqual(resolveTeam(spec, spec.steps[0], caps), {
+      coordinator: agents.lead, developer: agents.author, reviewer: agents.peer,
+    });
+    assert.throws(() => resolveTeam(spec, spec.steps[0], caps.slice(1)));
+    if (reviewer !== "codex") {
+      assert.throws(() => resolveTeam(spec, spec.steps[0], Object.values(agents)));
+      assert.throws(() => resolveTeam(spec, spec.steps[0], [...caps.slice(0, 2), { ...caps[2], model: "other" }]));
+    }
+    const grant = structuredClone(config);
+    for (const change of [
+      c => delete c.workflow.coordinator,
+      c => c.workflow.coordinator = "peer",
+      c => c.workflow.coordinator = ["lead"],
+      c => c.agents.lead.permission = "workspace-write",
+      c => c.agents.lead.concurrency = 2,
+    ]) {
+      const bad = structuredClone(config);
+      change(bad);
+      assert.throws(() => compileWorkflow(JSON.stringify(bad), grant, 1));
+      assert.throws(() => compileWorkflow(JSON.stringify(bad), bad, 1));
+    }
+  }
+});
+
 test("config cannot introduce scripts, cycles, unknown presets, hidden commands or more authority", () => {
   for (const change of [
     c => c.script = "echo",

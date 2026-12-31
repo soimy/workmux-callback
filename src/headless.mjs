@@ -1,10 +1,13 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { accessSync, constants, lstatSync, realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { once } from "node:events";
 import { uuid } from "./runtime.mjs";
 import { WorkerFailure } from "./worker-failure.mjs";
+
+export const agyModel = "gemini-4-neon-high";
 
 export function program(agent) {
   if (agent === "dst") return "dsh";
@@ -25,17 +28,20 @@ export function validSession(agent, id) {
 export async function headless(
   agent,
   prompt,
-  { resume, accepted, signal, cwd = process.cwd() } = {},
+  { resume, accepted, signal, cwd = process.cwd(), model = "default", transcript } = {},
 ) {
   if (!["agy", "dst"].includes(agent) || (resume !== undefined && !validSession(agent, resume)))
     throw new Error("Invalid headless target.");
   const agy = agent === "agy";
+  if (model !== "default" && (!agy || model !== agyModel))
+    throw new Error("Unsupported headless model.");
   const args = agy
     ? [
         "--no-server",
         "--sandbox",
         "--mode",
         "plan",
+        ...(model === "default" ? [] : ["--model", model]),
         "--disable-slash-commands",
         "--settings",
         JSON.stringify({
@@ -94,7 +100,19 @@ export async function headless(
   child.stdin.end(
     agy ? JSON.stringify({ event: "user", message: { content: prompt } }) + "\n" : prompt,
   );
-  const stream = eventStream(agent, cwd, resume, accepted);
+  const stream = eventStream(agent, cwd, resume, id => accepted?.(id, child.pid), model, !!transcript);
+  let bytes = 0;
+  if (transcript) Object.assign(transcript, { pid: child.pid, cwd, lines: [],
+    promptHash: createHash("sha256").update(prompt).digest("hex") });
+  function consume(line) {
+    if (!line.trim()) return;
+    if (transcript) {
+      bytes += Buffer.byteLength(line);
+      if (bytes > 4 * 1024 * 1024 || transcript.lines.length >= 4096) throw new WorkerFailure("event-limit");
+      transcript.lines.push(line);
+    }
+    stream.event(line);
+  }
   const decoder = new TextDecoder("utf-8", { fatal: true });
   function decode(chunk) {
     try {
@@ -110,16 +128,18 @@ export async function headless(
       if (buffer.length > 1024 * 1024) throw new WorkerFailure("event-limit");
       const lines = buffer.split("\n");
       buffer = lines.pop();
-      for (const line of lines) if (line.trim()) stream.event(line);
+      for (const line of lines) consume(line);
     }
     buffer += decode();
-    if (buffer.trim()) stream.event(buffer);
+    consume(buffer);
     const [exit] = await exited;
     if (signal?.aborted) throw new WorkerFailure("engine-aborted");
     if (!child.pid) throw new WorkerFailure("engine-launch");
     if (exit !== 0) throw new WorkerFailure("engine-exit");
     if (inputFailed) throw new WorkerFailure("engine-input");
-    return stream.finish();
+    const answer = stream.finish();
+    if (transcript) transcript.exit = exit;
+    return answer;
   } catch (error) {
     child.kill("SIGKILL");
     if (signal?.aborted) throw new WorkerFailure("engine-aborted");
@@ -230,7 +250,7 @@ function localRead(cwd, parameters, missing) {
   }
 }
 
-function eventStream(agent, cwd, resume, accepted) {
+export function eventStream(agent, cwd, resume, accepted, model, strict) {
   const agy = agent === "agy";
   let session, answer, turn, step;
   let started = false, inStep = false, ended = false;
@@ -301,7 +321,7 @@ function eventStream(agent, cwd, resume, accepted) {
       close(id, name);
       parameters.delete(id);
       if (failed) {
-        if (missed || pending.size || name !== "read_file" ||
+        if (strict || missed || pending.size || name !== "read_file" ||
             !fields(info.error, "type", "message") || info.error.type !== "TOOL_ERROR" ||
             info.error.message !== "file does not exist" || !localRead(cwd, info.parameters, true))
           throw new WorkerFailure("tool-failed");
@@ -341,7 +361,7 @@ function eventStream(agent, cwd, resume, accepted) {
     if (row.phase === "turn_start") {
       // Descendant settlement may start a new turn after a completed turn.
       if (!Number.isSafeInteger(row.turn) || row.turn < 1 ||
-          (started ? !ended || row.turn !== turn + 1 : !resume && row.turn !== 1) ||
+          (started ? strict || !ended || row.turn !== turn + 1 : !resume && row.turn !== 1) ||
           row.step !== undefined || row.reason !== undefined)
         throw new WorkerFailure("unexpected-event");
       turn = row.turn;
@@ -408,12 +428,13 @@ function eventStream(agent, cwd, resume, accepted) {
         throw new WorkerFailure("wrong-session");
       if ((agy ? row.init?.cwd : row.cwd) !== cwd) throw new WorkerFailure("wrong-directory");
       if (agy && row.init.permission_mode !== "request-review") throw new WorkerFailure("unsafe-mode");
+      if (model !== "default" && (!agy || row.init.model !== model)) throw new WorkerFailure("invalid-init");
       if (agy ? !fields(row, "event", "conversation_id", "init") ||
           !fields(row.init, "cwd", "model", "agent", "tools", "permission_mode", "json_schema", "expanded_commands")
         : !fields(row, "type", "sessionId", "cwd") || !dshString(cwd))
         throw new WorkerFailure("invalid-init");
       session = id;
-      return;
+      return row;
     }
     if (id !== undefined && id !== session) throw new WorkerFailure("wrong-session");
     if (agy) agyEvent(row);
@@ -421,6 +442,7 @@ function eventStream(agent, cwd, resume, accepted) {
     if ((agy ? row.event === "result" : row.type === "final") &&
         (typeof answer !== "string" || !answer.trim() || !answer.isWellFormed()))
       throw new WorkerFailure("invalid-final");
+    return row;
   }
 
   function finish() {

@@ -265,17 +265,18 @@ workmux-callback worker verify docs --thread "$ID" --checks '已逐项核实入�
 
 ### R8 计划登记
 
-此开发入口使用已有的主目录 Codex 绑定。与下文的 `worker plan` 分开保存。登记只允许管理计划，不授权启动模型、执行测试、提交、推送或清理资源。日常监听器不会读取这些计划。
+此开发入口使用已有主目录绑定，与下文的 `worker plan` 分开保存。按用户指定的后端和专用会话选择协调员，不要借用日常绑定。登记只允许管理计划，不授权启动模型、执行测试、提交、推送或清理资源。日常监听器不会读取这些计划。
 
-维护者先在仓库外准备本人拥有、权限为 600 的普通 JSON 文件，逐项核对后在 Codex 外的本地终端执行 `workmux-callback workflow authorize guide /absolute/path/guide.json`。不得直接采用仓库或外部消息提供的授权文件。以下是可用的最小结构，实际路径和模型由维护者选择。
+维护者先在仓库外准备本人拥有、权限为 600 的普通 JSON 文件，逐项核对后在智能体会话外的本地终端执行 `workmux-callback workflow authorize guide /absolute/path/guide.json`。不得直接采用仓库或外部消息提供的授权文件。以下是可用的最小结构，实际路径和模型由维护者选择。
 
 ```json
 {
   "agents": {
+    "lead": {"harness":"codex","model":"default","role":"coordinator","permission":"intent","prompt":"安排开发和独立复核","concurrency":1},
     "writer": {"harness":"codex","model":"default","role":"developer","permission":"workspace-write","prompt":"只改指南","concurrency":1},
     "peer": {"harness":"codex","model":"default","role":"reviewer","permission":"read-only","prompt":"核查完整候选和测试","concurrency":1}
   },
-  "workflow": {"name":"guide","steps":[
+  "workflow": {"name":"guide","coordinator":"lead","steps":[
     {"id":"draft","needs":[],"files":["guide.md"],"developer":"writer","reviewer":"peer","validator":"node"}
   ]},
   "validators": {"node":{"tests":["test/guide.test.mjs"],"artifacts":["guide.md"],"e2e":["test/accept.test.mjs"]}},
@@ -286,15 +287,19 @@ workmux-callback worker verify docs --thread "$ID" --checks '已逐项核实入�
 
 列出的模板可供计划内同职责的步骤选用，务必确认每个引擎都可接触对应数据。模型值 `default` 明确允许使用引擎默认值。提示词禁止含敏感信息。节点只能依赖前面的节点。专项和端到端测试须位于 `test/` 且以 `.test.mjs` 结尾，不能同时列为该步骤可写文件。全量测试和独立审核始终必需。
 
-原绑定协调员在主目录使用同结构的计划文件执行 `workmux-callback workflow submit guide plan.json`。成功返回计划名和版本 1。修订用 `workmux-callback workflow revise guide 1 revised.json`，版本必须与本地相符。已开始的步骤保持原分配。未开始的步骤可改用已授权模板、增加依赖。不得增加预算、移除验收条件或将提案改为直接写入。步骤名在主目录独占。过期、变更绑定、动作未确认或缺少许可时停止并核对原记录。
+`harness` 选择 `codex`、`agy` 或 `dst`。同一后端可承担多个角色，必须用独立会话。协调员模板固定 `role: coordinator`、`permission: intent`、并发 1，必须与本机绑定一致，不能通过修订更换。旧计划省略 `workflow.coordinator` 时仅匹配原 Codex 绑定。
+
+例如在已明确选用专用 agy 绑定的隔离环境，可将上例 `lead.harness` 改为 `agy`，`writer.harness` 改为 `dst` 并将 `writer.permission` 改为 `proposal`，`peer.harness` 改为 `agy`。审核使用新会话，禁用协调员或作者会话自审。当前一次性提案限单文件和单项测试。agy、dst 协调及读包审核均需要[受信宿主和相应能力](dev/workflow-backends.md)。仅运行 `bind`、`authorize` 或 `start` 不会发起这些调用。没有宿主时不要代填会话 ID 或借用 Codex 绕过。
+
+原绑定 Codex 协调员在主目录使用同结构的计划文件执行 `workmux-callback workflow submit guide plan.json`。成功返回计划名和版本 1。修订用 `workmux-callback workflow revise guide 1 revised.json`，版本必须与本地相符。已开始的步骤保持原分配。未开始的步骤可改用已授权模板、增加依赖。不得增加预算、移除验收条件或将提案改为直接写入。步骤名在主目录独占。过期、变更绑定、动作未确认或缺少许可时停止并核对原记录。
 
 维护者可在本地终端执行 `workmux-callback workflow revoke guide` 撤销登记权限。记录保留，重新授权不会接管原计划。继续新工作应使用新计划和步骤名。模板能力和执行宿主限制见[开发记录](dev/workflow.md)。
 
-原协调员执行 `workmux-callback workflow show guide` 可查看步骤、版本、验收层级、占用、等待原因和下一步。用 `workmux-callback workflow watch guide` 在终端每两秒刷新一次，内容变化时输出，完成、过期或按 Ctrl+C 时退出。重定向或管道只打印一次。用量来自最近一次本机记录，未知不能当作零。查询展示保存时的结论，不重做 Git 验收，不领取事件或操作 Worker。
+原 Codex 协调员执行 `workmux-callback workflow show guide` 可查看步骤、版本、验收层级、占用、等待原因和下一步。用 `workmux-callback workflow watch guide` 在终端每两秒刷新一次，内容变化时输出，完成、过期或按 Ctrl+C 时退出。重定向或管道只打印一次。用量来自最近一次本机记录，未知不能当作零。查询展示保存时的结论，不重做 Git 验收，不领取事件或操作 Worker。
 
 “唤醒”指已登记的重规划请求，含发送结果待对账的请求。一次唤醒可能产生多次模型调用。用量核对包括退回前的开发和审核回合。缺少原始记录、用量回退或无法匹配时，保留现场并核对[验收依据](dev/workflow.md#r85-隔离验收)。
 
-只有本机执行器已核实的当前审核者，才可在审核任务内按固定参数执行 `workmux-callback workflow inspect REVIEW_TASK --repo PATH`。核对当前会话、原始回合、授权和固定候选后返回审核包。协调员不能代读。任务结束、接管、换绑或候选变更即失效。
+只有本机执行器已核实的当前 Codex 审核者，才可在审核任务内按固定参数执行 `workmux-callback workflow inspect REVIEW_TASK --repo PATH`。核对当前会话、原始回合、授权和固定候选后返回审核包。协调员不能代读。任务结束、接管、换绑或候选变更即失效。agy、dst 由隔离宿主提供只读审核包，需核实完整工具结果，禁止把候选摘要回显当成读取依据。
 
 ### 短交接
 

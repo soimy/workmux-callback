@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import { basename, dirname, join } from "node:path";
 import { validateEdits } from "./development.mjs";
 import { digest } from "./local-policy.mjs";
-import { parseEvent } from "./headless.mjs";
+import { agyModel as model, parseEvent } from "./headless.mjs";
 import { sensitive } from "./prompt.mjs";
 import { block, run, scopedAgents, state, uuid } from "./runtime.mjs";
 import { WorkerFailure } from "./worker-failure.mjs";
@@ -15,7 +15,6 @@ import { bindingID, local, receiptCurrent, worker } from "./worker-state.mjs";
 import { rexSession, workerWindow } from "./worker-label.mjs";
 import { checkWorkspace, checkWorkspaceLocation } from "./workspace.mjs";
 
-const model = "gemini-4-neon-high";
 const permissionTimeout = 5 * 60 * 1000;
 const deny = ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"];
 const root = join(homedir(), ".gemini/antigravity-cli");

@@ -278,6 +278,10 @@ export function parseReport(message, checked) {
   return validateReport(message, checked, []);
 }
 
+export function reviewReport(message, pin) {
+  return validateReport(message, true, [], true, pin);
+}
+
 export function nativeReceipt(t, progress, verified) {
   const wait = t.agent === "agy" && progress.permissionWait;
   if (!t.interactive || !t.window || workerWindow(t, rexSession(t.session)) !== t.window)

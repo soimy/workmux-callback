@@ -22,7 +22,7 @@ description: Connect a main Codex conversation to Workmux agents in Rex on macOS
 - 明确要求一次性执行才用 `--headless`，不传模型或推理等级。`--read-only` 在可信主目录分析。仅绑定的 Codex 获准开发时可改用 `--edit FILE --test-file test/NAME.test.mjs`，两者必须已跟踪且内容可信。模型只读和搜索，执行器在独立工作树精确替换一处并运行沙箱测试。须复查差异、测试和获准提交，不执行模型返回的命令。
 - 一次性 dst 直接使用 DSH headless，只允许已配对且明确成功的只读工具结果截断观测正文。一次性 agy 仅允许经本机证实文件缺失、同轮改读成功的一次纠错。工具或状态不明时停止，按原 ID 排查。
 - 监听命令的 `--include agy,dst` 仅扩展普通窗格的状态监听，可单选。经用户允许后使用，不读取这两个引擎的窗格题面或代选。派发 Worker 无需此参数。
-- 经用户明确指定，`bind`、`rebind` 支持 `--agent agy --thread UUID` 或 `--agent dst --thread session-UUID`，仅限专用、空闲、目录匹配的建议会话。此时由维护者在本地交互终端用 `--thread` 管理只读 Worker。不要模拟终端、代选、投递 GitHub 或唤醒当前前台对话。GitHub 协作仍须使用绑定的 Codex。
+- 经用户明确指定，`bind`、`rebind` 支持 `--agent agy --thread UUID` 或 `--agent dst --thread session-UUID`，旧监听器仅用于专用、空闲、目录匹配的建议会话。此时由维护者在本地交互终端用 `--thread` 管理只读 Worker。不要模拟终端、代选、投递 GitHub 或唤醒当前前台对话。GitHub 协作仍须使用绑定的 Codex。
 
 ## 协调员与 Worker
 
@@ -42,10 +42,13 @@ description: Connect a main Codex conversation to Workmux agents in Rex on macOS
 
 ## R8 计划登记
 
-- 仅在用户明确选用 R8、维护者已经在仓库外单独授权时，原绑定协调员可在主目录用可信 CLI 执行 `workflow submit NAME FILE` 或 `workflow revise NAME VERSION FILE`。核对版本、职责、数据范围、模型和剩余预算。缺少许可、能力不符、状态不明时停止，不切换引擎。
+- 用 `workflow.coordinator` 引用本机已授权的协调员模板，职责 `coordinator`、权限 `intent`、并发 1。模板的 `harness` 可为 codex、agy 或 dst。开发、独立审核与协调分别使用不同会话。旧计划省略协调员时只沿用原 Codex 绑定。
+- agy、dst 由受信隔离宿主在额外授权后续接原会话，只交计划意图，禁止调用工具。审核需另启只读会话并核实固定候选全文与原始工具结果。没有对应适配器、用量或权限就暂停，不借用其他会话、不伪造环境变量。
+
+- 仅在用户明确选用 R8、维护者已经在仓库外单独授权时，原绑定 Codex 协调员可在主目录用可信 CLI 执行 `workflow submit NAME FILE` 或 `workflow revise NAME VERSION FILE`。核对版本、职责、数据范围、模型和剩余预算。缺少许可、能力不符、状态不明时停止，不切换引擎。
 - 不得替维护者执行 `workflow authorize` 或 `workflow revoke`，不得改私有库、回执、业务文件或操作 Git。计划登记不授权执行或切换日常监听器，也不能用旧版派发补做。
 
-- 原协调员只用 `workflow show NAME` 查最小快照，需要跟踪时才用 `workflow watch NAME`。分别报告登记的重规划唤醒和实际模型调用。用量未知时不得报零。不要用查询代替重新验收。只有正在运行的独立审核者可用任务预置的 `workflow inspect REVIEW_TASK --repo PATH` 核对固定候选，协调员不得代读。
+- 原 Codex 协调员只用 `workflow show NAME` 查最小快照，需要跟踪时才用 `workflow watch NAME`。分别报告登记的重规划唤醒和实际模型调用。用量未知时不得报零。不要用查询代替重新验收。只有正在运行的独立 Codex 审核者可用任务预置的 `workflow inspect REVIEW_TASK --repo PATH` 核对固定候选，协调员不得代读。
 
 ## 短交接
 

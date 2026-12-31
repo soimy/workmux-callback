@@ -10,6 +10,8 @@ import { evidence, hash, retirementReceipt, runnerRecord } from "./worker-receip
 import { snapshot } from "./development.mjs";
 import { checkInbox } from "./tickets.mjs";
 import { cleanCallbacks, usageCovered } from "./workflow-usage.mjs";
+import { packetReceipt } from "./workflow-review.mjs";
+import { receiptFormat } from "./workflow-config.mjs";
 
 function requireProof(ok) {
   if (!ok) throw new Error("Workflow proof not confirmed.");
@@ -18,14 +20,20 @@ function requireProof(ok) {
 const candidateView = (job, commit) =>
   job.state === "removed" ? removedSnapshot(job, commit) : candidateSnapshot(job, commit);
 
-function turn({ task, progress, proof }, job, commit) {
+function turn({ task, progress, proof, transcript }, job, commit, packet, template) {
   requireProof(task.binding === job.binding && task.plan === job.plan && task.policy === job.policy &&
     task.workflow === 1 && Number.isSafeInteger(task.generation) && task.generation > 0 &&
+    progress.accepted.id.toLowerCase() !== task.thread.split(":").at(-1).toLowerCase() &&
     task.chain?.includes(task.id) && progress.report?.checked === true && proof);
   if (task.agent === "codex") requireProof(retirementReceipt(task, progress) === proof);
-  else {
+  else if (packet) {
+    requireProof(["agy", "dst"].includes(task.agent) && !task.interactive && !task.edit && !task.edits);
+    const raw = packetReceipt(task, template, packet, transcript);
+    return requireProof(raw.proof === proof && isDeepStrictEqual(raw.progress, progress));
+  } else {
     requireProof(["agy", "dst"].includes(task.agent) && !task.interactive && task.model === "default" &&
-      task.edit && task.testFile && task.sandbox === "workspace-write" && progress.proof === proof);
+      task.edit && task.testFile && task.sandbox === "workspace-write" && progress.proof === proof &&
+      progress.accepted.turn === undefined);
     checkInbox();
     const runner = runnerRecord(task, progress.accepted);
     requireProof(runner && digest(runner) === proof && runner.check?.exit === 0 &&
@@ -35,11 +43,12 @@ function turn({ task, progress, proof }, job, commit) {
 }
 
 export function checkTemplate(ctx, step, role, task) {
+  if (ctx.owner) requireProof(ctx.owner === task.thread);
   if (!ctx.agents || !step[role]) return requireProof(task.agent === "codex");
   const agent = ctx.agents[step[role]];
   requireProof(agent.role === role && task.agent === agent.harness && task.model === agent.model &&
     task.templateHash === digest(agent));
-  if (agent.permission === "proposal") requireProof(isDeepStrictEqual(step.files, [task.edit]) &&
+  if (receiptFormat(agent) === "proposal") requireProof(isDeepStrictEqual(step.files, [task.edit]) &&
     isDeepStrictEqual(step.tests, [task.testFile]));
 }
 
@@ -54,16 +63,16 @@ export function reviewPacket(job, author, commit) {
   return { pin, files: view.files, tests: author.progress.report.tests };
 }
 
-function audit(job, author, review, commit) {
+function audit(job, author, review, commit, template) {
   const a = author.task;
   const r = review.task;
   const packet = reviewPacket(job, author, commit);
   requireProof(r.sandbox === "read-only" && r.thread === a.thread &&
     r.workspace.path === job.repo && r.workspace.sha === job.base &&
     ["id", "worker", "attempt", "pane", "window"].every(k => a[k] && r[k] && a[k] !== r[k]) &&
-    review.progress.accepted.id !== author.progress.accepted.id &&
+    review.progress.accepted.id.toLowerCase() !== author.progress.accepted.id.toLowerCase() &&
     isDeepStrictEqual(r.pin, packet.pin) && r.inspection === digest(packet));
-  turn(review, job);
+  turn(review, job, undefined, packet, template);
   return review.progress.report.verdict;
 }
 
@@ -144,7 +153,7 @@ export function validateGoal(ctx, step, seen) {
     checkTemplate(ctx, step, "developer", author.task);
     turn(author, job, commit);
     if (review) checkTemplate(ctx, step, "reviewer", review.task);
-    if (review) audit(job, author, review, commit);
+    if (review) audit(job, author, review, commit, ctx.agents?.[step.reviewer]);
     view?.unchanged();
   }
   function result(outcome, action) {
@@ -173,7 +182,7 @@ export function validateGoal(ctx, step, seen) {
     level = 2;
     if (!review) return result("pass", "review");
     checkTemplate(ctx, step, "reviewer", review.task);
-    const verdict = audit(job, author, review, commit);
+    const verdict = audit(job, author, review, commit, ctx.agents?.[step.reviewer]);
     if (verdict === "changes") return result("fail", "repair");
     requireProof(verdict === "pass");
     if (!full) return result("pass", "full");

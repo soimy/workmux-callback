@@ -79,7 +79,9 @@ workmux-callback worker pending guide
 
 ### R8 计划登记（开发版）
 
-完成[本机计划授权](docs/setup.md#r8-计划登记)后，原绑定协调员可用 `workflow submit NAME FILE` 提交计划，用 `workflow revise NAME VERSION FILE` 修订未开工步骤。配置不得扩大权限或预算。该入口不会派发、操作 Git 或切换现有监听器。
+[本机计划授权](docs/setup.md#r8-计划登记)支持用 `workflow.coordinator` 指定协调员模板。Codex、agy、dst 都可配置为协调员、开发者或独立审核者。同一后端须使用不同会话。按本机许可、模型和可核验证据准入，不自动更换后端。
+
+绑定的 Codex 可用 `workflow submit NAME FILE` 提交计划，用 `workflow revise NAME VERSION FILE` 修订未开工步骤。agy、dst 由[隔离宿主](docs/dev/workflow-backends.md)续接原会话，受控提交和修订仍走同一授权检查。普通 CLI 和监听器不会自动启动宿主、调用模型或操作 Git。
 
 用 `workflow show NAME` 查看只读快照，用 `workflow watch NAME` 跟踪步骤、资源和用量。两者均不领取或推进任务。唤醒次数只统计登记的重规划请求，模型调用量须另核对原始用量。
 
@@ -126,7 +128,7 @@ workmux-callback worker dispatch fix-value --session "$SID" --agent dst --headle
   --edit src/value.mjs --test-file test/value.test.mjs --brief '修正边界值'
 ```
 
-`--include agy,dst` 仅用于监听已有普通窗格，派发 Worker 无需此选项。绑定空闲的 agy 或 DSH 会话只能接收建议，GitHub 协作仍由已绑定的 Codex 处理。详见[多引擎接入与限制](docs/setup.md#多引擎接入与限制)。
+`--include agy,dst` 仅用于监听已有普通窗格，派发 Worker 无需此选项。旧监听器绑定的空闲 agy 或 DSH 会话只能接收建议，GitHub 协作仍由已绑定的 Codex 处理。详见[多引擎接入与限制](docs/setup.md#多引擎接入与限制)。
 
 ## 使用边界
 

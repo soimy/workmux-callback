@@ -152,8 +152,11 @@ export function reconcileJob(db, ctx, expected) {
       db.prepare("INSERT INTO rounds VALUES(?,?,?,?,?,?,?,?)").run(job.repo, job.id, job.attempt,
         job.generation, job.worker, candidate, view?.hash ?? null, seen.proof);
       const { viewer, turn, pid } = job.handle;
-      if (viewer && (turn || pid)) db.prepare("INSERT INTO flow_checks VALUES(?,'turn',?)")
-        .run(job.attempt, JSON.stringify(digest([viewer, turn ?? pid])));
+      if (viewer && (turn || pid)) {
+        const record = db.prepare("INSERT INTO flow_checks VALUES(?,?,?)");
+        record.run(job.attempt, "turn", JSON.stringify(digest([viewer, turn ?? pid])));
+        record.run(job.attempt, "viewer", JSON.stringify(digest(viewer.toLowerCase())));
+      }
     }
     const closed = seen.gone === true && (!job.tree || seen.released === true);
     const state = closed ? "closed" : job.state === "closing" ? "closing" : "idle";
