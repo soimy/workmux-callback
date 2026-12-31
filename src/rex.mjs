@@ -85,7 +85,7 @@ const composerColors = new RegExp(String.raw`^\x1b\[0m(\x1b\[38;2;${rgb}\x1b\[48
 
 function idleRgbComposer(rows, prompt) {
   // Only the observed width and footer combinations are known to be idle.
-  const widths = { 5: [141], 6: [49, 80] }[rows.length - prompt];
+  const widths = { 5: [80, 124, 141], 6: [49, 80] }[rows.length - prompt];
   const colors = composerColors.exec(rows[prompt - 1])?.[1];
   if (!widths || !colors) return false;
   const base = `\x1b[0m${colors}`;

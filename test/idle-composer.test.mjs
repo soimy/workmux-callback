@@ -63,9 +63,30 @@ function rgb(width, colors = fg + bg) {
   return [edge, prompt, edge];
 }
 
-for (const [width, fromBottom] of [[141, 5], [80, 6], [49, 6]]) {
-  test("accepts the empty RGB composer at " + width + " columns", () => {
-    assert.equal(idle(rgb(width), fromBottom), true);
+for (const [width, fromBottom] of [[80, 5], [124, 5], [141, 5], [49, 6], [80, 6]]) {
+  test(`accepts the empty RGB composer at ${width} columns, row ${fromBottom} from the bottom`, () => {
+    const panel = rgb(width);
+    assert.equal(idle(panel, fromBottom), true);
+    assert.equal(idle(panel, fromBottom, { status: "done", record: { state: "idle" } }), true);
+  });
+}
+
+for (const width of [80, 124]) {
+  test(`rejects near matches for the ${width}-column RGB composer on the fifth row from the bottom`, () => {
+    const panel = rgb(width);
+    const finished = { status: "done", record: { state: "idle" } };
+    for (const other of [width - 1, width + 1]) {
+      assert.equal(idle(rgb(other), 5, finished), false);
+      assert.equal(idle(panel.with(1, rgb(other)[1]), 5, finished), false);
+    }
+    const prompt = panel[1];
+    const typed = prompt.replace(placeholder, "x".repeat(placeholder.length));
+    assert.equal(idle(panel.with(1, typed), 5, finished), false);
+    assert.equal(idle(panel.with(1, prompt.replace(dim, "")), 5, finished), false);
+    assert.equal(idle(panel, 5, {
+      status: "done",
+      record: { state: "idle", updated_at: new Date(verifiedAt + 1).toISOString() },
+    }), false);
   });
 }
 
@@ -127,10 +148,10 @@ test("rejects misaligned padding, unobserved layouts and a later prompt", () => 
     assert.equal(idle(rgb(width), 6), false);
     for (const i of [0, 1, 2]) assert.equal(idle(panel.with(i, rgb(width)[i]), 6), false);
   }
-  for (const position of [3, 4, 5, 7]) assert.equal(idle(panel, position), false);
+  for (const position of [3, 4, 7]) assert.equal(idle(panel, position), false);
+  for (const position of [4, 6]) assert.equal(idle(rgb(124), position), false);
   assert.equal(idle(rgb(141), 6), false);
   assert.equal(idle(rgb(49), 5), false);
-  assert.equal(idle(rgb(49), 6, { status: "done", record: { state: "idle" } }), true);
   assert.equal(idle(rgb(49).with(1, rgb(49)[1].replace(placeholder, "typed")), 6), false);
   assert.equal(idle([...panel, "› typed"], 6), false);
 });
