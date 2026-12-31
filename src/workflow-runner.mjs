@@ -5,9 +5,9 @@ import { requireCoordinator } from "./tickets.mjs";
 import { bindingID, read, workerDecision } from "./worker-state.mjs";
 import { activeReceipt } from "./worker-receipt.mjs";
 import { planBlocked } from "./worker-cleanup.mjs";
-import { candidateSnapshot } from "./worker-candidate.mjs";
-import { dependenciesCurrent, processEvent, reconcileEffect, workflowState } from "./workflow-events.mjs";
-import { acceptJob, enqueue, reconcileJob, resource, returnJob, startJob } from "./workflow-resources.mjs";
+import { dependenciesCurrent, processEvent, reconcileEffect, repoOf, workflowState } from "./workflow-events.mjs";
+import { acceptJob, enqueue, reconcileJob, repoOperations, resource, returnJob, startJob,
+  workflowSnapshot } from "./workflow-resources.mjs";
 import { checkTemplate, reviewPacket, runCheck, validateGoal } from "./workflow-validation.mjs";
 import { coordinatorSession, resolveTeam, selectAgent } from "./workflow-config.mjs";
 import { cleanCallbacks, usageCovered } from "./workflow-usage.mjs";
@@ -18,19 +18,29 @@ function verified(ok) {
 
 const auditId = job => "audit-" + digest([job.id, job.attempt]).slice(0, 18);
 
+function localGrant(plan, owner, policy, binding) {
+  const grant = loadPolicy(".workflow-" + plan);
+  if (grant?.thread === requireCoordinator(owner) && grant.id === policy &&
+    grant.binding === binding && bindingID() === binding && grant.grants.includes("show")) return grant.config;
+}
+
+function available(task) {
+  return !workerDecision(task) && !planBlocked(task);
+}
+
+const inRepo = repoOperations(import.meta, requireCoordinator, localGrant, read, available);
+
 function executionContext(host, spec) {
   const ctx = { ...host, agents: spec.agents, version: spec.version };
   if (!spec.coordinator) return ctx;
-  const owner = requireCoordinator();
+  const owner = inRepo(repoOf(ctx), requireCoordinator);
   coordinatorSession(spec, owner);
   verified(!host.owner || host.owner === owner);
   ctx.owner = owner;
   ctx.check = (target, action) => {
     if (host.check(target, action) !== true) return false;
-    const grant = loadPolicy(".workflow-" + host.plan);
-    return grant?.thread === requireCoordinator(owner) && grant.id === host.policy &&
-      grant.binding === host.binding && bindingID() === host.binding && grant.grants.includes("show") &&
-      grant.config.workflow.coordinator === spec.coordinator && same(grant.config.agents, spec.agents);
+    const config = inRepo(repoOf(ctx), localGrant, host.plan, owner, host.policy, host.binding);
+    return config?.workflow.coordinator === spec.coordinator && same(config.agents, spec.agents);
   };
   return ctx;
 }
@@ -55,7 +65,7 @@ function original(db, ctx, job) {
   const { handle } = job;
   verified(accepted.id && handle.viewer === accepted.id &&
     !excludedViewers(db, job).includes(digest(accepted.id.toLowerCase())) &&
-    (raw.task.agent === "codex" ? uuid.test(accepted.turn) && handle.turn === accepted.turn :
+    (raw.task.receipt !== "adapter-v1" && raw.task.agent === "codex" ? uuid.test(accepted.turn) && handle.turn === accepted.turn :
       accepted.turn === undefined && handle.turn === undefined &&
       Number.isSafeInteger(accepted.pid) && handle.pid === accepted.pid) &&
     (job.role !== "reviewer" || (handle.inspection && handle.inspection === raw.task.inspection &&
@@ -93,7 +103,7 @@ export function requiredUsage(db, ctx, pending) {
 
 function inspect(db, ctx, step, job, pendingWake) {
   const data = readChecks(db, job);
-  const peer = resource(db, auditId(job));
+  const peer = resource(db, auditId(job), repoOf(ctx));
   verified(peer || (!data.full && !data.commit && !data.remote && job.state !== "accepted"));
   const author = original(db, ctx, job);
   const review = peer?.state === "closed" && original(db, ctx, peer);
@@ -113,25 +123,22 @@ function packet(db, ctx, job, step) {
 }
 
 // A review may only see the packet pinned by its authorized launch in the private ledger.
-export function inspectWorkflow(db, id) {
-  const peer = resource(db, id);
+export function inspectWorkflow(db, id, repo = repoOf()) {
+  const peer = resource(db, id, repo);
   const caller = process.env.CODEX_THREAD_ID;
   verified(peer?.role === "reviewer" && peer.state === "running" && peer.source &&
     uuid.test(caller) && peer.handle.viewer === caller && uuid.test(peer.handle.turn));
-  const job = resource(db, peer.source);
+  const job = resource(db, peer.source, repo);
   // Separate records keep the legacy listener and Worker commands out of R8 rounds.
-  const round = slot => read(slot.attempt + ".workflow-round");
+  const round = slot => inRepo(repo, read, slot.attempt + ".workflow-round");
   const { task: t, progress: p } = round(peer);
   const { task: author, progress } = round(job);
-  const ctx = { ...peer, check: () => {
-    const grant = loadPolicy(".workflow-" + peer.plan);
-    return grant?.id === peer.policy && grant.binding === peer.binding && grant.grants.includes("show") &&
-      grant.thread === requireCoordinator(t.thread) && bindingID() === peer.binding;
-  }, round: () => ({ task: author, progress, proof: job.proof }) };
+  const ctx = { ...peer, check: () => !!inRepo(repo, localGrant, peer.plan, t.thread, peer.policy, peer.binding),
+    round: () => ({ task: author, progress, proof: job.proof }) };
   function active() {
     const flow = workflowState(db, ctx);
     const step = flow.spec.steps.find(s => s.id === job.id);
-    verified(flow.spec.agents && step && job.role === "developer" && job.repo === process.cwd() &&
+    verified(flow.spec.agents && step && job.role === "developer" && job.repo === repoOf(ctx) &&
       peer.repo === job.repo && peer.base === job.base && t.workspace.sha === job.base &&
       author.sandbox === "workspace-write" && same(author.workspace, job.workspace) &&
       ["id", "worker", "attempt", "pane", "window"].every(k => author[k] && t[k] && author[k] !== t[k]));
@@ -144,22 +151,22 @@ export function inspectWorkflow(db, id) {
       job.binding === peer.binding && step.reviewer === peer.template && step.developer === job.template &&
       caller.toLowerCase() !== owner.toLowerCase() && caller.toLowerCase() !== progress.accepted.id.toLowerCase() &&
       t.thread === author.thread &&
-      t.workflow === 1 && t.agent === "codex" && t.sandbox === "read-only" && t.workspace.path === process.cwd() &&
+      t.workflow === 1 && t.agent === "codex" && t.sandbox === "read-only" && t.workspace.path === repoOf(ctx) &&
       t.binding === peer.binding && t.policy === peer.policy && t.plan === peer.plan &&
       t.attempt === peer.attempt && t.generation === peer.generation && t.worker === peer.worker &&
       ["id", "promptHash", "window", "pane", "inspection"].every(k => t[k] && peer.handle[k] === t[k]) &&
       p.state === "running" && p.attempt === peer.attempt && p.accepted.id === caller &&
       p.accepted.turn === peer.handle.turn && activeReceipt(t, p.accepted) &&
       [[t, p], [author, progress]].every(([task, record]) => same(round(task), { task, progress: record }) &&
-        !workerDecision(task) && !planBlocked(task)) &&
-      same(resource(db, id), peer) && same(resource(db, job.id), job) &&
+        inRepo(repo, available, task)) &&
+      same(resource(db, id, repo), peer) && same(resource(db, job.id, repo), job) &&
       same(workflowState(db, ctx), flow) && Date.now() < flow.spec.deadline);
   }
   active();
   const spec = workflowState(db, ctx).spec;
   const result = packet(db, { ...ctx, agents: spec.agents }, job, spec.steps.find(s => s.id === job.id));
   verified(same(t.pin, result.pin) && digest(result) === t.inspection);
-  const view = candidateSnapshot(job);
+  const view = workflowSnapshot(job);
   verified(view.hash === job.candidate);
   active();
   view.unchanged();
@@ -171,17 +178,17 @@ export function recoverDelivery(db, ctx, id) {
   ctx = executionContext(ctx, workflowState(db, ctx).spec);
   reconcileEffect(db, ctx, id, intent => {
     const { action, attempt, task } = intent;
-    const job = resource(db, task);
+    const job = resource(db, task, repoOf(ctx));
     const { spec } = workflowState(db, ctx);
     const step = spec.steps.find(s => s.id === task);
     verified(["commit", "push"].includes(action) && job.attempt === attempt &&
       job.generation === intent.generation && job.candidate === intent.candidate &&
       ctx.check(job, "reconcile") === true && ctx.check(job, action) === true);
     const sha = run("git", ["-C", job.workspace.path, "rev-parse", "HEAD"]).trim();
-    const view = candidateSnapshot(job, sha);
+    const view = workflowSnapshot(job, sha);
     verified(view.hash === job.candidate);
     const author = original(db, ctx, job);
-    const review = original(db, ctx, resource(db, auditId(job)));
+    const review = original(db, ctx, resource(db, auditId(job), repoOf(ctx)));
     const data = readChecks(db, job);
     const check = validateGoal(ctx, step, { ...data, job, author, review, commit: sha, remote: null });
     verified(check.action === "push");
@@ -203,7 +210,7 @@ export function driveWorkflow(db, ctx, event) {
   const team = step => spec.agents && resolveTeam(spec, step, ctx.capabilities());
   let poll;
   function evaluate(step, task) {
-    const job = resource(db, step.id);
+    const job = resource(db, step.id, repoOf(ctx));
     const blocked = { level: 0, outcome: "blocked", action: null, candidate: job?.candidate ?? null,
       generation: job?.generation ?? 1, attempt: job?.attempt ?? task.revision, proof: digest(["missing", step.id]) };
     if (!job) {
@@ -212,7 +219,7 @@ export function driveWorkflow(db, ctx, event) {
       return { ...blocked, outcome: "pass", action: "develop", proof: digest([step.id, task.revision]) };
     }
     verified(job.plan === ctx.plan && job.binding === ctx.binding && job.policy === ctx.policy);
-    const peer = resource(db, auditId(job));
+    const peer = resource(db, auditId(job), repoOf(ctx));
     const pending = [job, peer].find(j => j && !["closed", "accepted", "removed"].includes(j.state));
     if (pending) {
       poll = { step, pending, job };
@@ -234,7 +241,7 @@ export function driveWorkflow(db, ctx, event) {
   }
   function execute(intent) {
     const step = spec.steps.find(s => s.id === intent.task);
-    const job = resource(db, step.id);
+    const job = resource(db, step.id, repoOf(ctx));
     const { action } = intent;
     let sha;
     function authorize() {
@@ -271,7 +278,7 @@ export function driveWorkflow(db, ctx, event) {
       function beforeGit(commit) {
         const result = inspect(db, ctx, step, job);
         verified(result.action === action && result.proof === intent.proof);
-        const view = candidateSnapshot(job, commit);
+        const view = workflowSnapshot(job, commit);
         verified(view.hash === job.candidate);
         result.guard();
         authorize();
@@ -284,7 +291,7 @@ export function driveWorkflow(db, ctx, event) {
       else if (action === "commit") {
         beforeGit();
         sha = ctx.commit(job);
-        verified(sha && candidateSnapshot(job, sha).hash === job.candidate);
+        verified(sha && workflowSnapshot(job, sha).hash === job.candidate);
         record("commit", sha);
       } else if (action === "push") {
         const { commit } = readChecks(db, job);
@@ -305,7 +312,7 @@ export function driveWorkflow(db, ctx, event) {
     return { id: intent.id, confirmed: true, sha };
   }
   function checkDelivery(step, pendingWake) {
-    const job = resource(db, step.id);
+    const job = resource(db, step.id, repoOf(ctx));
     const result = inspect(db, ctx, step, job, pendingWake);
     return ["accepted", "removed"].includes(job.state) && result.outcome === "pass" && result.level === 3 && !result.action;
   }

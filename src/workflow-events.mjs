@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isAbsolute } from "node:path";
 import { isDeepStrictEqual as same } from "node:util";
 import { atomic } from "./private-db.mjs";
 import { digest } from "./local-policy.mjs";
@@ -16,14 +17,21 @@ function requireFlow(valid) {
   if (!valid) throw new Error("Workflow scope or evidence not confirmed.");
 }
 
+export function repoOf(ctx) {
+  const repo = ctx?.repo;
+  if (repo === undefined) return process.cwd();
+  requireFlow(typeof repo === "string" && isAbsolute(repo) && !repo.includes("\0"));
+  return repo;
+}
+
 function check(ctx, flow, action) {
-  requireFlow(flow?.binding && flow.policy && flow.repo === process.cwd() &&
+  requireFlow(flow?.binding && flow.policy && flow.repo === repoOf(ctx) &&
     flow.spec.name === ctx.plan && flow.binding === ctx.binding && flow.policy === ctx.policy &&
     ctx.check(flow, action) === true);
 }
 
 export function workflowState(db, ctx) {
-  const row = db.prepare("SELECT data FROM flows WHERE repo=? AND plan=?").get(process.cwd(), ctx.plan);
+  const row = db.prepare("SELECT data FROM flows WHERE repo=? AND plan=?").get(repoOf(ctx), ctx.plan);
   const flow = row && JSON.parse(row.data);
   check(ctx, flow, "show");
   return flow;
@@ -40,9 +48,9 @@ function finishCoordination(db, ctx, flow) {
   flow.callsFloor = calls;
 }
 
-export function checkNewPlan(db, spec) {
+export function checkNewPlan(db, spec, repo = process.cwd()) {
   const ids = new Set(spec.steps.map(s => s.id));
-  for (const row of db.prepare("SELECT plan,data FROM flows WHERE repo=?").iterate(process.cwd()))
+  for (const row of db.prepare("SELECT plan,data FROM flows WHERE repo=?").iterate(repo))
     requireFlow(row.plan !== spec.name && JSON.parse(row.data).spec.steps.every(step => !ids.has(step.id)));
 }
 
@@ -58,11 +66,11 @@ export function createFlow(db, ctx, spec) {
     Array.isArray(s.validators) && s.validators.length === 4 && s.validators.every(v => typeof v === "string" && v)));
   const tasks = Object.fromEntries(steps.map(s => [s.id, { revision: randomUUID(), sequences: {},
     repairs: 0, supplements: 0, status: s.needs.length ? "waiting" : "ready" }]));
-  const flow = { spec, tasks, wakes: 0, repo: process.cwd(), binding: ctx.binding, policy: ctx.policy, status: "active" };
+  const flow = { spec, tasks, wakes: 0, repo: repoOf(ctx), binding: ctx.binding, policy: ctx.policy, status: "active" };
   flow.scope = digest([flow.repo, name, flow.binding, flow.policy]);
   atomic(db, () => {
     check(ctx, flow, "submit");
-    checkNewPlan(db, spec);
+    checkNewPlan(db, spec, flow.repo);
     finishCoordination(db, ctx, flow);
     db.prepare("INSERT INTO flows VALUES(?,?,?)").run(flow.repo, name, JSON.stringify(flow));
   });

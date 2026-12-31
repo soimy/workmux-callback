@@ -1,27 +1,118 @@
+import { execFile, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { lstatSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { isDeepStrictEqual } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
+import { deserialize, serialize } from "node:v8";
 import { digest } from "./local-policy.mjs";
 import { atomic } from "./private-db.mjs";
 import { local } from "./worker-state.mjs";
 import { run } from "./runtime.mjs";
 import { createWorkspace, worktree } from "./workspace.mjs";
-import { candidateSnapshot, retirementSnapshot } from "./worker-candidate.mjs";
+import { candidateSnapshot, removedSnapshot, retirementSnapshot } from "./worker-candidate.mjs";
+import { repoOf } from "./workflow-events.mjs";
 
 function requireJob(ok) {
   if (!ok) throw new Error("Workflow resource changed or unconfirmed. Preserve and reconcile.");
 }
 
-export function resource(db, id) {
-  const row = db.prepare("SELECT data FROM allocations WHERE repo=? AND id=?").get(process.cwd(), id);
-  if (row) return JSON.parse(row.data);
+// Frozen checkout helpers consult cwd. Only run the listed operations in a child rooted at the target.
+const repoOptions = { timeout: 60000, killSignal: "SIGKILL", maxBuffer: 8 * 1024 * 1024 };
+const execFileAsync = promisify(execFile);
+
+export function repoOperations(meta, ...operations) {
+  if (meta.main) {
+    const operation = operations.find(fn => fn.name === process.argv[2]);
+    requireJob(operation);
+    process.stdout.write(serialize(operation(...deserialize(readFileSync(0)))));
+  }
+  return (repo, operation, ...args) => {
+    if (repo === repoOf()) return operation(...args);
+    const result = spawnSync(process.execPath, [meta.filename, operation.name], {
+      ...repoOptions, cwd: repo, input: serialize(args),
+    });
+    requireJob(!result.error && result.status === 0);
+    return deserialize(result.stdout);
+  };
+}
+
+const snapshots = { candidate: candidateSnapshot, retirement: retirementSnapshot, removed: removedSnapshot };
+
+function snapshotData(job, commit, kind) {
+  const view = snapshots[kind](job, commit);
+  const { path } = job.workspace;
+  let stamp;
+  if (kind !== "removed") {
+    // Preserve the in-process guard against same-byte rewrites and replaced worktree metadata.
+    const dir = run("git", ["-C", path, "rev-parse", "--absolute-git-dir"]).trimEnd();
+    const watched = [dir, ...["HEAD", "gitdir", "commondir", "index"].map(file => join(dir, file)),
+      path, ...readdirSync(path, { recursive: true }).sort().map(file => join(path, file))];
+    stamp = digest([commit, watched.map(file => {
+      const { dev, ino, ctimeNs, mtimeNs, mode, size } = lstatSync(file, { bigint: true });
+      return [file, dev, ino, ctimeNs, mtimeNs, mode, size].join("/");
+    })]);
+  }
+  view.unchanged();
+  return { hash: view.hash, files: view.files, stamp };
+}
+
+export function checkSnapshot(job, kind, capture = workflowSnapshot) {
+  const commit = kind === "end-to-end" ? run("git", ["-C", job.workspace.path, "rev-parse", "HEAD"]).trim() : undefined;
+  const view = capture(job, commit, "candidate");
+  requireJob(view.hash === job.candidate);
+  return view;
+}
+
+function checkStamp(job, kind) {
+  return checkSnapshot(job, kind, snapshotData).stamp;
+}
+
+const inRepo = repoOperations(import.meta, snapshotData, checkStamp, createWorkspace, worktree);
+
+// Even a local candidate capture runs synchronous Git plumbing. Keep it off the async host's event loop.
+export async function checkSnapshotAsync(job, kind) {
+  const repo = repoOf(job);
+  async function capture() {
+    const input = serialize([job, kind]);
+    const result = execFileAsync(process.execPath, [import.meta.filename, checkStamp.name],
+      { ...repoOptions, cwd: repo, encoding: "buffer" });
+    const { child } = result;
+    child.stdin.on("error", () => child.kill("SIGKILL"));
+    child.stdin.end(input);
+    try {
+      return deserialize((await result).stdout);
+    } catch {
+      throw new Error("Cannot verify workflow test candidate.");
+    }
+  }
+  const stamp = await capture();
+  return { async unchanged() { requireJob(await capture() === stamp); } };
+}
+
+export function workflowSnapshot(job, commit, kind = job.state === "removed" ? "removed" : "candidate") {
+  const repo = repoOf(job);
+  if (repo === repoOf()) return snapshots[kind](job, commit);
+  const capture = () => inRepo(repo, snapshotData, job, commit, kind);
+  const { hash, files, stamp } = capture();
+  return { hash, files: Object.freeze(files.map(Object.freeze)), unchanged() {
+    const next = capture();
+    requireJob(job.repo === repo && hash === next.hash && stamp === next.stamp);
+    return true;
+  } };
+}
+
+export function resource(db, id, repo = process.cwd()) {
+  const row = db.prepare("SELECT data FROM allocations WHERE repo=? AND id=?").get(repo, id);
+  if (!row) return;
+  const job = JSON.parse(row.data);
+  requireJob(job.repo === repo && job.id === id);
+  return job;
 }
 
 function save(db, job, changes) {
   const data = JSON.stringify({ ...job, ...changes });
   db.prepare("INSERT INTO allocations VALUES(?,?,?) ON CONFLICT(repo,id) DO UPDATE SET data=excluded.data")
-    .run(process.cwd(), job.id, data);
+    .run(job.repo, job.id, data);
   return JSON.parse(data);
 }
 
@@ -35,7 +126,7 @@ function ownership({ path }) {
 // ctx comes from the trusted local executor. No caller-supplied event can replace its checks.
 function check(ctx, job, action) {
   requireJob(job && job.binding === ctx.binding && job.policy === ctx.policy && job.plan === ctx.plan &&
-    job.base === ctx.base && job.repo === process.cwd());
+    job.base === ctx.base && job.repo === repoOf(ctx));
   if (["reserve", "launch", "repair"].includes(action))
     requireJob(Number.isSafeInteger(ctx.deadline) && ctx.now() < ctx.deadline);
   requireJob(ctx.check(job, action) === true);
@@ -43,7 +134,7 @@ function check(ctx, job, action) {
 }
 
 function current(db, ctx, expected, action, ...states) {
-  const job = resource(db, expected.id);
+  const job = resource(db, expected.id, repoOf(ctx));
   requireJob(isDeepStrictEqual(job, expected) && states.includes(job.state));
   check(ctx, job, action);
   return job;
@@ -55,13 +146,13 @@ export function enqueue(db, ctx, { id, role, template, worker, source }) {
     [id, template, worker].every(v => typeof v === "string" && local.test(v)) &&
     ["developer", "reviewer"].includes(role) && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(base));
   return atomic(db, () => {
-    const job = { id, role, template, worker, binding, policy, plan, base, repo: process.cwd() };
+    const job = { id, role, template, worker, binding, policy, plan, base, repo: repoOf(ctx) };
     if (source !== undefined) {
       requireJob(role === "reviewer" && typeof source === "string" && local.test(source));
       job.source = source;
     }
     check(ctx, job, "reserve");
-    const existing = resource(db, id);
+    const existing = resource(db, id, job.repo);
     if (existing) {
       requireJob(Object.entries(job).every(([key, value]) => existing[key] === value));
       return existing;
@@ -87,7 +178,7 @@ function capacity(db, ctx, job) {
 }
 
 function snapshot(job) {
-  const view = retirementSnapshot(job);
+  const view = workflowSnapshot(job, undefined, "retirement");
   requireJob(view.hash === job.snapshot);
   return view;
 }
@@ -100,7 +191,7 @@ function released(ctx, job) {
 
 export function startJob(db, ctx, id, attempt) {
   const slot = atomic(db, () => {
-    const job = resource(db, id);
+    const job = resource(db, id, repoOf(ctx));
     check(ctx, job, "reserve");
     requireJob(job.attempt === attempt);
     if (job.state !== "queued" || !capacity(db, ctx, job)) return { existing: job };
@@ -114,10 +205,11 @@ export function startJob(db, ctx, id, attempt) {
   if (job.tree && !job.workspace) {
     check(ctx, job, "launch");
     const name = "wm-" + id;
-    const workspace = (ctx.create ?? createWorkspace)(name, { sha: job.base });
+    const target = { sha: job.base };
+    const workspace = ctx.create ? ctx.create(name, target) : inRepo(job.repo, createWorkspace, name, target);
     requireJob(workspace.name === name && workspace.sha === job.base &&
       workspace.path === join(job.repo, ".worktrees", name));
-    const view = retirementSnapshot({ workspace });
+    const view = workflowSnapshot({ repo: job.repo, workspace }, undefined, "retirement");
     requireJob(!view.files.length);
     job = atomic(db, () => {
       current(db, ctx, job, "launch", "starting");
@@ -141,7 +233,7 @@ export function reconcileJob(db, ctx, expected) {
   const job = current(db, ctx, expected, "release", "running", "idle", "closing");
   const seen = ctx.observe(job);
   requireJob(seen?.attempt === job.attempt && seen.ended === true && /^[0-9a-f]{64}$/.test(seen.proof));
-  const view = job.tree ? retirementSnapshot(job) : null;
+  const view = job.tree ? workflowSnapshot(job, undefined, "retirement") : null;
   const candidate = view?.files.length ? digest([job.base, view.files]) : null;
   if (job.state !== "running")
     requireJob(job.proof === seen.proof && job.snapshot === view?.hash && job.candidate === candidate);
@@ -211,7 +303,7 @@ export function acceptJob(db, ctx, expected) {
   const job = current(db, ctx, expected, "accept", "closed");
   const { commit } = verdict(ctx, job, "pass");
   requireJob(commit);
-  const view = candidateSnapshot(job, commit);
+  const view = workflowSnapshot(job, commit);
   requireJob(view.hash === job.candidate);
   released(ctx, job);
   return atomic(db, () => {
@@ -226,7 +318,7 @@ export function retireTree(db, ctx, expected) {
   requireJob(Number.isSafeInteger(ctx.treeDelay) && ctx.treeDelay >= 0 &&
     ctx.now() - job.accepted >= ctx.treeDelay);
   const { path } = job.workspace;
-  const view = candidateSnapshot(job, job.commit);
+  const view = workflowSnapshot(job, job.commit);
   const review = verdict(ctx, job, "pass");
   requireJob(review.dependencies === 0 && review.commit === job.commit && view.hash === job.candidate);
   released(ctx, job);
@@ -238,7 +330,8 @@ export function retireTree(db, ctx, expected) {
   released(ctx, job);
   current(db, ctx, reserved, "retire", "removing");
   view.unchanged();
-  run("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "worktree", "remove", "--", path]);
+  run("git", ["-C", job.repo, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+    "worktree", "remove", "--", path]);
   return recoverJob(db, ctx, reserved);
 }
 
@@ -256,8 +349,8 @@ export function recoverJob(db, ctx, expected) {
   }
   const job = current(db, ctx, expected, "removed", "removing");
   const { name, path } = job.workspace;
-  requireJob(!worktree(name) && !lstatSync(path, { throwIfNoEntry: false }) &&
-    run("git", ["rev-parse", "refs/heads/" + name]).trim() === job.commit);
+  requireJob(!inRepo(job.repo, worktree, name) && !lstatSync(path, { throwIfNoEntry: false }) &&
+    run("git", ["-C", job.repo, "rev-parse", "refs/heads/" + name]).trim() === job.commit);
   return atomic(db, () => {
     current(db, ctx, job, "removed", "removing");
     return save(db, job, { state: "removed", tree: false });

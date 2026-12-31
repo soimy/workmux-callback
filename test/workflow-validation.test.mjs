@@ -1,8 +1,10 @@
 import { test } from "node:test";
 import { randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import childProcess, { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -15,7 +17,9 @@ const { historicalProject, exerciseBoundary, sampleUsage, localTools } = await i
 const { hash, outcome, retirementReceipt } = await import("../src/worker-receipt.mjs");
 const { candidateSnapshot } = await import("../src/worker-candidate.mjs");
 const { digest } = await import("../src/local-policy.mjs");
-const { validateGoal, runCheck, reviewPacket } = await import("../src/workflow-validation.mjs");
+const { validateGoal, runCheck, runCheckAsync, reviewPacket } = await import("../src/workflow-validation.mjs");
+const { getAdapter } = await import("../src/adapters/index.mjs");
+const { buildRolePrompt } = await import("../src/workflow-skill.mjs");
 
 function project(t, managed = false, replay = false) {
   const cwd = process.cwd();
@@ -110,6 +114,292 @@ function project(t, managed = false, replay = false) {
   };
   return { validate, seen, job, check, commit, record, path, git, ctx, step, root, history };
 }
+
+function adapterTeam(ctx, step, harness) {
+  const common = { harness, model: "custom-v3", prompt: "核对本轮任务", concurrency: 1 };
+  ctx.agents = {
+    author: { ...common, role: "developer", permission: "workspace-write" },
+    independent: { ...common, role: "reviewer", permission: "read-only" },
+  };
+  Object.assign(step, { developer: "author", reviewer: "independent", files: ["a", "b"] });
+}
+
+function adapterRound(slot, agent, packet, id = randomUUID(), verdict = "pass") {
+  const { role, permission, harness, model } = agent;
+  const workspace = packet ? { path: slot.repo, sha: slot.base } : slot.workspace;
+  const cwd = workspace.path;
+  const body = JSON.stringify(packet ?? { files: ["a", "b"] });
+  const { promptHash, skillDigest } = buildRolePrompt({ role, templatePrompt: agent.prompt, body });
+  const task = { ...slot, agent: harness, model, workspace, workflow: 1, receipt: "adapter-v1",
+    templateHash: digest(agent), promptHash, skillDigest, chain: [slot.id], thread: "owner",
+    pane: randomUUID(), window: randomUUID(), sandbox: permission };
+  const report = { result: "checked", tests: "unit", passed: true };
+  if (packet) {
+    Object.assign(task, { pin: packet.pin, inspection: digest(packet) });
+    Object.assign(report, { candidate: packet.pin.candidate, verdict });
+  }
+  const answer = JSON.stringify(report);
+  const events = {
+    codex: [
+      { type: "thread.started", thread_id: id }, { type: "turn.started" },
+      { type: "item.completed", item: { type: "command_execution", aggregated_output: body } },
+      { type: "item.completed", item: { type: "agent_message", text: answer } }, { type: "turn.completed" },
+    ],
+    agy: [
+      { event: "init", conversation_id: id, init: { cwd, model } },
+      { event: "step_update", step_update: { step_type: "tool", tool_name: "read_file",
+        state: "DONE", tool_info: { output: body } } },
+      { event: "result", result: { conversation_id: id, response: answer, status: "SUCCESS" } },
+    ],
+    dst: [
+      { type: "session", sessionId: id, cwd },
+      { type: "tool_call", tool: "read", callId: "read" },
+      { type: "tool_result", callId: "read", result: body },
+      { type: "final", sessionId: id, reason: { kind: "completed" }, text: answer },
+    ],
+  };
+  const pid = packet ? 45 : 42;
+  const transcript = { harness, cwd, promptHash, skillDigest, pid, exitCode: 0,
+    lines: events[harness].map(row => JSON.stringify(row)) };
+  const { proof } = getAdapter(harness).verifyReceipt({ role, permission, cwd, model, promptHash, skillDigest, pid }, transcript);
+  const progress = { attempt: task.attempt, state: "pending-review", accepted: { id, pid }, proof,
+    report: { ...report, checked: true } };
+  return { task, progress, proof, transcript };
+}
+
+function adapterUsage(rounds) {
+  return { worker: { calls: rounds.length }, coordinator: { calls: 0 }, incomplete: 0, missingTurns: 0,
+    workerTurns: rounds.map(({ progress: { accepted: a } }) => digest([a.id, a.pid])), validWakes: [],
+    unmatched: { calls: 0 }, callbacks: { late: { calls: 0 }, expired: { calls: 0 }, unknown: { calls: 0 } }, progress: 0 };
+}
+
+for (const harness of ["codex", "agy", "dst"]) test(harness + " adapter-v1 verifies two files and a >16 KiB review through L3", t => {
+  const { ctx, step, job, path, git, seen, validate, check, commit } = project(t, true);
+  adapterTeam(ctx, step, harness);
+  git("worktree", "add", "-qb", job.workspace.name, path);
+  writeFileSync(join(path, "a"), "2\n");
+  writeFileSync(join(path, "b"), "x".repeat(17000) + "\n");
+  git("-C", path, "add", "b");
+  job.candidate = candidateSnapshot(job).hash;
+  const author = seen.author = adapterRound(job, ctx.agents.author);
+  job.proof = author.proof;
+  assert.equal(validate().action, "test");
+  seen.test = check("test");
+  assert.equal(validate().action, "review");
+  const packet = reviewPacket(job, author);
+  assert.deepEqual(packet.files.map(file => file.path), step.files);
+  assert.ok(Buffer.byteLength(JSON.stringify(packet)) > 16384);
+  const peer = { ...job, id: "audit", attempt: randomUUID(), worker: "independent" };
+  const review = (id, verdict) => adapterRound(peer, ctx.agents.independent, packet, id, verdict);
+  seen.review = review(author.progress.accepted.id);
+  assert.equal(validate().outcome, "blocked");
+  seen.review = review(undefined, "changes");
+  assert.equal(validate().action, "repair");
+  const raw = seen.review = review();
+  const gate = validate();
+  assert.equal(gate.action, "full");
+  for (const alter of [
+    r => r.transcript.lines[1] += " ",
+    r => r.progress.accepted.id = randomUUID(),
+    r => r.progress.report.verdict = "changes",
+    r => r.progress.report.candidate = "other",
+    r => r.progress.report.passed = false,
+    r => r.progress.report.result = "other",
+    r => r.task.skillDigest = r.transcript.skillDigest = digest("wrong"),
+    r => r.task.sandbox = "workspace-write",
+    r => r.progress.accepted.pid++,
+    r => delete r.progress.accepted.pid,
+    r => r.progress.proof = digest("wrong"),
+    r => r.progress.attempt = randomUUID(),
+    r => r.progress.state = "running",
+  ]) {
+    seen.review = structuredClone(raw);
+    alter(seen.review);
+    assert.equal(validate().outcome, "blocked", String(alter));
+  }
+  seen.review = raw;
+  for (const alter of [
+    r => r.progress.report.result = "other",
+    r => r.progress.report.tests = "other",
+    r => r.progress.report.passed = false,
+    r => r.task.excludedViewers = [digest(r.progress.accepted.id.toLowerCase())],
+    r => r.task.sandbox = "proposal",
+    r => r.task.promptHash = digest("other"),
+    r => r.transcript.lines[0] += " ",
+    r => r.task.thread = "agy:" + r.progress.accepted.id,
+  ]) {
+    seen.author = structuredClone(author);
+    alter(seen.author);
+    const result = validate();
+    assert.equal(result.outcome, "blocked", String(alter));
+    assert.equal(result.level, 0);
+  }
+  seen.author = author;
+  raw.transcript.lines[0] += " ";
+  assert.throws(gate.guard);
+  raw.transcript.lines[0] = raw.transcript.lines[0].trimEnd();
+  seen.full = check("full");
+  assert.equal(validate().action, "commit");
+  seen.remote = seen.commit = commit();
+  assert.equal(validate().action, "end-to-end");
+  seen.e2e = check("end-to-end");
+  seen.usage = adapterUsage([author, raw]);
+  const result = validate();
+  assert.deepEqual([result.level, result.outcome, result.action], [3, "pass", null]);
+});
+
+test("runCheckAsync yields to the event loop and produces the same receipts on success and failure", async t => {
+  const { ctx, job, path, step, check, commit } = project(t);
+  const run = () => runCheckAsync(ctx, job, step, "test");
+  const expected = check("test");
+  let tick = false;
+  let starts = 0;
+  ctx.check = () => { if (!tick) starts++; return true; };
+  setImmediate(() => { tick = true; });
+  const results = await Promise.all([run(), run()]);
+  assert.ok(tick);
+  assert.equal(starts, 2, "both checks yield before their second authorization");
+  for (const receipt of results) assert.equal(JSON.stringify(receipt), JSON.stringify(expected));
+  writeFileSync(join(path, "a"), "bad\n");
+  job.candidate = candidateSnapshot(job).hash;
+  const failed = await run();
+  assert.equal(failed.exit, 1);
+  assert.equal(JSON.stringify(failed), JSON.stringify(check("test")));
+  let checks = 0;
+  ctx.check = () => ++checks < 3;
+  await assert.rejects(run());
+  assert.equal(checks, 3);
+  ctx.check = () => true;
+  writeFileSync(join(path, "a"), "2\n");
+  job.candidate = candidateSnapshot(job).hash;
+  assert.deepEqual(await runCheckAsync(ctx, job, step, "full"), check("full"));
+  commit();
+  assert.deepEqual(await runCheckAsync(ctx, job, step, "end-to-end"), check("end-to-end"));
+});
+
+test("runCheckAsync rejects a launch error without a pid or close event", { timeout: 5000 }, async t => {
+  const { ctx, job, step } = project(t);
+  const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
+  const start = t.mock.method(childProcess, "spawn", () => {
+    queueMicrotask(() => child.emit("error", new Error("launch failed")));
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  await assert.rejects(runCheckAsync(ctx, job, step, "test"), /Workflow proof/);
+  assert.equal(start.mock.callCount(), 1);
+  child.emit("close", 0);
+});
+
+test("runCheckAsync rejects changed worktree identity and oversized TAP output", async t => {
+  const { ctx, job, path, step, check } = project(t);
+  const run = () => runCheckAsync(ctx, job, step, "test");
+  let checks = 0;
+  ctx.check = () => {
+    if (++checks === 2) writeFileSync(join(path, "a"), "2\n");
+    return true;
+  };
+  await assert.rejects(run());
+  assert.equal(checks, 2);
+  ctx.check = () => true;
+  writeFileSync(join(path, step.tests[0]), 'process.stdout.write("x".repeat(8 * 1024 * 1024));\n');
+  job.candidate = candidateSnapshot(job).hash;
+  assert.throws(() => check("test"));
+  await assert.rejects(run());
+});
+
+test("explicit ctx.repo must be an absolute path without NUL bytes", async () => {
+  const { repoOf } = await import("../src/workflow-events.mjs");
+  for (const repo of ["", "relative", "/bad\0dir", null, 1, []]) assert.throws(() => repoOf({ repo }));
+  assert.equal(repoOf({ repo: undefined }), process.cwd());
+  assert.equal(repoOf({ repo: home }), home);
+});
+
+test("explicit ctx.repo drives a workflow and independent async checks from another directory", async t => {
+  const { driveWorkflow } = await import("../src/workflow-runner.mjs");
+  const { createFlow, workflowState } = await import("../src/workflow-events.mjs");
+  const { workflowStore } = await import("../src/workflow-store.mjs");
+  const { resource, retireTree } = await import("../src/workflow-resources.mjs");
+  const { bind } = await import("../src/tickets.mjs");
+  const { bindingID } = await import("../src/worker-state.mjs");
+  const { writePolicy } = await import("../src/local-policy.mjs");
+  const { job, ctx, step, root, git, commit } = project(t, true);
+  adapterTeam(ctx, step, "codex");
+  ctx.agents.lead = { ...ctx.agents.author, harness: "agy", role: "coordinator", permission: "intent" };
+  const lead = randomUUID();
+  bind(lead, false, "agy");
+  ctx.owner = "agy:" + lead;
+  ctx.binding = bindingID();
+  writePolicy(".workflow-" + ctx.plan, { id: ctx.policy, binding: ctx.binding, thread: ctx.owner,
+    grants: ["show"], config: { workflow: { coordinator: "lead" }, agents: ctx.agents } });
+  const elsewhere = mkdtempSync(join(home, "elsewhere-"));
+  process.chdir(elsewhere);
+  const db = workflowStore();
+  t.after(() => db.close());
+  const cap = { developer: 1, reviewer: 1, windows: 1, trees: 1 };
+  const rounds = new Map();
+  let remote = null;
+  Object.assign(ctx, {
+    repo: root, base: job.base, deadline: Date.now() + 120000, now: Date.now, repairs: 1,
+    limits: { machine: cap, repository: cap, plan: cap, template: cap },
+    capabilities: () => Object.values(ctx.agents),
+    create(name, target) {
+      git("-C", root, "worktree", "add", "-qb", name, job.workspace.path, target.sha);
+      return job.workspace;
+    },
+    launch(slot, packet, agent) {
+      if (!packet) {
+        writeFileSync(join(slot.workspace.path, "a"), "2\n");
+        writeFileSync(join(slot.workspace.path, "b"), "extra\n");
+        git("-C", slot.workspace.path, "add", "b");
+      }
+      const raw = adapterRound(slot, agent, packet);
+      raw.task.thread = ctx.owner;
+      rounds.set(slot.attempt, raw);
+      const { id, pane, window, promptHash } = raw.task;
+      const { id: viewer, pid } = raw.progress.accepted;
+      return { instance: slot.attempt, id, pane, window, promptHash, viewer, pid };
+    },
+    observe: ({ attempt }) => ({ ended: true, gone: true, released: true, attempt, proof: rounds.get(attempt).proof }),
+    round: slot => rounds.get(slot.attempt),
+    commit, push: (_, sha) => { remote = sha; }, remote: () => remote,
+    usage: () => adapterUsage([...rounds.values()]),
+  });
+  const spec = { version: 1, name: ctx.plan, deadline: ctx.deadline, repairs: 1, supplements: 1, calls: ctx.calls,
+    steps: [{ ...step, needs: [] }], coordinator: "lead", agents: ctx.agents, resources: cap };
+  createFlow(db, ctx, spec);
+  const state = () => workflowState(db, ctx);
+  assert.equal(state().repo, root);
+  assert.throws(() => workflowState(db, { ...ctx, repo: undefined }));
+  assert.throws(() => createFlow(db, { ...ctx, plan: "other" }, { ...spec, name: "other" }));
+  for (let sequence = 1; sequence <= 16 && state().status !== "completed"; sequence++) {
+    driveWorkflow(db, ctx, { source: "resource", id: randomUUID(), sequence, task: step.id,
+      revision: state().tasks.draft.revision, expires: ctx.deadline });
+    assert.equal(process.cwd(), elsewhere);
+    if (sequence === 3) {
+      const slot = resource(db, step.id, ctx.repo);
+      assert.equal(slot.state, "closed");
+      assert.equal(resource(db, step.id), undefined);
+      const author = ctx.round(slot);
+      const receipt = await runCheckAsync(ctx, slot, step, "test");
+      assert.equal(validateGoal(ctx, step, { job: slot, author, test: receipt }).action, "review");
+      assert.equal(validateGoal({ ...ctx, repo: elsewhere }, step, { job: slot, author }).outcome, "blocked");
+      await assert.rejects(runCheckAsync({ ...ctx, repo: elsewhere }, slot, step, "test"));
+    }
+  }
+  assert.equal(state().status, "completed");
+  const accepted = resource(db, step.id, root);
+  assert.equal(accepted.state, "accepted");
+  assert.equal(state().tasks.draft.level, 3);
+  ctx.treeDelay = 0;
+  ctx.verify = slot => ({ attempt: slot.attempt, candidate: slot.candidate, verdict: "pass",
+    commit: remote, dependencies: 0 });
+  assert.equal(retireTree(db, ctx, accepted).state, "removed");
+  driveWorkflow(db, ctx, { source: "resource", id: randomUUID(), sequence: 17, task: step.id,
+    revision: state().tasks.draft.revision, expires: ctx.deadline });
+  assert.equal(state().status, "completed");
+  assert.equal(process.cwd(), elsewhere);
+});
 
 test("actual raw rounds, candidate, independent review, test commands, commit and remote pin each layer", t => {
   const { validate, seen, job, check, record, commit, ctx } = project(t);
@@ -726,6 +1016,19 @@ for (const agent of ["agy", "dst"]) test(agent + " peer must read exactly the pr
   const gate = validate();
   raw.transcript.lines.pop();
   assert.throws(gate.guard);
+});
+
+test("coordinator comparison preserves colons within the session id", t => {
+  const { ctx, step, job, seen, validate } = project(t);
+  adapterTeam(ctx, step, "agy");
+  ctx.owner = "agy:team:lead";
+  for (const id of ["TEAM:LEAD", "lead"]) {
+    seen.author = adapterRound(job, ctx.agents.author, undefined, id);
+    seen.author.task.thread = ctx.owner;
+    job.proof = seen.author.proof;
+    if (id === "lead") assert.equal(validate().action, "test");
+    else assert.equal(validate().outcome, "blocked");
+  }
 });
 
 test("a coordinator cannot be credited as author or reviewer via a namespaced session", t => {
