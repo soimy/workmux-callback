@@ -215,6 +215,7 @@ function observe(db, ctx, event, evaluate) {
       return Number.isSafeInteger(value) && value >= 0 ? [[key, value]] : [];
     }));
     flow.usage = { coordinator: counters("coordinator"), worker: counters("worker") };
+    flow.callsFloor = Math.max(flow.callsFloor ?? flow.wakes, flow.usage.coordinator.calls ?? 0);
   }
   const key = digest(pin);
   if (ctx.now() >= Math.min(expires, flow.spec.deadline)) return;
@@ -235,18 +236,21 @@ function observe(db, ctx, event, evaluate) {
     const counter = { repair: "repairs", supplement: "supplements" }[pin.action];
     const token = digest([flow.scope, step.id, pin.version, pin.generation, pin.attempt,
       pin.candidate, pin.action, counter && pin.proof]);
-    const calls = pin.action === "replan" ? ctx.callsUsed() : 0;
-    if ((counter && task[counter] >= flow.spec[counter]) || (pin.action === "replan" &&
-        (!Number.isSafeInteger(calls) || calls < 0 || Math.max(flow.wakes, calls) >= flow.spec.calls)))
-      task.status = "budget";
-    else {
-      const request = { ...pin, id: token, revision: task.revision };
-      if (db.prepare("INSERT OR IGNORE INTO effects VALUES(?,?,?,NULL)")
-        .run(flow.scope, token, JSON.stringify(request)).changes) {
+    if (!db.prepare("SELECT 1 FROM effects WHERE id=?").get(token)) {
+      const calls = pin.action === "replan" ? ctx.callsUsed() : 0;
+      if ((counter && task[counter] >= flow.spec[counter]) || (pin.action === "replan" &&
+          (!Number.isSafeInteger(calls) || calls < (flow.callsFloor ?? flow.wakes) || calls >= flow.spec.calls)))
+        task.status = "budget";
+      else {
+        const request = { ...pin, id: token, revision: task.revision };
+        db.prepare("INSERT INTO effects VALUES(?,?,?,NULL)").run(flow.scope, token, JSON.stringify(request));
         check(ctx, flow, pin.action);
         task.started = true;
         if (counter) task[counter]++;
-        if (pin.action === "replan") flow.wakes = Math.max(flow.wakes, calls) + 1;
+        if (pin.action === "replan") {
+          flow.wakes++;
+          flow.callsFloor = calls + 1;
+        }
         task.pending = token;
         task.status = "uncertain";
         intent = request;

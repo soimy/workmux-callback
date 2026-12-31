@@ -292,6 +292,7 @@ test("a revision only changes unstarted steps and cannot reset elapsed time or p
   config.policy.minutes = 45;
   submit(2);
   assert.equal(read().tasks.draft.status, "ready");
+  ctx.callsUsed = () => assert.fail("the original wake is already reserved");
   emit(4, intervention);
   assert.equal(read().tasks.draft.status, "escalate");
   assert.equal(read().wakes, 1);

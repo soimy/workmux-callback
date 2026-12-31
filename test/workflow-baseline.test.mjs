@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { authorizeIntent } from "../src/workflow-contract.mjs";
 import { replayUsage } from "../src/workflow-usage.mjs";
+import { digest } from "../src/local-policy.mjs";
 
 const current = {
   binding: "original", policy: "local", plan: "one", generation: 1, attempt: "first",
@@ -74,6 +75,8 @@ test("replay matches turns, not arrival order, without touching SQLite or counti
   db.close();
   const original = readFileSync(file);
   const totals = replayUsage(file);
+  assert.deepEqual(totals.workerTurns, [digest(["b", 1])]);
+  assert.deepEqual(totals.validWakes, [digest("valid")]);
   assert.deepEqual(totals.coordinator, { calls: 2, uncached: 9, output: 7 });
   assert.deepEqual(totals.worker, { calls: 1, uncached: 0, output: 9 });
   assert.deepEqual(totals.total, { calls: 3, uncached: 9, output: 16 });
@@ -86,6 +89,20 @@ test("replay matches turns, not arrival order, without touching SQLite or counti
   assert.deepEqual(replayUsage(file), totals);
   assert.deepEqual(readFileSync(file), original);
   assert.deepEqual(readdirSync(home), ["sample.sqlite"]);
+});
+
+test("two turns consuming one callback remain visible even when a turn has multiple responses", t => {
+  const { db, file, record, turn, batch } = sample(t);
+  batch.run("once", 10, 30, 40);
+  for (const i of [1, 2]) {
+    turn.run("a", i, "coordinator", 20, "once");
+    record.run("a", i, "reply-" + i, 5, 2, 1);
+  }
+  record.run("a", 2, "extra", 5, 2, 1);
+  db.close();
+  const stats = replayUsage(file);
+  assert.deepEqual(stats.validWakes, [digest("once"), digest("once")]);
+  assert.equal(stats.callbacks.valid.calls, 3);
 });
 
 test("ambiguous response provenance and conflicting counters stop the replay", t => {

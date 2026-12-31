@@ -81,7 +81,7 @@ workmux-callback worker pending guide
 
 完成[本机计划授权](docs/setup.md#r8-计划登记)后，原绑定协调员可用 `workflow submit NAME FILE` 提交计划，用 `workflow revise NAME VERSION FILE` 修订未开工步骤。配置不得扩大权限或预算。该入口不会派发、操作 Git 或切换现有监听器。
 
-用 `workflow show NAME` 查看只读快照，用 `workflow watch NAME` 跟踪步骤、资源和用量。两者均不领取或推进任务。
+用 `workflow show NAME` 查看只读快照，用 `workflow watch NAME` 跟踪步骤、资源和用量。两者均不领取或推进任务。唤醒次数只统计登记的重规划请求，模型调用量须另核对原始用量。
 
 维护者也可为新增的本地 Worker 单独选择[短交接](docs/setup.md#短交接)。消息仅包含短引用、首项摘要和下一步。旧消息仍走原入口。
 

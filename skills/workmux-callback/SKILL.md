@@ -45,7 +45,7 @@ description: Connect a main Codex conversation to Workmux agents in Rex on macOS
 - 仅在用户明确选用 R8、维护者已经在仓库外单独授权时，原绑定协调员可在主目录用可信 CLI 执行 `workflow submit NAME FILE` 或 `workflow revise NAME VERSION FILE`。核对版本、职责、数据范围、模型和剩余预算。缺少许可、能力不符、状态不明时停止，不切换引擎。
 - 不得替维护者执行 `workflow authorize` 或 `workflow revoke`，不得改私有库、回执、业务文件或操作 Git。计划登记不授权执行或切换日常监听器，也不能用旧版派发补做。
 
-- 原协调员只用 `workflow show NAME` 查最小快照，需要跟踪时才用 `workflow watch NAME`。用量未知时不得报零。不要用查询代替重新验收。只有正在运行的独立审核者可用任务预置的 `workflow inspect REVIEW_TASK --repo PATH` 核对固定候选，协调员不得代读。
+- 原协调员只用 `workflow show NAME` 查最小快照，需要跟踪时才用 `workflow watch NAME`。分别报告登记的重规划唤醒和实际模型调用。用量未知时不得报零。不要用查询代替重新验收。只有正在运行的独立审核者可用任务预置的 `workflow inspect REVIEW_TASK --repo PATH` 核对固定候选，协调员不得代读。
 
 ## 短交接
 

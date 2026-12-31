@@ -292,6 +292,8 @@ workmux-callback worker verify docs --thread "$ID" --checks '已逐项核实入�
 
 原协调员执行 `workmux-callback workflow show guide` 可查看步骤、版本、验收层级、占用、等待原因和下一步。用 `workmux-callback workflow watch guide` 在终端每两秒刷新一次，内容变化时输出，完成、过期或按 Ctrl+C 时退出。重定向或管道只打印一次。用量来自最近一次本机记录，未知不能当作零。查询展示保存时的结论，不重做 Git 验收，不领取事件或操作 Worker。
 
+“唤醒”指已登记的重规划请求，含发送结果待对账的请求。一次唤醒可能产生多次模型调用。用量核对包括退回前的开发和审核回合。缺少原始记录、用量回退或无法匹配时，保留现场并核对[验收依据](dev/workflow.md#r85-隔离验收)。
+
 只有本机执行器已核实的当前审核者，才可在审核任务内按固定参数执行 `workmux-callback workflow inspect REVIEW_TASK --repo PATH`。核对当前会话、原始回合、授权和固定候选后返回审核包。协调员不能代读。任务结束、接管、换绑或候选变更即失效。
 
 ### 短交接

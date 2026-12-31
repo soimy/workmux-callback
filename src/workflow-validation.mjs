@@ -5,14 +5,18 @@ import { tmpdir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import { digest } from "./local-policy.mjs";
 import { run } from "./runtime.mjs";
-import { candidateSnapshot } from "./worker-candidate.mjs";
+import { candidateSnapshot, removedSnapshot } from "./worker-candidate.mjs";
 import { evidence, hash, retirementReceipt, runnerRecord } from "./worker-receipt.mjs";
 import { snapshot } from "./development.mjs";
 import { checkInbox } from "./tickets.mjs";
+import { cleanCallbacks, usageCovered } from "./workflow-usage.mjs";
 
 function requireProof(ok) {
   if (!ok) throw new Error("Workflow proof not confirmed.");
 }
+
+const candidateView = (job, commit) =>
+  job.state === "removed" ? removedSnapshot(job, commit) : candidateSnapshot(job, commit);
 
 function turn({ task, progress, proof }, job, commit) {
   requireProof(task.binding === job.binding && task.plan === job.plan && task.policy === job.policy &&
@@ -25,7 +29,7 @@ function turn({ task, progress, proof }, job, commit) {
     checkInbox();
     const runner = runnerRecord(task, progress.accepted);
     requireProof(runner && digest(runner) === proof && runner.check?.exit === 0 &&
-      runner.check.hash === snapshot(task, commit));
+      runner.check.hash === (job.state === "removed" ? removedSnapshot(job, commit).proposal(task) : snapshot(task, commit)));
   }
   requireProof(evidence(task, progress));
 }
@@ -43,7 +47,7 @@ export function reviewPacket(job, author, commit) {
   requireProof(author.proof === job.proof && author.task.id === job.id &&
     author.task.attempt === job.attempt && author.task.generation === job.generation && author.task.worker === job.worker);
   turn(author, job, commit);
-  const view = candidateSnapshot(job, commit);
+  const view = candidateView(job, commit);
   requireProof(view.hash === job.candidate);
   const pin = { id: job.id, attempt: job.attempt, base: job.base, generation: job.generation,
     candidate: digest([view.hash, job.proof, job.attempt, job.generation]) };
@@ -144,21 +148,22 @@ export function validateGoal(ctx, step, seen) {
     view?.unchanged();
   }
   function result(outcome, action) {
+    // Usage is plan-wide. A later sibling's valid calls must not change this candidate's identity.
     const proof = digest([attempt, generation, candidate, author?.proof, test?.proof, review?.proof,
-      full?.proof, commit, remote, e2e?.proof, usage, level, outcome, action]);
+      full?.proof, commit, remote, e2e?.proof, outcome === "pass" ? null : usage, level, outcome, action]);
     return { level, outcome, action, proof, generation, attempt, candidate, guard, usage };
   }
   try {
     requireProof(ctx.check(job, "validate") === true && job.id === step.id && job.plan === ctx.plan &&
       job.binding === ctx.binding && job.policy === ctx.policy && job.repo === process.cwd() &&
-      ["closed", "accepted"].includes(job.state) && job.proof === author.proof && author.task.id === job.id &&
+      ["closed", "accepted", "removed"].includes(job.state) && job.proof === author.proof && author.task.id === job.id &&
       job.worker && job.worker === author.task.worker &&
       author.task.attempt === attempt && author.task.generation === job.generation && author.task.sandbox === "workspace-write" &&
       isDeepStrictEqual(author.task.workspace, job.workspace));
     checkTemplate(ctx, step, "developer", author.task);
     turn(author, job, commit);
     level = 1;
-    view = candidateSnapshot(job, commit);
+    view = candidateView(job, commit);
     requireProof(view.hash === candidate && view.files.every(f => step.files.includes(f.path)));
     if (seen.intervention === "replan") return result("escalate", "replan");
     if (!cleanDiff(view.files) || step.artifacts?.some(file =>
@@ -180,11 +185,11 @@ export function validateGoal(ctx, step, seen) {
     level = 3;
     if (!e2e) return result("pass", "end-to-end");
     if (!tested(job, step, "end-to-end", e2e)) return result("blocked", null);
-    if (!usage || !(usage.worker?.calls > 0) || usage.incomplete !== 0 || usage.missingTurns !== 0 || usage.unmatched?.calls !== 0)
+    const pair = [author, review].map(({ progress: { accepted: a } }) => digest([a.id, a.turn ?? a.pid]));
+    const required = seen.required ?? { workers: pair, wakes: [] };
+    if (!pair.every(id => required.workers.includes(id)) || !usageCovered(usage, required))
       return result("inconclusive", "supplement");
-    requireProof(Number.isSafeInteger(usage.coordinator?.calls) && usage.coordinator.calls >= 0 &&
-      usage.coordinator.calls <= ctx.calls && usage.progress === 0 &&
-      ["late", "expired", "unknown"].every(k => usage.callbacks?.[k]?.calls === 0));
+    requireProof(usage.coordinator.calls <= ctx.calls && cleanCallbacks(usage));
     guard();
     return result("pass", null);
   } catch {

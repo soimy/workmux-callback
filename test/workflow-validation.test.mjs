@@ -11,12 +11,13 @@ const home = realpathSync(mkdtempSync(join(tmpdir(), "r8-check-")));
 process.env.CODEX_HOME = home;
 process.env.HOME = home;
 process.env.GIT_CONFIG_NOSYSTEM = "1";
+const { historicalProject, exerciseBoundary, sampleUsage, localTools } = await import("./fixtures/r72.mjs");
 const { hash, outcome, retirementReceipt } = await import("../src/worker-receipt.mjs");
 const { candidateSnapshot } = await import("../src/worker-candidate.mjs");
 const { digest } = await import("../src/local-policy.mjs");
 const { validateGoal, runCheck, reviewPacket } = await import("../src/workflow-validation.mjs");
 
-function project(t, managed = false) {
+function project(t, managed = false, replay = false) {
   const cwd = process.cwd();
   const root = join(home, "base");
   mkdirSync(root, { recursive: true });
@@ -30,12 +31,16 @@ function project(t, managed = false) {
   git("config", "user.name", "Fixture");
   git("config", "user.email", "test@example.invalid");
   mkdirSync("test");
-  writeFileSync("a", "1\n");
-  writeFileSync("test/a.test.mjs", 'import { readFileSync } from "node:fs"; if (Number(readFileSync("a","utf8")) !== 2) throw Error();\n');
+  const history = replay && historicalProject(root);
+  if (!history) {
+    writeFileSync("a", "1\n");
+    writeFileSync("test/a.test.mjs", 'import { readFileSync } from "node:fs"; if (Number(readFileSync("a","utf8")) !== 2) throw Error();\n');
+  }
   git("add", ".");
   git("commit", "-qm", "initial");
   const sha = git("rev-parse", "HEAD");
-  const path = managed ? join(root, ".worktrees", "wm-draft") : join(home, "work");
+  if (history.before) assert.equal(git("rev-parse", "HEAD^{tree}"), history.before);
+  const path = join(root, ".worktrees", "wm-draft");
   const workspace = { path, name: "wm-draft", sha };
   if (!managed) {
     git("worktree", "add", "-qb", workspace.name, path);
@@ -44,6 +49,7 @@ function project(t, managed = false) {
   const job = { id: "draft", worker: "author", repo: root, workspace, attempt: randomUUID(), generation: 1,
     base: sha, binding: "local", policy: "original", plan: "one", state: "closed" };
   const step = { id: job.id, files: ["a"], tests: ["test/a.test.mjs"], e2e: ["test/a.test.mjs"], validators: ["v1","v1","v1","v1"] };
+  if (history) Object.assign(step, { files: [history.file], tests: [history.target], e2e: [history.target] });
   const ctx = { isolated: true, check: () => true, binding: "local", policy: "original", plan: "one", calls: 24 };
   if (!managed) job.candidate = candidateSnapshot(job).hash;
   const seen = { job };
@@ -55,7 +61,7 @@ function project(t, managed = false) {
     mkdirSync(dir, { recursive: true });
     const id = randomUUID(), turn = randomUUID();
     const task = { ...job, worker: review ? "independent" : "author", started, sandbox: "workspace-write", agent: "codex",
-      chain: ["draft", "audit"], pane: randomUUID(), window: randomUUID(), thread: ctx.owner ?? "owner" };
+      chain: [job.id, "audit"], pane: randomUUID(), window: randomUUID(), thread: ctx.owner ?? "owner" };
     const report = { result: "checked", tests: "unit", passed: true };
     const reviewer = slot?.id ?? "audit";
     const inspect = "callback workflow inspect " + reviewer + " --repo local";
@@ -65,7 +71,7 @@ function project(t, managed = false) {
     let packet;
     if (review) {
       packet = reviewPacket(job, seen.author);
-      Object.assign(task, { id: reviewer, chain: ["draft", reviewer], attempt: slot?.attempt ?? randomUUID(), workspace: { path: root, sha },
+      Object.assign(task, { id: reviewer, chain: [job.id, reviewer], attempt: slot?.attempt ?? randomUUID(), workspace: { path: root, sha },
         sandbox: "read-only", pin: packet.pin, inspection: digest(packet) });
       Object.assign(report, { candidate: task.pin.candidate, verdict });
     }
@@ -98,10 +104,11 @@ function project(t, managed = false) {
   const validate = () => validateGoal(ctx, step, seen);
   const check = kind => runCheck(ctx, job, step, kind);
   const commit = () => {
+    const { path } = job.workspace;
     git("-C", path, "commit", "-qam", "reviewed");
     return git("-C", path, "rev-parse", "HEAD");
   };
-  return { validate, seen, job, check, commit, record, path, git, ctx, step, root };
+  return { validate, seen, job, check, commit, record, path, git, ctx, step, root, history };
 }
 
 test("actual raw rounds, candidate, independent review, test commands, commit and remote pin each layer", t => {
@@ -120,11 +127,32 @@ test("actual raw rounds, candidate, independent review, test commands, commit an
   seen.remote = seen.commit;
   assert.equal(validate().action, "end-to-end");
   seen.e2e = check("end-to-end");
-  seen.usage = { worker: { calls: 1 }, coordinator: { calls: 24 }, incomplete: 0, missingTurns: 0,
+  const turns = [seen.author, seen.review].map(({ progress: { accepted } }) => digest([accepted.id, accepted.turn]));
+  seen.usage = { worker: { calls: 2 }, coordinator: { calls: 24 }, incomplete: 0, missingTurns: 0,
+    workerTurns: turns, validWakes: [],
     unmatched: { calls: 0 }, callbacks: { late: { calls: 0 }, expired: { calls: 0 },
       unknown: { calls: 0 } }, progress: 0 };
   assert.equal(validate().level, 3);
   assert.equal(validate().outcome, "pass");
+  seen.usage.workerTurns = [turns[0], turns[0]];
+  assert.equal(validate().outcome, "inconclusive");
+  seen.usage.workerTurns = [turns[0], digest(["unrelated", "turn"])];
+  assert.equal(validate().outcome, "inconclusive");
+  seen.usage.workerTurns = turns;
+  seen.required = { workers: turns, wakes: [digest("missed-wake")] };
+  assert.equal(validate().outcome, "inconclusive");
+  seen.usage.validWakes = seen.required.wakes;
+  assert.equal(validate().outcome, "pass");
+  seen.required.floor = 24;
+  seen.usage.coordinator.calls = 23;
+  assert.equal(validate().outcome, "inconclusive");
+  seen.usage.coordinator.calls = 24;
+  seen.usage.progress = 1;
+  assert.equal(validate().outcome, "blocked");
+  seen.usage.progress = 0;
+  seen.usage.callbacks.late.calls = 1;
+  assert.equal(validate().outcome, "blocked");
+  seen.usage.callbacks.late.calls = 0;
   seen.usage.coordinator.calls++;
   assert.equal(validate().outcome, "blocked");
   seen.usage.coordinator.calls--;
@@ -184,16 +212,22 @@ test("required artifacts, full diff and actual test results outrank model report
 });
 
 for (const deny of ["withdraw", "withdraw-review", "inspect", "wrong-viewer", "wrong-turn", "commit", "push", "lost-commit", "lost-push",
-  "pause", "pause-resume", "changed-review", null])
+  "pause", "pause-resume", "changed-review", "missing-turn", "incomplete-wake", "changed-wake", "valid-wake",
+  "downstream", "retired", "dependent-replan", "R7.2", null])
 test("local rejection, repair and recheck with " + (deny ?? "verified Git delivery"), async t => {
   const { driveWorkflow, recoverDelivery } = await import("../src/workflow-runner.mjs");
   const { workflowStore } = await import("../src/workflow-store.mjs");
   const { createFlow, workflowState, setFlowPaused } = await import("../src/workflow-events.mjs");
-  const { resource } = await import("../src/workflow-resources.mjs");
+  const { resource, retireTree } = await import("../src/workflow-resources.mjs");
   const { bindingID, save } = await import("../src/worker-state.mjs");
   const { writePolicy } = await import("../src/local-policy.mjs");
-  const { ctx, git, step, root, job, path, seen, record, commit } = project(t, true);
-  const db = workflowStore();
+  const { ctx, git, step, root, job, path, seen, record, commit, history } = project(t, true, deny === "R7.2");
+  const configured = !deny || !!history;
+  const page = history && process.env.R8_REAL_LAB === "1" && localTools(t, home);
+  const minutes = page ? 15 : 2;
+  const mutation = join(home, "mutant");
+  if (history) assert.equal(exerciseBoundary(mutation, history, history.base), "changes");
+  let db = workflowStore();
   t.after(() => db.close());
   const remote = join(home, "remote.git");
   git("init", "--bare", "-q", remote);
@@ -215,7 +249,8 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
     assert.throws(() => call(ctx.owner, "worker", "status", task.id));
     assert.throws(() => command(ctx.owner));
     assert.throws(() => command(randomUUID()));
-    const packet = JSON.parse(command(progress.accepted.id));
+    const packet = JSON.parse(page ? page("review", root, [cli, "workflow", "inspect", task.id, "--repo", root], progress.accepted.id)
+      : command(progress.accepted.id));
     assert.deepEqual(packet, reviewPacket(job, seen.author));
     const record = (original, changes, current = original.progress) =>
       save(original.task.attempt + ".workflow-round", { task: { ...original.task, ...changes }, progress: current });
@@ -242,13 +277,15 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
     save(task.attempt + ".workflow-round", { task, progress });
     inspections++;
   }
-  let commits = 0, pushes = 0;
+  let commits = 0, pushes = 0, wakes = 0, reopens = 0;
   const cap = { developer: 1, reviewer: 1, windows: 1, trees: 1 };
   Object.assign(ctx, {
     check: (target, action) => !(target.id === "draft" && action === deny),
-    deadline: Date.now() + 120000, now: Date.now, base: job.base, repairs: 1,
+    wake() { wakes++; return true; },
+    deadline: Date.now() + minutes * 60000, now: Date.now, base: job.base, repairs: 1,
     limits: { machine: cap, repository: cap, plan: cap, template: cap },
     create(name, target) {
+      const path = join(root, ".worktrees", name);
       git("worktree", "add", "-qb", name, path, target.sha);
       if (deny === "pause") setFlowPaused(db, ctx, true);
       return { name, path, sha: target.sha };
@@ -263,15 +300,22 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
       let raw;
       if (review) {
         assert.deepEqual(packet, reviewPacket(job, seen.author));
-        raw = record(true, launches.length === 2 ? "changes" : "pass", slot);
+        const expected = launches.length === 2 ? "changes" : "pass";
+        const verdict = history ? exerciseBoundary(mutation, history, packet.files[0].after) : expected;
+        assert.equal(verdict, expected);
+        raw = record(true, verdict, slot);
       } else {
         Object.assign(job, slot);
-        writeFileSync(join(path, "a"), slot.repairs ? "2\n" : "02\n");
+        const { path } = slot.workspace;
+        if (history) writeFileSync(join(path, history.file), slot.repairs ? history.final : history.draft);
+        else writeFileSync(join(path, "a"), slot.repairs ? "2\n" : "02\n");
+        if (page) assert.match(page(slot.repairs ? "repair" : "draft", path,
+          ["--test", "--test-reporter=tap", history.file]), /^# pass 12$/m);
         job.candidate = candidateSnapshot(job).hash;
         seen.author = raw = record(false);
       }
       records.set(slot.attempt, raw);
-      if (!deny) {
+      if (configured) {
         save(raw.task.attempt + ".workflow-round", { task: raw.task, progress: raw.progress });
       }
       const { id, promptHash, pane, window } = raw.task;
@@ -305,13 +349,42 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
       }
       return git("ls-remote", "--refs", "origin", "refs/heads/" + slot.workspace.name).split("\t")[0] || null;
     },
-    usage: () => ({ coordinator: { calls: 0 }, worker: { calls: 4 }, incomplete: 0, missingTurns: 0,
+    usage: () => ({ coordinator: { calls: 0 }, worker: { calls: records.size }, incomplete: 0, missingTurns: 0,
+      workerTurns: [...records.values()].map(({ progress: { accepted: a } }) => digest([a.id, a.turn])), validWakes: [],
       unmatched: { calls: 0 }, callbacks: { late: { calls: 0 }, expired: { calls: 0 }, unknown: { calls: 0 } },
       progress: 0 }),
   });
   let spec = { version: 1, name: ctx.plan, deadline: ctx.deadline, repairs: 1, supplements: 1,
     calls: 24, steps: [{ ...step, needs: [], developer: "author", reviewer: "independent" }] };
-  if (!deny) {
+  if (page) delete ctx.create;
+  let supplements = 0;
+  if (deny === "missing-turn") {
+    const original = ctx.usage;
+    ctx.usage = () => {
+      const usage = original();
+      usage.workerTurns[0] = digest(["other", "turn"]);
+      return usage;
+    };
+    ctx.supplement = () => { supplements++; return true; };
+  }
+  if (history) ctx.usage = () => sampleUsage(join(home, "usage.sqlite"), records);
+  if (deny?.endsWith("-wake")) {
+    const original = ctx.usage;
+    let reads = 0;
+    ctx.intervention = () => "replan";
+    ctx.usage = () => {
+      const usage = original();
+      if (deny === "incomplete-wake") usage.incomplete = 1;
+      usage.coordinator.calls = deny === "changed-wake" && ++reads > 1 ? 24 : 23;
+      return usage;
+    };
+  }
+  const downstream = ["downstream", "retired", "dependent-replan"].includes(deny);
+  if (downstream) {
+    if (deny !== "retired") cap.trees = 2;
+    spec.steps.push({ ...spec.steps[0], id: "finish", needs: ["draft"] });
+  }
+  if (configured) {
     const { compileWorkflow } = await import("../src/workflow-config.mjs");
     ctx.owner = randomUUID();
     call(ctx.owner, "bind");
@@ -325,24 +398,36 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
     };
     ctx.templates = agents;
     ctx.capabilities = () => Object.values(agents);
-    const config = { agents, resources: cap, policy: { minutes: 2, repairs: 1, supplements: 1, calls: 24 },
-      validators: { node: { tests: step.tests, e2e: step.e2e, artifacts: ["a"] } },
+    const config = { agents, resources: cap, policy: { minutes, repairs: 1, supplements: 1, calls: 24 },
+      validators: { node: { tests: step.tests, e2e: step.e2e, artifacts: step.files } },
       workflow: { name: ctx.plan, steps: [{ id: "draft", needs: [], files: step.files,
         developer: "author", reviewer: "independent", validator: "node" }] } };
-    spec = compileWorkflow(JSON.stringify(config), config, ctx.deadline - 120000);
+    spec = compileWorkflow(JSON.stringify(config), config, ctx.deadline - minutes * 60000);
   }
   createFlow(db, ctx, spec);
   const state = () => workflowState(db, ctx);
-  for (let i = 1; i <= 25 && state().status !== "completed"; i++) {
+  for (let i = 1; i <= 25 && state().tasks.draft.status !== "completed"; i++) {
     if (i === 2 && deny === "withdraw") ctx.check = (_, action) => action !== "develop";
     if (i === 6 && deny === "withdraw-review") ctx.check = (_, action) => action !== "review";
     if (deny === "inspect") ctx.check = (_, action) => action !== "inspect";
     const event = { source: "resource", id: randomUUID(), sequence: i, task: "draft",
       revision: state().tasks.draft.revision, expires: ctx.deadline };
     try {
+      if (history) {
+        for (const source of ["progress", "ack", "timeout"]) {
+          driveWorkflow(db, ctx, { ...event, id: randomUUID(), source,
+            expires: source === "timeout" ? 1 : ctx.deadline });
+        }
+        assert.equal(wakes, 0);
+      }
       driveWorkflow(db, ctx, event);
+      if (history) {
+        db.close();
+        db = workflowStore();
+        reopens++;
+      }
       driveWorkflow(db, ctx, event);
-      if (!deny && inspections * 2 + 2 === launches.length) inspectActive([...records.values()].at(-1));
+      if (configured && inspections * 2 + 2 === launches.length) inspectActive([...records.values()].at(-1));
     } catch (error) {
       if (deny?.startsWith("lost-")) {
         assert.equal(error.message, "lost");
@@ -353,10 +438,66 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
         recoverDelivery(db, ctx, id);
         continue;
       }
-      if (!deny) throw error;
+      if (configured) throw error;
       assert.match(error.message, /scope|requires|confirmed/);
       break;
     }
+  }
+  if (deny?.endsWith("-wake")) {
+    assert.equal(wakes, deny === "valid-wake" ? 1 : 0);
+    assert.equal(state().tasks.draft.status, {
+      "valid-wake": "escalate", "changed-wake": "uncertain", "incomplete-wake": "budget",
+    }[deny]);
+    if (wakes) assert.equal(state().wakes, 1);
+    return;
+  }
+  if (downstream) {
+    const notify = sequence => driveWorkflow(db, ctx, { source: "resource", id: randomUUID(), sequence,
+      task: "finish", revision: state().tasks.finish.revision, expires: ctx.deadline });
+    assert.equal(state().tasks.draft.status, "completed");
+    notify(1);
+    notify(2);
+    const draft = resource(db, "draft");
+    if (deny === "retired") {
+      assert.equal(resource(db, "finish").state, "queued");
+      ctx.treeDelay = 0;
+      ctx.verify = slot => ({ attempt: slot.attempt, candidate: slot.candidate, verdict: "pass",
+        commit: ctx.remote(slot), dependencies: 0 });
+      assert.equal(retireTree(db, ctx, draft).state, "removed");
+      notify(3);
+    }
+    assert.equal(resource(db, "finish").state, "running");
+    notify(4);
+    assert.equal(resource(db, "finish").state, "closed");
+    assert.equal(state().tasks.draft.status, "completed");
+    assert.equal(records.size, 5);
+    if (deny === "dependent-replan") {
+      ctx.intervention = slot => slot.id === "finish" ? "replan" : undefined;
+      notify(5);
+      notify(6);
+      assert.equal(wakes, 1);
+      assert.equal(state().wakes, 1);
+      assert.equal(state().tasks.draft.status, "completed");
+      assert.equal(state().tasks.finish.status, "escalate");
+      return;
+    }
+    for (let sequence = 5; sequence < 25 && state().status !== "completed"; sequence++) notify(sequence);
+    assert.equal(state().status, "completed");
+    const pin = state().tasks.draft.evidence;
+    driveWorkflow(db, ctx, { source: "resource", id: randomUUID(), sequence: 100, task: "draft",
+      revision: state().tasks.draft.revision, expires: ctx.deadline });
+    assert.equal(state().tasks.draft.evidence, pin);
+    assert.equal(state().status, "completed");
+    assert.equal(commits, 2);
+    assert.equal(pushes, 2);
+    assert.equal(wakes, 0);
+    if (deny === "retired") {
+      git("update-ref", "refs/heads/" + draft.workspace.name, draft.base);
+      notify(101);
+      assert.equal(state().tasks.draft.status, "blocked");
+      assert.equal(state().tasks.finish.status, "frozen");
+    }
+    return;
   }
   if (deny === "withdraw") {
     assert.deepEqual(launches, []);
@@ -371,6 +512,13 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
   if (["wrong-viewer", "wrong-turn"].includes(deny)) {
     assert.equal(state().tasks.draft.status, "blocked");
     assert.equal(commits + pushes, 0);
+    return;
+  }
+  if (deny === "missing-turn") {
+    assert.equal(state().tasks.draft.status, "inconclusive");
+    assert.equal(supplements, 1);
+    assert.equal(wakes, 0);
+    assert.equal(launches.length, 4);
     return;
   }
   if (deny === "pause") {
@@ -389,7 +537,7 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
   assert.deepEqual(launches, ["developer", "reviewer", "developer", "reviewer"]);
   assert.equal(commits, 1);
   assert.equal(pushes, 1);
-  if (!deny) {
+  if (configured) {
     assert.equal(inspections, 2);
     const view = JSON.parse(call(ctx.owner, "workflow", "show", ctx.plan));
     assert.equal(view.status, "completed");
@@ -401,11 +549,36 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
   assert.equal(resource(db, "draft").state, "accepted");
   assert.equal(ctx.remote(resource(db, "draft")), git("-C", path, "rev-parse", "HEAD"));
   assert.equal(git("worktree", "list", "--porcelain").match(/^worktree /gm).length, 2);
+  if (history) {
+    const sha = ctx.remote(resource(db, "draft"));
+    if (page) {
+      const handoff = JSON.parse(page("handoff", root, [cli, "workflow", "show", ctx.plan], ctx.owner));
+      assert.equal(handoff.status, "completed");
+      assert.equal(handoff.occupied.trees, 1);
+      assert.equal(git("rev-parse", sha + "^{tree}"), history.after);
+      for (const doc of ["plan", "handoff"])
+        assert.match(git("show", sha + ":docs/dev/multi-agent-" + doc + ".md"), /R7\.2/);
+      const full = db.prepare("SELECT receipt FROM flow_checks WHERE attempt=? AND kind='full'").get(job.attempt);
+      assert.equal(JSON.parse(full.receipt).passed, 389);
+      t.diagnostic("Verified complete f2a55e5 and 820b01c trees, original suite 389/389 and both R7.2 documents");
+    }
+    assert.equal(git("rev-parse", sha + "^"), job.base);
+    assert.equal(git("diff", "--name-only", job.base, sha), history.file);
+    assert.equal(git("show", sha + ":" + history.file), history.final.trim());
+    assert.equal(git("-C", path, "status", "--porcelain"), "");
+    assert.equal(wakes, 0);
+    assert.equal(state().wakes, 0);
+    assert.equal(records.size, 4);
+    assert.equal(db.prepare("SELECT count(*) n FROM rounds").get().n, 4);
+    assert.ok(reopens > 10);
+    t.diagnostic("R7.2 synthetic rounds=4, SQLite reopens=" + reopens +
+      ", no-op events=" + reopens * 3 + ", coordinator wakes=0, commits=1, pushes=1");
+  }
   git("--git-dir", remote, "update-ref", "refs/heads/" + job.workspace.name, job.base);
   driveWorkflow(db, ctx, { source: "resource", id: randomUUID(), sequence: 99, task: "draft",
     revision: state().tasks.draft.revision, expires: ctx.deadline });
   assert.equal(state().tasks.draft.status, "blocked");
-  if (!deny) assert.match(call(ctx.owner, "workflow", "watch", ctx.plan), /远端版本未确认/);
+  if (configured) assert.match(call(ctx.owner, "workflow", "watch", ctx.plan), /远端版本未确认/);
   assert.notEqual(state().status, "completed");
   assert.equal(pushes, 1);
 });
@@ -423,7 +596,7 @@ test("a successor's independent reviewer has its own generation and pins the new
 });
 
 for (const agent of ["agy", "dst"]) test("a " + agent + " one-shot proposal needs its exact runner, model and tested bytes", async t => {
-  const { seen, ctx, step, job, check, record, validate, commit } = project(t);
+  const { seen, ctx, step, job, check, record, validate, commit, git } = project(t);
   const { snapshot } = await import("../src/development.mjs");
   const { save } = await import("../src/worker-state.mjs");
   const { runnerReport } = await import("../src/worker-receipt.mjs");
@@ -461,6 +634,16 @@ for (const agent of ["agy", "dst"]) test("a " + agent + " one-shot proposal need
   seen.full = check("full");
   seen.commit = commit();
   assert.equal(validate().action, "push");
+  seen.remote = seen.commit;
+  seen.e2e = check("end-to-end");
+  const peer = seen.review.progress.accepted;
+  seen.usage = { worker: { calls: 2 }, coordinator: { calls: 0 }, incomplete: 0, missingTurns: 0,
+    workerTurns: [digest([accepted.id, accepted.pid]), digest([peer.id, peer.turn])], validWakes: [],
+    unmatched: { calls: 0 }, callbacks: { late: { calls: 0 }, expired: { calls: 0 }, unknown: { calls: 0 } }, progress: 0 };
+  assert.equal(validate().outcome, "pass");
+  git("worktree", "remove", "--", job.workspace.path);
+  Object.assign(job, { role: "developer", tree: false, state: "removed", commit: seen.commit });
+  assert.equal(validate().outcome, "pass");
   save("draft.runner", { ...runner, pid: 43 });
   assert.equal(validate().outcome, "blocked");
 });

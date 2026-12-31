@@ -5,7 +5,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { digest } from "./local-policy.mjs";
-import { checkWorkspaceLocation, primaryMatches } from "./workspace.mjs";
+import { checkWorkspaceLocation, primaryMatches, worktree } from "./workspace.mjs";
 
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const maxFile = 256 * 1024;
@@ -109,19 +109,20 @@ function inventory(path, dir) {
   return { watched, disk, directories };
 }
 
+function delivery(path, sha, commit) {
+  requireValid(git(path, "cat-file", "-t", commit).toString() === "commit\n");
+  const headers = git(path, "cat-file", "commit", commit).toString("latin1").split("\n\n", 1)[0];
+  const [tree, parent, ...rest] = headers.split("\n");
+  requireValid(/^tree [a-f0-9]+$/.test(tree) && tree.length === sha.length + 5 &&
+    parent === "parent " + sha && !rest.some(line => line.startsWith("parent ")));
+  return entries(path, commit);
+}
+
 function changes(path, sha, commit, { watched, disk, directories }) {
   const index = entries(path);
   requireValid(git(path, "cat-file", "-t", sha).toString() === "commit\n");
   const base = entries(path, sha);
-  let delivered;
-  if (commit) {
-    requireValid(git(path, "cat-file", "-t", commit).toString() === "commit\n");
-    const headers = git(path, "cat-file", "commit", commit).toString("latin1").split("\n\n", 1)[0];
-    const [tree, parent, ...rest] = headers.split("\n");
-    requireValid(/^tree [a-f0-9]+$/.test(tree) && tree.length === sha.length + 5 &&
-      parent === "parent " + sha && !rest.some(line => line.startsWith("parent ")));
-    delivered = entries(path, commit);
-  }
+  const delivered = commit && delivery(path, sha, commit);
   // ls-files reports an empty blob for intent-to-add. Compare the index only
   // to distinguish this from a tracked empty file without touching filters.
   const stagedPaths = utf8.decode(git(path, "diff-index", "--cached", "--ita-invisible-in-index",
@@ -216,4 +217,47 @@ export function candidateSnapshot(t, commit) {
 // A cancelled or unsuccessful turn can leave an unchanged working tree.
 export function retirementSnapshot(t, commit) {
   return capture(t, commit, true);
+}
+
+// Only a previously accepted and verifiably removed R8 tree can use immutable objects for rechecks.
+export function removedSnapshot(job, commit) {
+  const { repo, workspace: { path, name, sha } } = job;
+  requireValid(job.state === "removed" && job.tree === false && job.role === "developer" &&
+    repo === process.cwd() && sha === job.base && name === "wm-" + job.id &&
+    path === join(repo, ".worktrees", name) && commit === job.commit &&
+    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit) && /^[a-f0-9]+$/.test(sha) && sha.length === commit.length);
+  function unchanged() {
+    requireValid(process.cwd() === repo && !worktree(name) &&
+      git(repo, "rev-parse", "HEAD", "refs/heads/" + name).toString() === sha + "\n" + commit + "\n" &&
+      !lstatSync(path, { throwIfNoEntry: false }));
+    return true;
+  }
+  unchanged();
+  const from = entries(repo, sha);
+  const to = delivery(repo, sha, commit);
+  let size = 0;
+  function read(entry) {
+    if (!entry) return null;
+    const bytes = git(repo, "cat-file", "blob", entry.slice(7));
+    size += bytes.length;
+    requireValid(size <= maxTotal && bytes.length <= maxFile && !bytes.includes(0));
+    return utf8.decode(bytes);
+  }
+  const files = [];
+  for (const file of [...new Set([...from.keys(), ...to.keys()])].sort()) {
+    const a = from.get(file), b = to.get(file);
+    if (a === b) continue;
+    requireValid(files.length < 64);
+    files.push({ path: file, before: read(a), after: read(b),
+      beforeMode: a?.slice(0, 6) ?? null, afterMode: b?.slice(0, 6) ?? null });
+  }
+  const hash = digest([sha, files]);
+  requireValid(files.length && hash === job.candidate);
+  unchanged();
+  function proposal({ edit, testFile }) {
+    requireValid(files.length === 1 && files[0].path === edit && files[0].afterMode === "100644" &&
+      from.get(testFile)?.startsWith("100644 ") && to.get(testFile) === from.get(testFile));
+    return digest([job.workspace, edit, files[0].after, testFile, read(from.get(testFile))]);
+  }
+  return { hash, files, unchanged, proposal };
 }

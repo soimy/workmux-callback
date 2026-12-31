@@ -1,5 +1,6 @@
 import { closeSync, openSync, readSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
+import { digest } from "./local-policy.mjs";
 
 const counters = () => ({ calls: 0, uncached: 0, output: 0 });
 const count = n => Number.isSafeInteger(n) && n >= 0;
@@ -80,9 +81,35 @@ export function replayUsage(file) {
       add(stats.total, row);
       if (t.bucket) add(t.bucket, row);
     }
-    for (const t of turns.values()) if (!t.matched) stats.missingTurns++;
+    stats.workerTurns = [];
+    stats.validWakes = [];
+    for (const t of turns.values()) {
+      if (!t.matched) stats.missingTurns++;
+      else if (t.role === "worker") stats.workerTurns.push(digest([t.thread, t.turn]));
+      else if (t.bucket === stats.callbacks.valid) stats.validWakes.push(digest(t.batch));
+    }
+    stats.workerTurns.sort();
+    stats.validWakes.sort();
     return stats;
   } finally {
     db.close();
   }
+}
+
+// A running turn can already have responses. A closed turn must have them.
+export function usageCovered(usage, { workers, running = [], wakes, floor = 0 }) {
+  function covered(expected, actual, calls, optional = []) {
+    if (!Array.isArray(actual) || !count(calls) || calls < actual.length) return false;
+    const seen = new Set(actual);
+    const allowed = new Set([...expected, ...optional]);
+    return seen.size === actual.length && allowed.size === expected.length + optional.length &&
+      expected.every(id => seen.has(id)) && actual.every(id => /^[a-f0-9]{64}$/.test(id) && allowed.has(id));
+  }
+  return usage?.incomplete === 0 && usage.missingTurns === 0 && usage.unmatched?.calls === 0 &&
+    covered(workers, usage.workerTurns, usage.worker?.calls, running) &&
+    covered(wakes, usage.validWakes, usage.coordinator?.calls) && usage.coordinator.calls >= floor;
+}
+
+export function cleanCallbacks(usage) {
+  return usage.progress === 0 && ["late", "expired", "unknown"].every(k => usage.callbacks?.[k]?.calls === 0);
 }

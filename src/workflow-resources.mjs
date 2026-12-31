@@ -148,9 +148,13 @@ export function reconcileJob(db, ctx, expected) {
   return atomic(db, () => {
     current(db, ctx, job, "release", "running", "idle", "closing");
     view?.unchanged();
-    if (job.state === "running")
+    if (job.state === "running") {
       db.prepare("INSERT INTO rounds VALUES(?,?,?,?,?,?,?,?)").run(job.repo, job.id, job.attempt,
         job.generation, job.worker, candidate, view?.hash ?? null, seen.proof);
+      const { viewer, turn, pid } = job.handle;
+      if (viewer && (turn || pid)) db.prepare("INSERT INTO flow_checks VALUES(?,'turn',?)")
+        .run(job.attempt, JSON.stringify(digest([viewer, turn ?? pid])));
+    }
     const closed = seen.gone === true && (!job.tree || seen.released === true);
     const state = closed ? "closed" : job.state === "closing" ? "closing" : "idle";
     return save(db, job, { state, busy: false, window: !closed,
