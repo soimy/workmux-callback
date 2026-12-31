@@ -30,8 +30,9 @@ export function loadPolicy(kind) {
     return JSON.parse(readFileSync(file(kind), "utf8"));
 }
 
-export function privateDirectory() {
+export function privateDirectory(create = true) {
   if (!privatePath(dir, true)) {
+    if (!create) throw new Error("Missing private directory.");
     mkdirSync(dir, { mode: 0o700, recursive: true });
     if (!privatePath(dir, true)) throw new Error("Missing private directory.");
   }

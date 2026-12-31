@@ -3,6 +3,10 @@ import { checkInbox } from "./tickets.mjs";
 
 export function checkDatabase(path, create, kind) {
   checkInbox(create);
+  checkDatabaseFiles(path, create, kind);
+}
+
+export function checkDatabaseFiles(path, create, kind) {
   for (const suffix of ["", "-journal", "-wal", "-shm"]) {
     const stat = lstatSync(path + suffix, { throwIfNoEntry: false });
     if (!stat && !suffix) {
