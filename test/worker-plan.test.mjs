@@ -146,3 +146,12 @@ test("audit chains reserve unique reviewers and at most one separately named rep
     assert.throws(() => parsePlan("run", { ...options, audit }));
   assert.throws(() => parsePlan("run", { ...opt, steps: Array.from({ length: 32 }, (_, i) => "t" + i).join(","), audit: "t1+test" }));
 });
+
+test("a four-part audit chain accepts 32 total names and rejects 33", () => {
+  const steps = Array.from({ length: 29 }, (_, i) => "s" + i).join(",");
+  const audit = "s0+review+fix+recheck";
+  const plan = parsePlan("max", { ...options, steps, audit }, 0);
+  assert.equal(plan.steps.length, 29);
+  assert.deepEqual(plan.audits, [["s0", "review", "fix", "recheck"]]);
+  assert.throws(() => parsePlan("max", { ...options, steps: steps + ",s29", audit }, 0));
+});
