@@ -3,7 +3,7 @@ import { cli, run, uuid } from "./runtime.mjs";
 import { digest } from "./local-policy.mjs";
 import { bindingID, local, read, worker, workerDecision } from "./worker-state.mjs";
 import { checkInbox, requireCoordinator } from "./tickets.mjs";
-import { takenOver } from "./worker-cleanup.mjs";
+import { planBlocked } from "./worker-cleanup.mjs";
 import { activeReceipt, evidence } from "./worker-receipt.mjs";
 import { interactiveSnapshot } from "./development.mjs";
 import { candidateSnapshot } from "./worker-candidate.mjs";
@@ -16,7 +16,7 @@ function peer(t, id) {
   const other = worker(id);
   requireAudit(other && other.attempt !== t.attempt && other.session === t.session &&
     other.thread === t.thread && other.binding === t.binding && other.plan === t.plan &&
-    isDeepStrictEqual(other.chain, t.chain) && !takenOver(other));
+    isDeepStrictEqual(other.chain, t.chain) && !planBlocked(other));
   return other;
 }
 
@@ -31,18 +31,18 @@ function capture(author, commit, decision) {
   const previous = author.pin && linked(author);
   const p = read(author.id + ".progress");
   requireAudit(author.workspace?.name && p?.attempt === author.attempt && p.report?.checked === true &&
-    isDeepStrictEqual(workerDecision(author), decision) && !takenOver(author) && p.state === "pending-review" &&
+    isDeepStrictEqual(workerDecision(author), decision) && !planBlocked(author) && p.state === "pending-review" &&
     run("git", ["rev-parse", "HEAD"]).trim() === author.workspace.sha);
-  requireAudit(evidence(author, p));
+  requireAudit(evidence(author, p, decision));
   if (author.edits) requireAudit(interactiveSnapshot(author, commit) === read(author.id + ".tested")?.check?.hash);
   const snap = candidateSnapshot(author, commit);
   const pin = { id: author.id, attempt: author.attempt, base: author.workspace.sha,
     candidate: digest([snap.hash, proof(author, p)]) };
   function current() {
     previous?.current();
-    requireAudit(isDeepStrictEqual(worker(author.id), author) && !takenOver(author) &&
+    requireAudit(isDeepStrictEqual(worker(author.id), author) && !planBlocked(author) &&
       isDeepStrictEqual(workerDecision(author), decision) && isDeepStrictEqual(read(author.id + ".progress"), p) &&
-      evidence(author, p) && pin.candidate === digest([snap.hash, proof(author, p)]));
+      evidence(author, p, decision) && pin.candidate === digest([snap.hash, proof(author, p)]));
     snap.unchanged();
   }
   current();
@@ -62,7 +62,7 @@ function reviewed(author, view, expected) {
     reviewer.pane !== author.pane && reviewer.window !== author.window && evidence(reviewer, p));
   const current = view.current;
   view.current = () => {
-    requireAudit(!takenOver(reviewer) && isDeepStrictEqual(worker(reviewer.id), reviewer) &&
+    requireAudit(!planBlocked(reviewer) && isDeepStrictEqual(worker(reviewer.id), reviewer) &&
       isDeepStrictEqual(workerDecision(reviewer), d) && isDeepStrictEqual(read(reviewer.id + ".progress"), p) &&
       evidence(reviewer, p));
     current();
@@ -153,7 +153,7 @@ export function checkAudit(t, commit, final = false) {
       return () => {
         view.current();
         requireAudit(isDeepStrictEqual(worker(t.id), t) && isDeepStrictEqual(read(t.id + ".progress"), p) &&
-          evidence(t, p) && !takenOver(t) && !workerDecision(t));
+          evidence(t, p) && !planBlocked(t) && !workerDecision(t));
       };
     }
   } else if (final) {

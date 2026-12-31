@@ -12,7 +12,7 @@ import { parseEvent } from "./headless.mjs";
 import { block, run, uuid } from "./runtime.mjs";
 import { rexSession, workerWindow } from "./worker-label.mjs";
 import { checkWorkspace, checkWorkspaceLocation } from "./workspace.mjs";
-import { bindingID, read, worker, workerDecision } from "./worker-state.mjs";
+import { bindingID, receiptCurrent, worker } from "./worker-state.mjs";
 import { WorkerFailure } from "./worker-failure.mjs";
 
 const tui = "@deepseek-harness-tui/dsh-tui";
@@ -526,7 +526,7 @@ export function dstTurn(t, id, text, originals) {
   return done ? answer.text : undefined;
 }
 
-export function dstReceipt(t, progress, applied = false) {
+export function dstReceipt(t, progress, applied = false, verified) {
   if (t.edits !== undefined) validateEdits(t.edits, t.testFile);
   requireFact(applied === false || (applied === true && t.edits && progress.accepted));
   requireFact(t.interactive === true && t.agent === "dst" && t.sandbox === "read-only" &&
@@ -575,7 +575,7 @@ export function dstReceipt(t, progress, applied = false) {
   const reservation = Object.fromEntries(Object.entries(t).filter(([key, value]) =>
     key !== "recheck" && value !== undefined));
   requireFact(isDeepStrictEqual(worker(t.id), reservation) && bindingID() === t.binding &&
-    !read(t.id + ".intent") && !workerDecision(t), "inactive");
+    receiptCurrent(t, verified), "inactive");
   requireFact(fileVersion(lstatSync(file, { bigint: true })) === version, "turn-changed");
   return {
     accepted: { ...accepted, length: text.length, prefix }, proof, state,

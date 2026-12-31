@@ -85,7 +85,7 @@ const composerColors = new RegExp(String.raw`^\x1b\[0m(\x1b\[38;2;${rgb}\x1b\[48
 
 function idleRgbComposer(rows, prompt) {
   // Only the observed width and footer combinations are known to be idle.
-  const widths = { 5: [141], 6: [49, 80] }[rows.length - prompt];
+  const widths = { 5: [80, 124, 141], 6: [49, 80] }[rows.length - prompt];
   const colors = composerColors.exec(rows[prompt - 1])?.[1];
   if (!widths || !colors) return false;
   const base = `\x1b[0m${colors}`;
@@ -98,30 +98,38 @@ function idleRgbComposer(rows, prompt) {
   return rows[prompt - 1] === edge && rows[prompt] === middle && rows[prompt + 1] === edge;
 }
 
-// Only the idle composer renders its placeholder dim. Unknown layouts retain the pane.
 export function idleWorker(agent, pid, verifiedAt) {
+  return idleWorkerProcess(agent, pid, verifiedAt) && idleComposer(agent);
+}
+
+export function idleWorkerProcess(agent, pid, verifiedAt) {
   const primary = block(agent, "program_status").records.filter((r) => !r.id);
   if (primary.length !== 1 || primary[0].app !== "codex") return false;
   const [record] = primary;
   const { child, foreground } = block(agent, "process");
-  if (
-    (record.state !== "done" && !(record.state === "idle" && agent.status === "done")) ||
-    record.owner?.pid !== pid ||
-    !(Date.parse(record.updated_at) <= verifiedAt) ||
-    ![child, foreground].every(
+  return (
+    (record.state === "done" || (record.state === "idle" && agent.status === "done")) &&
+    record.owner?.pid === pid &&
+    Date.parse(record.updated_at) <= verifiedAt &&
+    [child, foreground].every(
       (p) =>
         p?.name === "codex" &&
         p.pid === pid &&
         p.user_id === process.getuid() &&
         p.cwd === agent.workdir,
     )
-  )
-    return false;
+  );
+}
+
+// Only the idle composer renders its placeholder dim. Unknown layouts retain the pane.
+export function idleComposer(agent) {
   const screen = block(agent, "format", { format: "vt", trim: true, max_bytes: 65536 });
   const rows = screen.content?.split(/\r?\n/);
   const prompt = rows?.findLastIndex((row) => row.includes("›"));
   return (
     screen.id == null &&
+    (screen.eof === undefined || screen.eof === true) &&
+    (screen.truncated === undefined || screen.truncated === false) &&
     prompt > 0 &&
     [4, 5, 6].includes(rows.length - prompt) &&
     ((rows[prompt] === "\x1b[0m\x1b[1m›\x1b[0m \x1b[0m\x1b[2mAsk Codex to do anything\x1b[0m" &&

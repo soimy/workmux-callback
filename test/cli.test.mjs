@@ -727,7 +727,9 @@ function workerProject(t) {
       const workdir=t?.workspace?.path;
       if(name==="workmux" && args[0]==="status"){
         const a={project_path:root, agent_kind:"codex",pane_id:f.pane, workdir,worktree:t?.workspace?.name||"main",
-          branch:t?.workspace?.name||"main",status:f.status,window_name:f.agentLabel??t?.label};
+          branch:t?.workspace?.name||"main",status:f.status,window_name:f.agentLabel??t?.label,
+          updated_ts:f.age===undefined?Math.floor(t?.started/1000):Math.floor(Date.now()/1000)-f.age,
+          elapsed_secs:f.age??(Math.floor(Date.now()/1000)-Math.floor(t?.started/1000))};
         const agents=(!t?.pane&&!f.recovered)||f.missing||closed()?[]:[a];
         if(f.duplicateAgent) agents.push({...a});
         if(f.sibling) agents.push({...a,pane_id:f.sibling,window_name:"other"});
@@ -775,6 +777,10 @@ function workerProject(t) {
           return json({foreground:child,child});
         }
         if(args.includes("format")){
+          if(f.swapListener){
+            const marker=join(folder,"worker-listener");
+            fs.writeFileSync(marker,json({...JSON.parse(fs.readFileSync(marker)),session:"session:"+f.thread}));
+          }
           const prompt="\\x1b[0m\\x1b[1m›\\x1b[0m \\x1b[0m"+(f.input?"":"\\x1b[2m")+"Ask Codex to do anything\\x1b[0m";
           return json({content:["────────",prompt,"────────","status","help"].join("\\r\\n")});
         }
@@ -1670,6 +1676,62 @@ test("Worker cleanup waits across listener restart and removes only the exact pa
   assert.equal(f.lines("launches").length, 1);
 });
 
+test("A young done record defers a due cleanup without taking over the Worker", async (t) => {
+  const f = await finishedWorker(t, "--auto-cleanup", "--delay", "1");
+  f.update({ age: 0 });
+  f.verify();
+  await delay(2000);
+  assert.equal(f.lines("closes").length, 0);
+  assert.equal(existsSync(join(f.inbox, "draft-docs.intent")), false);
+  assert.equal(f.status().state, "completed");
+  f.update({ age: 1 });
+  await until(() => existsSync(join(f.home, "closed")));
+  assert.equal(f.lines("closes").length, 1);
+});
+
+test("Native cleanup requires explicit engine selection and is independent from watch", (t) => {
+  const f = workerProject(t);
+  assert.throws(() => f.terminal("enable", "--auto-review", "--include", "dst"), /include/);
+  for (const bad of ["", "dst,dst", "codex", "agy,", "any"])
+    assert.throws(() => f.terminal("enable", "--auto-cleanup", "--include", bad), /include/);
+  f.terminal("enable", "--auto-cleanup", "--include", "agy,dst");
+  assert.deepEqual(f.terminal("policy").include, ["agy", "dst"]);
+  assert.equal(f.terminal("enable", "--auto-cleanup").include, undefined);
+});
+
+test("Worker sweep stops if the listener changes during the screen read", async t => {
+  const f = await finishedWorker(t, "--auto-review");
+  f.verify();
+  f.terminal("enable", "--auto-cleanup", "--delay", "1");
+  f.update({ swapListener: true });
+  await delay(1500);
+  assert.equal(f.terminal("sweep", "draft-docs")[0].resource.reason, "listener-changed");
+  assert.equal(f.lines("closes").length, 0);
+});
+
+test("Only the maintainer can sweep an explicit list of older completed local Workers", async (t) => {
+  const f = await finishedWorker(t, "--auto-review");
+  f.verify();
+  f.terminal("enable", "--auto-cleanup", "--delay", "1");
+  assert.throws(() => f.cmd("sweep"), /maintainer/);
+  assert.throws(() => f.terminal("sweep", "draft-docs,draft-docs"));
+  assert.throws(() => f.terminal("sweep", "draft-docs,unknown"));
+  await delay(1500);
+  assert.equal(f.status().resource.reason, "automatic-cleanup-disabled");
+  const list = () => f.terminal("resources", "--session", f.config.sid);
+  assert.throws(() => f.terminal("resources", "--session", "other"));
+  const inventory = list();
+  assert.deepEqual(inventory.map((w) => w.id), ["draft-docs"]);
+  assert.equal(inventory[0].resource.reason, "automatic-cleanup-disabled");
+  assert.doesNotMatch(JSON.stringify(inventory), /"report"|"attempt"|"checks"|"workspace"|"pane"/);
+  assert.equal(f.lines("closes").length, 0);
+  assert.equal(f.terminal("sweep", "draft-docs")[0].resource.state, "cleaned");
+  assert.deepEqual(list(), []);
+  assert.equal(f.lines("closes").length, 1);
+  assert.equal(f.terminal("sweep", "draft-docs")[0].resource.state, "cleaned");
+  assert.equal(f.lines("closes").length, 1);
+});
+
 test("Worker labels cannot be substituted in the reservation and the live tab together", async (t) => {
   const f = await finishedWorker(t);
   f.verify();
@@ -2170,6 +2232,21 @@ async function plannedFixture(t, { automatic = false, queued = true, steps = "dr
     db.exec(${JSON.stringify(sql)});db.close();`);
   return { ...f, call, dispatch, stop, wake, db };
 }
+
+test("a terminal resource hold freezes ordinary dependencies without a manual keep", async t => {
+  const f = await plannedFixture(t, { steps: "draft-docs,audit:draft-docs" });
+  const { attempt } = f.dispatch("draft-docs");
+  await until(() => f.progress().delivery === "queued");
+  f.call("verify", "draft-docs", "--checks", "Reviewed");
+  const ready = () => f.call("pending", "sprint").steps[1].ready;
+  assert.equal(ready(), true);
+  const file = join(f.inbox, "draft-docs.resource");
+  writeFileSync(file, JSON.stringify({ attempt, automatic: true, state: "retained",
+    reason: "turn-or-evidence-changed" }), { mode: 0o600 });
+  assert.equal(ready(), false);
+  assert.throws(() => f.dispatch("audit"));
+  assert.equal(existsSync(join(f.inbox, "draft-docs.intent")), false);
+});
 
 test("planned Worker notification-only batches survive restart, overlapping claims and a late delivery", async (t) => {
   const f = await plannedFixture(t);

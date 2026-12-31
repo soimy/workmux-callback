@@ -48,7 +48,9 @@ const help = `workmux-callback · Workmux → Rex → Codex / agy / dst
   worker status|cancel TASK
   worker review NAME [--commit SHA]
   worker verify NAME --checks TEXT [--commit SHA]
-  worker enable [--auto-review] [--auto-cleanup [--delay SECONDS]]
+  worker enable [--auto-review] [--auto-cleanup [--delay SECONDS] [--include agy,dst]]
+  worker sweep NAME[,NAME...]
+  worker resources --session NAME|ID
   worker policy|disable
   worker keep|cleanup TASK
   github dispatch TASK --session NAME|ID --brief TEXT [--title TITLE] [--fix]
@@ -77,7 +79,7 @@ agy/dst Workers require --read-only or a Codex coordinator and an explicit edit/
 Only a verified DSH tool result may have a truncated body. agy allows one verified local miss followed by a fresh read.
 Native TUIs use read tools only. Local edits require explicit paths, a fixed test and worker apply.
 For agy specify --model gemini-4-neon-high. High is selected by the model ID.
-Choose --interactive or --headless explicitly for agy/dst. Never close these TUIs automatically.
+Choose --interactive or --headless explicitly for agy/dst. Native cleanup requires explicit worker enable --auto-cleanup --include.
 With a headless coordinator pass --thread ID to local worker commands at a maintainer terminal.
 Interactive dst uses a new worktree and isolated dsh-tui (default deepseek-flash, max).
 Worker dispatch requires the bound coordinator and live watch. Reuse the same task ID to inspect.
@@ -195,7 +197,9 @@ async function main() {
     const [action, id] = args;
     const allowed = {
       dispatch: ["plan", "session", "brief", "title", "read-only", "agent", "edit", "test-file", "interactive", "headless", "model", "effort"],
-      enable: ["auto-review", "auto-cleanup", "delay"],
+      enable: ["auto-review", "auto-cleanup", "delay", "include"],
+      sweep: [],
+      resources: ["session"],
       plan: ["steps", "minutes", "parallel", "audit"],
       next: [],
       inspect: [],
@@ -213,18 +217,18 @@ async function main() {
       verify: ["commit", "checks"],
     };
     if (
-      args.length !== (["policy", "enable", "disable"].includes(action) ? 1 : 2) ||
+      args.length !== (["policy", "enable", "disable", "resources"].includes(action) ? 1 : 2) ||
       !Object.hasOwn(allowed, action) ||
       Object.keys(v).some(
         (key) =>
           key !== "repo" &&
-          !(key === "thread" && !["policy", "enable", "disable", "plan", "pending", "collect", "next", "inspect", "ack"].includes(action)) &&
+          !(key === "thread" && !["policy", "enable", "disable", "plan", "pending", "collect", "next", "inspect", "ack", "sweep", "resources"].includes(action)) &&
           !allowed[action].includes(key),
       )
     )
       throw new Error(help);
     if (
-      ["agent", "model", "effort", "session", "test-file", "thread", "brief", "plan", "steps", "minutes", "parallel", "audit"].some(
+      ["agent", "model", "effort", "session", "test-file", "thread", "brief", "plan", "steps", "minutes", "parallel", "audit", "include", "delay"].some(
         (key) => tokens.filter((token) => token.kind === "option" && token.name === key).length > 1,
       )
     )

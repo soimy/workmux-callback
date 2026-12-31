@@ -8,7 +8,7 @@ import { cli, inbox, notify, queue, uuid } from "./runtime.mjs";
 import { requireCoordinator } from "./tickets.mjs";
 import { bindingID, local, read, worker, workerDecision, workerPolicy } from "./worker-state.mjs";
 import { completedAudit, checkAudit, pendingAcceptance } from "./worker-audit.mjs";
-import { takenOver } from "./worker-cleanup.mjs";
+import { planBlocked } from "./worker-cleanup.mjs";
 import { canStart, parsePlan } from "./worker-plan.mjs";
 
 const file = join(inbox, "worker-plans.sqlite");
@@ -131,7 +131,7 @@ function ready(view, id) {
 // A decision can be the last action before the coordinator ends a turn.
 // Wake only for work that is still available when the batch is claimed.
 function successors(view, t, decision) {
-  if (!view.active || takenOver(t) || !isDeepStrictEqual(workerDecision(t), decision)) return [];
+  if (!view.active || planBlocked(t) || !isDeepStrictEqual(workerDecision(t), decision)) return [];
   const index = t.chain?.indexOf(t.id);
   if (index === 1 || index === 3) {
     if (!needsMet(view.plan, view.states, t.chain[0])) return [];
@@ -184,7 +184,7 @@ function snapshot(db, key, name, thread, reviewId) {
         continue;
       }
     }
-    physical.set(t.id, takenOver(t) ? "retained" : final?.state ??
+    physical.set(t.id, planBlocked(t) ? "retained" : final?.state ??
       (p?.attempt === t.attempt && ["running", "pending-review", "pending-apply"].includes(p.state)
         ? p.state : "blocked"));
   }
@@ -225,7 +225,7 @@ function stepActive(db, key, t, review) {
     throw new Error("Unknown Worker plan reservation.");
   const { plan, active, states, allowed } = snapshot(db, key, t.plan, t.thread, review ? t.id : undefined);
   const chain = chainFor(plan, t.id);
-  return active && (t.policy ?? null) === plan.policy && !workerDecision(t) && !takenOver(t) &&
+  return active && (t.policy ?? null) === plan.policy && !workerDecision(t) && !planBlocked(t) &&
     isDeepStrictEqual(t.chain, chain) && (!chain || allowed.has(t.id)) &&
     needsMet(plan, states, chain?.[0] ?? t.id);
 }
@@ -246,7 +246,7 @@ export function deliverEvent(t, p) {
       throw new Error("Unconfirmed Worker event.");
     const plan = definition(db, key, t.plan);
     const decision = workerDecision(t);
-    if (plan.expired || takenOver(t) || Date.now() >= plan.deadline ||
+    if (plan.expired || planBlocked(t) || Date.now() >= plan.deadline ||
         (workerPolicy()?.id ?? null) !== plan.policy) return { delivery: "inactive" };
     if (decision && (!t.continuation || p.state !== "completed" || decision.event !== p.event ||
         !successors(snapshot(db, key, t.plan, t.thread), t, decision).length))
@@ -370,7 +370,7 @@ export function planCommand(action, id, options, thread, currentEvent) {
         const p = read(t.id + ".progress");
         if (!!t.continuation !== next || !!plan.audits !== next || plan.expired || row.invalid ||
             p?.attempt !== t.attempt || plan.policy !== policy || (t.policy ?? null) !== policy ||
-            takenOver(t) || plan.deadline <= Date.now()) continue;
+            planBlocked(t) || plan.deadline <= Date.now()) continue;
         const decision = workerDecision(t);
         if (decision) {
           if (next && decision.state === "completed" && decision.event === row.event)
@@ -394,7 +394,7 @@ export function planCommand(action, id, options, thread, currentEvent) {
         if (next && !stepActive(db, key, t, true)) continue;
         const latest = read(t.id + ".progress");
         if ((current?.id ?? null) !== policy || latest?.event !== p.event || latest.state !== p.state ||
-            latest.attempt !== t.attempt || workerDecision(t) || takenOver(t) ||
+            latest.attempt !== t.attempt || workerDecision(t) || planBlocked(t) ||
             plan.deadline <= Date.now() || member(row, thread).attempt !== t.attempt) continue;
         events.push({
           plan: t.plan, id: t.id, attempt: t.attempt, state: p.state,

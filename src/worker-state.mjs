@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { linkSync, rmSync, lstatSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { inbox, uuid } from "./runtime.mjs";
@@ -61,6 +62,18 @@ export function workerDecision(t) {
   return decision;
 }
 
+// Normal receipt collection stops at any decision. A post-verification read
+// must still see the exact completion that triggered the cleanup check.
+export function receiptCurrent(t, verified) {
+  const actual = workerDecision(t);
+  return !read(t.id + ".intent") && (verified === undefined
+    ? actual === undefined
+    : verified?.state === "completed" && isDeepStrictEqual(actual, verified));
+}
+
+const validEngines = (ids) => Array.isArray(ids) && ids.length > 0 &&
+  new Set(ids).size === ids.length && ids.every((id) => id === "agy" || id === "dst");
+
 // Replacing a policy never enrolls earlier attempts, even after a disable/enable cycle.
 export function workerPolicy(task) {
   try {
@@ -73,6 +86,7 @@ export function workerPolicy(task) {
       p.thread === requireCoordinator(task?.thread) &&
       typeof p.review === "boolean" &&
       typeof p.cleanup === "boolean" &&
+      (p.include === undefined || (p.cleanup && validEngines(p.include))) &&
       Number.isInteger(p.delay) &&
       p.delay >= 1 &&
       p.delay <= 86400
@@ -90,6 +104,9 @@ export function configureWorker(action, options) {
     if (!uuid.test(requireCoordinator())) throw new Error("Automation requires a Codex coordinator.");
     const review = !!options["auto-review"];
     const cleanup = !!options["auto-cleanup"];
+    const include = options.include?.split(",");
+    if (include && (!cleanup || !validEngines(include)))
+      throw new Error("Use --include agy,dst only with --auto-cleanup.");
     const delay = options.delay ?? "60";
     if (
       (!review && !cleanup) ||
@@ -106,11 +123,12 @@ export function configureWorker(action, options) {
       binding: bindingID(),
       review,
       cleanup,
+      include,
       delay: Number(delay),
     });
   }
   const p = workerPolicy();
   return p
-    ? { enabled: true, review: p.review, cleanup: p.cleanup, delay: p.delay }
+    ? { enabled: true, review: p.review, cleanup: p.cleanup, delay: p.delay, include: p.include }
     : { enabled: false };
 }

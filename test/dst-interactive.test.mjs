@@ -26,6 +26,7 @@ after(() => {
 });
 const { dstCommand, dstReceipt, dstRuntimeSupported, dstTurn } = await import("../src/dst-interactive.mjs");
 const { observeWorker } = await import("../src/worker-watch.mjs");
+const { evidence } = await import("../src/worker-receipt.mjs");
 const { keep } = await import("../src/worker-cleanup.mjs");
 const { bind, lock } = await import("../src/tickets.mjs");
 const { read, save } = await import("../src/worker-state.mjs");
@@ -851,6 +852,7 @@ nativeTest("dst CLI applies the authorized proposal, runs the fixed test and ver
   assert.equal(result.state, "completed");
   assert.equal(result.commit, commit);
   assert.equal(result.resource.reason, "interactive");
+  assert.equal(evidence(task, read("audit.progress"), read("audit.decision")), true);
 });
 
 nativeTest("dst watcher refuses a proposal that skipped an authorized target", (t) => {
@@ -990,6 +992,13 @@ nativeTest("Rex identity and a complete sole turn are both required through revi
   const result = verify();
   assert.equal(result.state, "completed");
   assert.equal(result.resource.reason, "interactive");
+  const confirmed = read("audit.decision");
+  const saved = read("audit.progress");
+  assert.equal(evidence(task, saved), false);
+  assert.equal(evidence(task, saved, confirmed), true);
+  assert.equal(evidence(task, saved, { ...confirmed, checks: "other" }), false);
+  write([...events, events[5]]);
+  assert.equal(evidence(task, saved, confirmed), false);
 });
 
 nativeTest("manual takeover denies review and verification and keeps the original pane", (t) => {

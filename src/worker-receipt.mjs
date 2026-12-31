@@ -257,7 +257,7 @@ export function parseReport(message, checked) {
   return validateReport(message, checked, []);
 }
 
-export function nativeReceipt(t, progress) {
+export function nativeReceipt(t, progress, verified) {
   const wait = t.agent === "agy" && progress.permissionWait;
   if (!t.interactive || !t.window || workerWindow(t, rexSession(t.session)) !== t.window)
     throw new WorkerFailure(wait ? "permission-interrupted" : "receipt-mismatch");
@@ -266,8 +266,8 @@ export function nativeReceipt(t, progress) {
   if (claim !== undefined && (!progress.proof || claim?.attempt !== t.attempt || claim.proof !== progress.proof))
     throw new WorkerFailure("receipt-mismatch");
   const turn = t.agent === "agy"
-    ? agyReceipt(t, progress.accepted, !!claim, wait)
-    : dstReceipt(t, progress, !!claim);
+    ? agyReceipt(t, progress.accepted, !!claim, wait, verified)
+    : dstReceipt(t, progress, !!claim, verified);
   if (!primaryMatches(primary, t.workspace.sha)) throw new WorkerFailure("workspace-changed");
   if (progress.proof && turn.proof !== progress.proof) throw new WorkerFailure("turn-changed");
   return turn;
@@ -362,16 +362,16 @@ export function runnerReport(t, r) {
   return report;
 }
 
-export function evidence(t, p) {
+export function evidence(t, p, verified) {
   try {
-    return matchesEvidence(t, p);
+    return matchesEvidence(t, p, verified);
   } catch {
     // Malformed private records and database errors can contain untrusted snippets.
     return false;
   }
 }
 
-function matchesEvidence(t, p) {
+function matchesEvidence(t, p, verified) {
   const a = p?.accepted;
   if (p?.attempt !== t.attempt || p.state !== "pending-review" ||
       p.failure || p.report?.passed !== true || !a)
@@ -379,7 +379,7 @@ function matchesEvidence(t, p) {
   let report;
   if (t.interactive) {
     if (t.pane !== p.pane || t.window !== p.window) return false;
-    const turn = nativeReceipt(t, p);
+    const turn = nativeReceipt(t, p, verified);
     if (turn.proof !== p.proof || turn.message === undefined) return false;
     report = nativeReport(t, p, turn.message);
   } else if (t.agent && t.agent !== "codex") {

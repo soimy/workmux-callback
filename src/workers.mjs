@@ -30,7 +30,8 @@ import { checkWorkspace, createWorkspace, worktree } from "./workspace.mjs";
 import { sensitive } from "./prompt.mjs";
 import { hash, evidence, nativeReceipt, nativeReport } from "./worker-receipt.mjs";
 import { failure, safeFailure, WorkerFailure } from "./worker-failure.mjs";
-import { checkTitle, claimLabel, labelBase, labelVersion, workerLabel } from "./worker-label.mjs";
+import { checkTitle, claimLabel, labelBase, labelVersion, rexSession, workerLabel, workerWindow } from "./worker-label.mjs";
+import { managedWorkers } from "./worker-watch.mjs";
 import { checkBase, withGitHubWorker } from "./github-worker.mjs";
 
 function owner(expected) {
@@ -647,7 +648,57 @@ function currentEvent(t, p) {
   return p.state === "blocked";
 }
 
+// Show only owned, still visible local tabs. Dashboard age alone grants no rights.
+function resources(target) {
+  if (!process.env.CODEX_THREAD_ID) operator();
+  checkInbox();
+  const thread = requireCoordinator(process.env.CODEX_THREAD_ID || undefined);
+  const binding = bindingID();
+  const session = rexSession(resolveSession(target));
+  if (!listener(session.session_id)) throw new Error("Expected the bound listener session.");
+  const result = [];
+  for (const t of managedWorkers(true)) {
+    if (!local.test(t.id) || uuid.test(t.id) || t.binding !== binding || t.thread !== thread ||
+        t.session !== session.session_id || !t.pane || !t.window ||
+        workerWindow(t, session) !== t.window) continue;
+    const { id, label, agent, state, delivery, resource: r } = summary(t);
+    result.push({ id, label, agent, state, delivery, foreground: session.active_window_id === t.window,
+      resource: { state: r.state, reason: r.reason, due: r.due } });
+  }
+  return result;
+}
+
+// One maintainer request, one set of pinned local attempts. No saved policy or
+// task is rewritten, and an old plan never gains execution or review rights.
+function sweep(list) {
+  operator();
+  checkInbox();
+  const policy = workerPolicy();
+  const names = list.split(",");
+  if (!policy?.cleanup || names.length > 32 || new Set(names).size !== names.length ||
+    names.some((name) => !local.test(name) || uuid.test(name)))
+    throw new Error("Expected enabled cleanup and up to 32 distinct local Worker names.");
+  const tasks = names.map((name) => {
+    const task = current(name, undefined, true);
+    const decision = workerDecision(task);
+    const live = listener(task.session);
+    if (!live || decision?.state !== "completed" ||
+        !Number.isSafeInteger(decision.verifiedAt))
+      throw new Error("Expected verified Workers in the bound listener session.");
+    return { task, decision, live };
+  });
+  return tasks.map(({ task, decision, live }) => {
+    const listenerCurrent = () => isDeepStrictEqual(listener(task.session), live);
+    if (!listenerCurrent() || !isDeepStrictEqual(workerPolicy(), policy))
+      throw new Error("Listener or policy changed during sweep.");
+    cleanup(task, decision, true, policy, listenerCurrent);
+    return { id: task.id, resource: resource(task, decision, undefined, policy) };
+  });
+}
+
 export async function workerCommand(action, id, options) {
+  if (action === "resources") return resources(options.session);
+  if (action === "sweep") return sweep(id);
   if (["policy", "enable", "disable"].includes(action)) return configureWorker(action, options);
   if (action === "inspect") return inspectCandidate(id, checkStep);
   if (["plan", "pending", "collect", "next", "ack"].includes(action))

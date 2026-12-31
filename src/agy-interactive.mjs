@@ -11,7 +11,7 @@ import { parseEvent } from "./headless.mjs";
 import { sensitive } from "./prompt.mjs";
 import { block, run, scopedAgents, state, uuid } from "./runtime.mjs";
 import { WorkerFailure } from "./worker-failure.mjs";
-import { bindingID, local, read, worker, workerDecision } from "./worker-state.mjs";
+import { bindingID, local, receiptCurrent, worker } from "./worker-state.mjs";
 import { rexSession, workerWindow } from "./worker-label.mjs";
 import { checkWorkspace, checkWorkspaceLocation } from "./workspace.mjs";
 
@@ -365,7 +365,7 @@ function transcript(t, text, done, applied) {
 }
 
 // Re-read the same PID's original files. The caller validates the message before publishing.
-export function agyReceipt(t, accepted, applied = false, wait) {
+export function agyReceipt(t, accepted, applied = false, wait, verified) {
   if (t.edits !== undefined) validateEdits(t.edits, t.testFile);
   requireEvidence(applied === false || (applied === true && accepted && t.edits));
   requireEvidence(!wait || !accepted, "permission-interrupted");
@@ -408,7 +408,7 @@ export function agyReceipt(t, accepted, applied = false, wait) {
   const original = Object.fromEntries(Object.entries(t).filter(([key, value]) =>
     key !== "recheck" && value !== undefined));
   requireEvidence(isDeepStrictEqual(worker(t.id), original) && bindingID() === t.binding &&
-    !read(t.id + ".intent") && !workerDecision(t), "inactive");
+    receiptCurrent(t, verified), "inactive");
   const proof = hash(text);
   return {
     accepted: { id, pid: owner.pid, identity, prefix: proof, length: text.length },
