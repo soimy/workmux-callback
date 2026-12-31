@@ -32,6 +32,8 @@ const help = `workmux-callback · Workmux → Rex → Codex / agy / dst
   watch  --session NAME|ID [--thread ID] [--include agy,dst] [--auto-choose] [--dry-run]
   collect BATCH
   advise TICKET 'ADVICE' [--choose N]
+  workflow authorize NAME PRIVATE_FILE | workflow revoke NAME
+  workflow submit NAME FILE | workflow revise NAME VERSION FILE
   worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] [--plan NAME] --interactive --agent agy --read-only --model gemini-4-neon-high [--effort high]
   worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] [--plan NAME] [--agent codex] [--read-only]
   worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] [--plan NAME] --headless --agent agy|dst --read-only
@@ -71,6 +73,7 @@ const help = `workmux-callback · Workmux → Rex → Codex / agy / dst
   github publish TASK --result TEXT (--review COMMENT|REQUEST_CHANGES | --commit SHA)
 
 Run from the primary Git checkout, or pass --repo PATH.
+Workflow grants are local maintainer actions for planning only. No dispatch or Git access.
 Only bind/rebind default to CODEX_THREAD_ID. Stop the listener before changing the binding.
 start/watch always use the saved coordinator. --thread only checks the binding.
 Codex uses queue --resume. agy/dst require explicit, idle IDs and only return advice.
@@ -196,6 +199,13 @@ async function main() {
     },
   });
   if (!command || v.help) return process.stdout.write(help + "\n");
+  if (command === "workflow") {
+    if (Object.keys(v).some(key => key !== "repo") ||
+        tokens.filter(token => token.kind === "option").length > 1) throw new Error("Invalid workflow options.");
+    useRepository(v.repo);
+    const { workflowCommand } = await import("../src/workflow-cli.mjs");
+    return process.stdout.write(JSON.stringify(workflowCommand(args)) + "\n");
+  }
   if (command === "worker") {
     const [action, id] = args;
     const allowed = {

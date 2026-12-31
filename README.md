@@ -77,6 +77,10 @@ workmux-callback worker pending guide
 
 需要独立审核并跨回合继续时，创建计划可加 `--audit draft+review+fix+recheck`。审核者用 `worker inspect` 只读核对固定候选。退回后在新工作树修复，复审通过并验收对应提交后才释放依赖。按[独立审核与续接](docs/setup.md#独立审核与续接)区分 `worker next` 和普通只读批次。无需 persistent 模式，监听器不会自行派发或提交。
 
+### R8 计划登记（开发版）
+
+完成[本机计划授权](docs/setup.md#r8-计划登记)后，原绑定协调员可用 `workflow submit NAME FILE` 提交计划，用 `workflow revise NAME VERSION FILE` 修订未开工步骤。配置不得扩大权限或预算。该入口不会派发、操作 Git 或切换现有监听器。
+
 ## 选择 Worker 引擎和执行方式
 
 按任务所需的工具、授权和数据范围选择 Codex、agy 或 dst。三者都要核实本轮接收、独立复现结论并记录验收结果。先确认相应模型服务可以处理项目内容。

@@ -4,6 +4,7 @@ import { candidateSnapshot } from "./worker-candidate.mjs";
 import { dependenciesCurrent, processEvent, reconcileEffect, workflowState } from "./workflow-events.mjs";
 import { acceptJob, enqueue, reconcileJob, resource, returnJob, startJob } from "./workflow-resources.mjs";
 import { reviewPacket, runCheck, validateGoal } from "./workflow-validation.mjs";
+import { resolveTeam } from "./workflow-config.mjs";
 
 function verified(ok) {
   if (!ok) throw new Error("Workflow executor requires local reconciliation.");
@@ -48,7 +49,8 @@ export function recoverDelivery(db, ctx, id) {
   reconcileEffect(db, ctx, id, intent => {
     const { action, attempt, task } = intent;
     const job = resource(db, task);
-    const step = workflowState(db, ctx).spec.steps.find(s => s.id === task);
+    const { spec } = workflowState(db, ctx);
+    const step = spec.steps.find(s => s.id === task);
     verified(["commit", "push"].includes(action) && job.attempt === attempt &&
       job.generation === intent.generation && job.candidate === intent.candidate &&
       ctx.check(job, "reconcile") === true && ctx.check(job, action) === true);
@@ -58,7 +60,7 @@ export function recoverDelivery(db, ctx, id) {
     const author = original(db, ctx, job);
     const review = original(db, ctx, resource(db, auditId(job)));
     const data = readChecks(db, job);
-    const check = validateGoal(ctx, step, { ...data, job, author, review, commit: sha, remote: null });
+    const check = validateGoal({ ...ctx, agents: spec.agents }, step, { ...data, job, author, review, commit: sha, remote: null });
     verified(check.action === "push");
     if (action === "push") verified(data.commit === sha && ctx.remote(job) === sha);
     check.guard();
@@ -73,14 +75,19 @@ export function recoverDelivery(db, ctx, id) {
 export function driveWorkflow(db, ctx, event) {
   const flow = workflowState(db, ctx);
   const { spec } = flow;
+  ctx = { ...ctx, agents: spec.agents, version: spec.version };
   verified(ctx.deadline === spec.deadline && ctx.repairs === spec.repairs && ctx.calls === spec.calls);
+  const team = step => spec.agents && resolveTeam(spec, step, ctx.capabilities());
   let poll;
   function evaluate(step, task) {
     const job = resource(db, step.id);
     const blocked = { level: 0, outcome: "blocked", action: null, candidate: job?.candidate ?? null,
       generation: job?.generation ?? 1, attempt: job?.attempt ?? task.revision, proof: digest(["missing", step.id]) };
-    if (!job) return task.started ? blocked : { ...blocked, outcome: "pass", action: "develop",
-      proof: digest([step.id, task.revision]) };
+    if (!job) {
+      if (task.started) return blocked;
+      team(step);
+      return { ...blocked, outcome: "pass", action: "develop", proof: digest([step.id, task.revision]) };
+    }
     verified(job.plan === ctx.plan && job.binding === ctx.binding && job.policy === ctx.policy);
     const peer = resource(db, auditId(job));
     const pending = [job, peer].find(j => j && !["closed", "accepted"].includes(j.state));
@@ -109,13 +116,14 @@ export function driveWorkflow(db, ctx, event) {
       verified(dependenciesCurrent(workflowState(db, ctx), step, recheck));
       const current = workflowState(db, ctx);
       const task = current.tasks[step.id];
-      verified(current.status === "active" && task.pending === intent.id &&
+      verified(current.spec.version === spec.version && current.status === "active" && task.pending === intent.id &&
         task.status === "uncertain" && task.revision === intent.revision &&
         ctx.check(current, action) === true && ctx.check(job ?? step, action) === true &&
         ctx.now() < Math.min(event.expires, current.spec.deadline));
     }
     authorize();
     if (action === "develop" || action === "review") {
+      team(step);
       const dev = action === "develop";
       const role = dev ? "developer" : "reviewer";
       enqueue(db, ctx, { id: dev ? step.id : auditId(job), role, template: step[role], worker: step[role] });
@@ -175,7 +183,8 @@ export function driveWorkflow(db, ctx, event) {
   function ready() {
     verified(dependenciesCurrent(workflowState(db, ctx), poll.step, recheck));
     const latest = workflowState(db, ctx);
-    verified(latest.status === "active" && latest.tasks[event.task].revision === event.revision &&
+    verified(latest.spec.version === spec.version && latest.status === "active" &&
+      latest.tasks[event.task].revision === event.revision &&
       ctx.check(pending, "reserve") === true && ctx.now() < Math.min(event.expires, ctx.deadline));
     if (pending.state === "queued") {
       const review = pending.role === "reviewer";
@@ -187,13 +196,24 @@ export function driveWorkflow(db, ctx, event) {
   }
   ready();
   if (pending.state === "queued") {
+    const agent = team(poll.step)?.[pending.role];
+    if (agent) ready();
+    let { limits } = ctx;
+    if (agent) {
+      const cap = (host, requested) => Number.isSafeInteger(host) ? Math.min(host, requested) : 0;
+      const plan = Object.fromEntries(Object.entries(spec.resources).map(([key, value]) =>
+        [key, cap(limits.plan[key], value)]));
+      const template = { ...limits.template, [pending.role]: cap(limits.template[pending.role], agent.concurrency) };
+      limits = { ...limits, plan, template };
+    }
     const launch = slot => {
       const candidate = slot.role === "reviewer" ? packet(db, ctx, job) : undefined;
+      const selected = team(poll.step)?.[slot.role];
       ready();
       verified(ctx.check(slot, "launch") === true);
-      return ctx.launch(slot, candidate);
+      return ctx.launch(slot, candidate, selected, poll.step);
     };
-    startJob(db, { ...ctx, launch }, pending.id, pending.attempt);
+    startJob(db, { ...ctx, limits, launch }, pending.id, pending.attempt);
   } else if (["running", "idle", "closing"].includes(pending.state) && ctx.observe(pending)?.ended)
     reconcileJob(db, ctx, pending);
 }

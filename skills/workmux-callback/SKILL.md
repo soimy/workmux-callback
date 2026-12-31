@@ -40,6 +40,11 @@ description: Connect a main Codex conversation to Workmux agents in Rex on macOS
 
 - 本地 Codex 的取消、失败、审核退回及计划过期另需维护者选择 `--auto-retire`，与 `--auto-cleanup` 一起启用，只适用新轮次。重新启用会替换旧策略。失败等待三倍延迟。不能仅凭 Dashboard 的 `done` 或计划过期回收。协调员可用 `worker resources --session SID --retire` 只读预检。仅维护者可在 Codex 外点名 `worker sweep NAME[,NAME...] --retire`。禁止代执行或把预检、关闭、取消当作验收。保留历史记录和工作树。
 
+## R8 计划登记
+
+- 仅在用户明确选用 R8、维护者已经在仓库外单独授权时，原绑定协调员可在主目录用可信 CLI 执行 `workflow submit NAME FILE` 或 `workflow revise NAME VERSION FILE`。核对版本、职责、数据范围、模型和剩余预算。缺少许可、能力不符、状态不明时停止，不切换引擎。
+- 不得替维护者执行 `workflow authorize` 或 `workflow revoke`，不得改私有库、回执、业务文件或操作 Git。计划登记不授权执行或切换日常监听器，也不能用旧版派发补做。
+
 ## 本地计划与批次
 
 - 用户要求编排本地任务时，先核对主目录、Codex 绑定、监听器 `plans: 1` 和获准的任务范围。可用 `worker plan NAME --steps a,b,c:a+b --minutes 60 --parallel 2` 登记依赖、时间与并发限制，实际参数按用户预算确定。步骤 ID 必须全新。每次 `worker dispatch` 显式加 `--plan NAME`，用 `worker pending NAME` 查看就绪项。计划不授权执行，不自动派发、应用、验收或提交。

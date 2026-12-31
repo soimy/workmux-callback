@@ -6,23 +6,43 @@ import { isDeepStrictEqual } from "node:util";
 import { digest } from "./local-policy.mjs";
 import { run } from "./runtime.mjs";
 import { candidateSnapshot } from "./worker-candidate.mjs";
-import { evidence, hash, retirementReceipt } from "./worker-receipt.mjs";
+import { evidence, hash, retirementReceipt, runnerRecord } from "./worker-receipt.mjs";
+import { snapshot } from "./development.mjs";
+import { checkInbox } from "./tickets.mjs";
 
 function requireProof(ok) {
   if (!ok) throw new Error("Workflow proof not confirmed.");
 }
 
-function turn({ task, progress, proof }, job) {
+function turn({ task, progress, proof }, job, commit) {
   requireProof(task.binding === job.binding && task.plan === job.plan && task.policy === job.policy &&
-    task.workflow === 1 && Number.isSafeInteger(task.generation) && task.generation > 0 && task.agent === "codex" && task.chain?.includes(task.id) &&
-    progress.report?.checked === true && proof && retirementReceipt(task, progress) === proof &&
-    evidence(task, progress));
+    task.workflow === 1 && Number.isSafeInteger(task.generation) && task.generation > 0 &&
+    task.chain?.includes(task.id) && progress.report?.checked === true && proof);
+  if (task.agent === "codex") requireProof(retirementReceipt(task, progress) === proof);
+  else {
+    requireProof(["agy", "dst"].includes(task.agent) && !task.interactive && task.model === "default" &&
+      task.edit && task.testFile && task.sandbox === "workspace-write" && progress.proof === proof);
+    checkInbox();
+    const runner = runnerRecord(task, progress.accepted);
+    requireProof(runner && digest(runner) === proof && runner.check?.exit === 0 &&
+      runner.check.hash === snapshot(task, commit));
+  }
+  requireProof(evidence(task, progress));
+}
+
+function template(ctx, step, role, task) {
+  if (!ctx.agents || !step[role]) return requireProof(task.agent === "codex");
+  const agent = ctx.agents[step[role]];
+  requireProof(agent.role === role && task.agent === agent.harness && task.model === agent.model &&
+    task.templateHash === digest(agent));
+  if (agent.permission === "proposal") requireProof(isDeepStrictEqual(step.files, [task.edit]) &&
+    isDeepStrictEqual(step.tests, [task.testFile]));
 }
 
 export function reviewPacket(job, author, commit) {
   requireProof(author.proof === job.proof && author.task.id === job.id &&
     author.task.attempt === job.attempt && author.task.generation === job.generation && author.task.worker === job.worker);
-  turn(author, job);
+  turn(author, job, commit);
   const view = candidateSnapshot(job, commit);
   requireProof(view.hash === job.candidate);
   const pin = { id: job.id, attempt: job.attempt, base: job.base, generation: job.generation,
@@ -117,7 +137,9 @@ export function validateGoal(ctx, step, seen) {
   let view;
   function guard() {
     requireProof(ctx.check(job, "validate") === true && job.worker === author.task.worker);
-    turn(author, job);
+    template(ctx, step, "developer", author.task);
+    turn(author, job, commit);
+    if (review) template(ctx, step, "reviewer", review.task);
     if (review) audit(job, author, review, commit);
     view?.unchanged();
   }
@@ -133,7 +155,8 @@ export function validateGoal(ctx, step, seen) {
       job.worker && job.worker === author.task.worker &&
       author.task.attempt === attempt && author.task.generation === job.generation && author.task.sandbox === "workspace-write" &&
       isDeepStrictEqual(author.task.workspace, job.workspace));
-    turn(author, job);
+    template(ctx, step, "developer", author.task);
+    turn(author, job, commit);
     level = 1;
     view = candidateSnapshot(job, commit);
     requireProof(view.hash === candidate && view.files.every(f => step.files.includes(f.path)));
@@ -144,6 +167,7 @@ export function validateGoal(ctx, step, seen) {
     if (!tested(job, step, "test", test)) return result("fail", "repair");
     level = 2;
     if (!review) return result("pass", "review");
+    template(ctx, step, "reviewer", review.task);
     const verdict = audit(job, author, review, commit);
     if (verdict === "changes") return result("fail", "repair");
     requireProof(verdict === "pass");

@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual as same } from "node:util";
 import { atomic } from "./private-db.mjs";
 import { digest } from "./local-policy.mjs";
 import { uuid } from "./runtime.mjs";
 import { parsePlan } from "./worker-plan.mjs";
+import { compileWorkflow } from "./workflow-config.mjs";
 
 const sources = ["user", "github", "validator", "resource", "budget", "timeout", "progress", "ack"];
 const actions = {
@@ -43,7 +45,47 @@ export function createFlow(db, ctx, spec) {
   flow.scope = digest([flow.repo, name, flow.binding, flow.policy]);
   atomic(db, () => {
     check(ctx, flow, "submit");
+    const ids = new Set(steps.map(s => s.id));
+    for (const row of db.prepare("SELECT data FROM flows WHERE repo=?").iterate(flow.repo))
+      requireFlow(JSON.parse(row.data).spec.steps.every(step => !ids.has(step.id)));
     db.prepare("INSERT INTO flows VALUES(?,?,?)").run(flow.repo, name, JSON.stringify(flow));
+  });
+}
+
+export function reviseFlow(db, ctx, text, grant, expected) {
+  return atomic(db, () => {
+    const flow = workflowState(db, ctx);
+    const old = flow.spec;
+    check(ctx, flow, "revise");
+    requireFlow(old.version === expected && ["active", "paused"].includes(flow.status) &&
+      !Object.values(flow.tasks).some(task => task.pending));
+    const spec = compileWorkflow(text, grant, old.started, expected + 1);
+    requireFlow(spec.name === old.name && spec.deadline > ctx.now() &&
+      ["deadline", "repairs", "supplements", "calls"].every(k => spec[k] <= old[k]) &&
+      Object.keys(spec.resources).every(k => spec.resources[k] <= old.resources[k]) &&
+      same(spec.agents, old.agents) && spec.steps.length === old.steps.length);
+    // Preserve serialized template hashes even if a coordinator reordered JSON keys.
+    spec.agents = old.agents;
+    db.prepare("INSERT INTO flow_versions VALUES(?,?,?)").run(flow.scope, old.version, JSON.stringify(flow));
+    for (const [i, step] of spec.steps.entries()) {
+      const prior = old.steps[i];
+      const task = flow.tasks[step.id];
+      requireFlow(step.id === prior.id && prior.needs.every(n => step.needs.includes(n)) &&
+        same(step.validators, prior.validators) &&
+        (spec.agents[step.developer].permission !== "workspace-write" ||
+          old.agents[prior.developer].permission === "workspace-write"));
+      if (task.started || task.status === "completed") {
+        step.version = prior.version;
+        requireFlow(same(step, prior));
+        if (task.status !== "escalate") continue;
+      }
+      task.revision = randomUUID();
+      delete task.evidence;
+      task.status = step.needs.every(dep => flow.tasks[dep].status === "completed") ? "ready" : "waiting";
+    }
+    flow.spec = spec;
+    save(db, ctx, flow);
+    return spec.version;
   });
 }
 
@@ -124,12 +166,13 @@ function pinResult(flow, step, result) {
     Number.isSafeInteger(generation) && generation > 0 && typeof attempt === "string" && attempt &&
     (candidate === null || /^[0-9a-f]{64}$/.test(candidate)) &&
     (outcome !== "pass" || action || (level === 3 && candidate)));
-  return { scope: flow.scope, task: step.id, upstream: digest(dependencies(flow, step)), version: flow.spec.version, policy: flow.policy,
+  return { scope: flow.scope, task: step.id, upstream: digest(dependencies(flow, step)), version: step.version ?? flow.spec.version, policy: flow.policy,
     validators: step.validators, generation, attempt, candidate, outcome, level, action, proof };
 }
 
 function observe(db, ctx, event, evaluate) {
   const flow = workflowState(db, ctx);
+  if (ctx.version !== undefined) requireFlow(ctx.version === flow.spec.version);
   const now = ctx.now();
   if (flow.status === "completed" && now >= flow.spec.deadline) return;
   if (flow.status === "expired" || now >= flow.spec.deadline) {
@@ -218,7 +261,8 @@ function pending(db, ctx, id) {
   requireFlow(row);
   const intent = JSON.parse(row.intent);
   const task = flow.tasks[intent.task];
-  requireFlow(intent.id === task.pending && intent.version === flow.spec.version);
+  const step = flow.spec.steps.find(s => s.id === intent.task);
+  requireFlow(intent.id === task.pending && intent.version === (step.version ?? flow.spec.version));
   return { flow, intent, task };
 }
 

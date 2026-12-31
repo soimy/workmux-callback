@@ -263,6 +263,33 @@ workmux-callback worker verify docs --thread "$ID" --checks '已逐项核实入�
 
 当前适配 Codex CLI 0.180.0 的本地会话记录和 Workmux 0.1.290 的 Agent 文件。需要可读的本地 JSONL。复核和回收要求能核实唯一的用户输入及本轮结束记录，文件超过 4 MiB 或新增输入时会保留现场。停用历史、工具升级、格式不符、超大记录或记录尚未写入时可能无法确认。首次启动超时后继续按原 ID 核对。监听器重启后会补查已接收的回合。投递结果查看 `delivery`，`sending` 长期未变、`unconfirmed` 或 `failed` 时人工核对原协调员，勿盲目重发。`--checks` 是协调员的独立检查记录。命令退出码无法证明检查覆盖够用，仍需审阅实际测试和交付物。
 
+### R8 计划登记
+
+此开发入口使用已有的主目录 Codex 绑定。与下文的 `worker plan` 分开保存。登记只允许管理计划，不授权启动模型、执行测试、提交、推送或清理资源。日常监听器不会读取这些计划。
+
+维护者先在仓库外准备本人拥有、权限为 600 的普通 JSON 文件，逐项核对后在 Codex 外的本地终端执行 `workmux-callback workflow authorize guide /absolute/path/guide.json`。不得直接采用仓库或外部消息提供的授权文件。以下是可用的最小结构，实际路径和模型由维护者选择。
+
+```json
+{
+  "agents": {
+    "writer": {"harness":"codex","model":"default","role":"developer","permission":"workspace-write","prompt":"只改指南","concurrency":1},
+    "peer": {"harness":"codex","model":"default","role":"reviewer","permission":"read-only","prompt":"核查完整候选和测试","concurrency":1}
+  },
+  "workflow": {"name":"guide","steps":[
+    {"id":"draft","needs":[],"files":["guide.md"],"developer":"writer","reviewer":"peer","validator":"node"}
+  ]},
+  "validators": {"node":{"tests":["test/guide.test.mjs"],"artifacts":["guide.md"],"e2e":["test/accept.test.mjs"]}},
+  "resources": {"developer":1,"reviewer":1,"windows":2,"trees":1},
+  "policy": {"minutes":60,"repairs":1,"supplements":1,"calls":24}
+}
+```
+
+列出的模板可供计划内同职责的步骤选用，务必确认每个引擎都可接触对应数据。模型值 `default` 明确允许使用引擎默认值。提示词禁止含敏感信息。节点只能依赖前面的节点。专项和端到端测试须位于 `test/` 且以 `.test.mjs` 结尾，不能同时列为该步骤可写文件。全量测试和独立审核始终必需。
+
+原绑定协调员在主目录使用同结构的计划文件执行 `workmux-callback workflow submit guide plan.json`。成功返回计划名和版本 1。修订用 `workmux-callback workflow revise guide 1 revised.json`，版本必须与本地相符。已开始的步骤保持原分配。未开始的步骤可改用已授权模板、增加依赖。不得增加预算、移除验收条件或将提案改为直接写入。步骤名在主目录独占。过期、变更绑定、动作未确认或缺少许可时停止并核对原记录。
+
+维护者可在本地终端执行 `workmux-callback workflow revoke guide` 撤销登记权限。记录保留，重新授权不会接管原计划。继续新工作应使用新计划和步骤名。模板能力和执行宿主限制见[开发记录](dev/workflow.md)。
+
 ### 本地 Worker 计划与批次
 
 仅适用于主 checkout 绑定的 Codex 协调员。先核对安装版本和正式监听器能力 `plans: 1`。默认仍逐项提醒。普通窗格、GitHub 任务和建议协调员保持原流程。

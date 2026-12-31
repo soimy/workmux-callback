@@ -121,6 +121,7 @@ function matchReceipt(task, id, items, reservation) {
     meta.cwd !== task.workspace.path ||
     !(Date.parse(meta.timestamp) >= task.started) ||
     !uuid.test(turn?.turn_id) ||
+    (task.workflow === 1 && task.model && task.model !== "default" && turn.model !== task.model) ||
     turn.cwd !== meta.cwd ||
     turn.approval_policy !== "never" ||
     turn.sandbox_policy?.type !== task.sandbox ||

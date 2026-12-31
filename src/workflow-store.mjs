@@ -14,6 +14,9 @@ export function workflowStore(readOnly = false) {
       CREATE TABLE IF NOT EXISTS flows (
         repo TEXT, plan TEXT, data TEXT NOT NULL, PRIMARY KEY(repo,plan)
       );
+      CREATE TABLE IF NOT EXISTS flow_versions (
+        scope TEXT, version INTEGER, data TEXT NOT NULL, PRIMARY KEY(scope,version)
+      );
       CREATE TABLE IF NOT EXISTS flow_events (
         scope TEXT, source TEXT, id TEXT, PRIMARY KEY(scope,source,id)
       );

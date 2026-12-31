@@ -60,6 +60,8 @@ function project(t, managed = false) {
     const reviewer = slot?.id ?? "audit";
     const inspect = "callback workflow inspect " + reviewer + " --repo local";
     task.workflow = 1;
+    const template = ctx.templates?.[task.worker];
+    if (template) Object.assign(task, { templateHash: digest(template), model: template.model });
     let packet;
     if (review) {
       packet = reviewPacket(job, seen.author);
@@ -75,7 +77,7 @@ function project(t, managed = false) {
     const rows = [
       { type: "session_meta", payload: { id, cwd: task.workspace.path, timestamp: date.toISOString() } },
       { type: "turn_context", payload: { turn_id: turn, cwd: task.workspace.path,
-        approval_policy: "never", sandbox_policy: { type: task.sandbox } } },
+        model: template?.model, approval_policy: "never", sandbox_policy: { type: task.sandbox } } },
       event({ type: "UserMessage", content: [{ type: "text", text: prompt }] }),
       event({ type: "CommandExecution", status: "completed", cwd: pathToFileURL(task.workspace.path).href,
         exit_code: 0, command: ["/bin/zsh", "-lc", review ? inspect : "node --test"],
@@ -207,7 +209,11 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
       if (deny === "pause") setFlowPaused(db, ctx, true);
       return { name, path, sha: target.sha };
     },
-    launch(slot, packet) {
+    launch(slot, packet, selected, planned) {
+      if (ctx.templates) {
+        assert.deepEqual(selected, ctx.templates[slot.worker]);
+        assert.equal(planned.id, "draft");
+      }
       launches.push(slot.role);
       const review = slot.role === "reviewer";
       let raw;
@@ -254,8 +260,23 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
       unmatched: { calls: 0 }, callbacks: { late: { calls: 0 }, expired: { calls: 0 }, unknown: { calls: 0 } },
       progress: 0 }),
   });
-  const spec = { version: 1, name: ctx.plan, deadline: ctx.deadline, repairs: 1, supplements: 1,
+  let spec = { version: 1, name: ctx.plan, deadline: ctx.deadline, repairs: 1, supplements: 1,
     calls: 24, steps: [{ ...step, needs: [], developer: "author", reviewer: "independent" }] };
+  if (!deny) {
+    const { compileWorkflow } = await import("../src/workflow-config.mjs");
+    const common = { harness: "codex", model: "explicit-model", prompt: "Only the assigned task", concurrency: 1 };
+    const agents = {
+      author: { ...common, role: "developer", permission: "workspace-write" },
+      independent: { ...common, role: "reviewer", permission: "read-only" },
+    };
+    ctx.templates = agents;
+    ctx.capabilities = () => Object.values(agents);
+    const config = { agents, resources: cap, policy: { minutes: 2, repairs: 1, supplements: 1, calls: 24 },
+      validators: { node: { tests: step.tests, e2e: step.e2e, artifacts: ["a"] } },
+      workflow: { name: ctx.plan, steps: [{ id: "draft", needs: [], files: step.files,
+        developer: "author", reviewer: "independent", validator: "node" }] } };
+    spec = compileWorkflow(JSON.stringify(config), config, ctx.deadline - 120000);
+  }
   createFlow(db, ctx, spec);
   const state = () => workflowState(db, ctx);
   for (let i = 1; i <= 25 && state().status !== "completed"; i++) {
@@ -328,5 +349,61 @@ test("a successor's independent reviewer has its own generation and pins the new
   seen.review.task.generation = 1;
   assert.equal(validate().action, "full");
   seen.review.task.pin.generation = 1;
+  assert.equal(validate().outcome, "blocked");
+});
+
+for (const agent of ["agy", "dst"]) test("a " + agent + " one-shot proposal needs its exact runner, model and tested bytes", async t => {
+  const { seen, ctx, step, job, check, record, validate, commit } = project(t);
+  const { snapshot } = await import("../src/development.mjs");
+  const { save } = await import("../src/worker-state.mjs");
+  const { runnerReport } = await import("../src/worker-receipt.mjs");
+  const { checkInbox } = await import("../src/tickets.mjs");
+  checkInbox(true);
+  const task = seen.author.task;
+  const developer = { harness: agent, permission: "proposal", role: "developer", model: "default",
+    prompt: "本轮目标", concurrency: 1 };
+  Object.assign(task, { agent, edit: "a", testFile: step.tests[0], model: "default", templateHash: digest(developer) });
+  step.developer = "author";
+  ctx.agents = { author: developer };
+  const accepted = { pid: 42, id: (agent === "dst" ? "session-" : "") + randomUUID() };
+  const runner = { ...accepted, attempt: task.attempt, agent, pane: task.pane, window: task.window,
+    promptHash: task.promptHash, report: { result: "checked", tests: "unit", passed: true },
+    check: { exit: 0, hash: snapshot(task) } };
+  function saveRunner() {
+    save("draft.runner", runner);
+    const proof = job.proof = digest(runner);
+    seen.author = { task, proof, progress: { accepted, attempt: task.attempt, proof, state: "pending-review",
+      report: runnerReport(task, runner) } };
+  }
+  saveRunner();
+  assert.equal(validate().action, "test");
+  task.model = "other";
+  assert.equal(validate().outcome, "blocked");
+  task.model = "default";
+  runner.check.hash = "e".repeat(64);
+  saveRunner();
+  assert.equal(validate().outcome, "blocked");
+  runner.check.hash = snapshot(task);
+  saveRunner();
+  seen.test = check("test");
+  seen.review = record(true);
+  assert.equal(validate().action, "full");
+  seen.full = check("full");
+  seen.commit = commit();
+  assert.equal(validate().action, "push");
+  save("draft.runner", { ...runner, pid: 43 });
+  assert.equal(validate().outcome, "blocked");
+});
+
+test("a configured Codex author must match the template and the raw turn model", t => {
+  const { ctx, seen, step, validate } = project(t);
+  step.developer = "author";
+  ctx.agents = { author: { harness: "codex", permission: "workspace-write", role: "developer",
+    model: "explicit-model", prompt: "author", concurrency: 1 } };
+  const task = seen.author.task;
+  task.templateHash = digest(ctx.agents.author);
+  task.model = "explicit-model";
+  assert.equal(validate().outcome, "blocked");
+  task.model = "default";
   assert.equal(validate().outcome, "blocked");
 });
