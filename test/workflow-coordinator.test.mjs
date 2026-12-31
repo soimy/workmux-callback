@@ -119,6 +119,9 @@ for (const agent of ["agy", "dst"]) test(agent + " coordinates submit and a rese
     assert.equal(id, thread);
     assert.ok(args.includes(agent === "agy" ? "--conversation" : "--session-id"));
     assert.match(text, /安排开发和审核/);
+    assert.match(text, /Workmux Callback · 公共规则/);
+    assert.match(text, /角色：协调员/);
+    assert.doesNotMatch(text, /角色：开发 Worker|角色：独立审核 Worker/);
     assert.doesNotMatch(text, /private.md|本轮目标|test.mjs/);
   }
 });
@@ -338,4 +341,65 @@ test("coordinator reservation checks " + fault, async t => {
     assert.equal(launches().length, fault === "expired after launch" ? 2 : 1);
     assert.equal(reservations(), fault === "expired after launch" ? 1 : 0);
   }
+});
+
+test("boundary grant coordinator decomposes a goal with brief, rejects out-of-scope files and revises with validator preserved", async t => {
+  const { host, config, authorize, launches } = project(t, "agy");
+  const { coordinateWorkflow } = await import("../src/workflow-coordinator.mjs");
+  t.after(() => { delete process.env.PLAN_STEPS; });
+  config.agents.writer.permission = "workspace-write";
+  config.workflow = { name: "docs", coordinator: "lead", allowedFiles: ["src/", "guide.md"], maxSteps: 4 };
+  authorize();
+  const ctx = { ...host(), goal: "给登录增加超时处理并更新指南" };
+  const db = workflowStore();
+  t.after(() => db.close());
+
+  // Sensitive goal must be rejected before launch.
+  await assert.rejects(coordinateWorkflow({ ...ctx, goal: "password leak" }));
+  assert.equal(launches().length, 0);
+
+  // Out-of-scope file proposal must be rejected and leave zero flows persisted.
+  process.env.PLAN_STEPS = JSON.stringify([
+    { id: "timeout", brief: "越界修改", needs: [], developer: "writer", reviewer: "peer",
+      files: ["outside.mjs"], validator: "node" },
+  ]);
+  await assert.rejects(coordinateWorkflow(ctx));
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM flows").get().n, 0);
+  // Clear unconfirmed initial reservation in test before retrying valid plan with fresh policy.
+  db.prepare("DELETE FROM flow_coordinates").run();
+  ctx.usage = () => ({ ...host().usage(), coordinator: { calls: launches().length - 1 } });
+
+  // Valid decomposition persists brief, files, and validator preset name.
+  process.env.PLAN_STEPS = JSON.stringify([
+    { id: "timeout", brief: "修改服务端和客户端超时", needs: [], developer: "writer", reviewer: "peer",
+      files: ["src/server.mjs", "src/client.mjs"], validator: "node" },
+    { id: "guide", brief: "补充超时说明", needs: ["timeout"], developer: "writer", reviewer: "peer",
+      files: ["guide.md"], validator: "node" },
+  ]);
+  const baseCalls = launches().length;
+  ctx.usage = () => ({ ...host().usage(), coordinator: { calls: launches().length - baseCalls } });
+  assert.deepEqual(await coordinateWorkflow(ctx), { plan: "docs", version: 1 });
+  assert.match(launches().at(-1).text, /给登录增加超时处理并更新指南/);
+  assert.match(launches().at(-1).text, /角色：协调员/);
+  const flow = workflowState(db, ctx);
+  assert.deepEqual(flow.spec.steps.map(s => s.id), ["timeout", "guide"]);
+  assert.equal(flow.spec.steps[0].brief, "修改服务端和客户端超时");
+  assert.equal(flow.spec.steps[0].validator, "node");
+  assert.deepEqual(flow.spec.steps[0].files, ["src/server.mjs", "src/client.mjs"]);
+
+  // Reserved revision echoes data.steps (proving validator is preserved in promptFor).
+  delete process.env.PLAN_STEPS;
+  let wake;
+  ctx.callsUsed = () => 1;
+  ctx.execute = intent => { wake = intent.id; return { id: wake, confirmed: true }; };
+  processEvent(db, ctx, { id: randomUUID(), source: "validator", task: "timeout", sequence: 1,
+    expires: Date.now() + 60000, revision: flow.tasks.timeout.revision }, () => ({
+    level: 1, action: "replan", outcome: "escalate", candidate: "a".repeat(64), proof: "b".repeat(64),
+    attempt: randomUUID(), generation: 1,
+  }));
+  assert.ok(wake);
+  ctx.usage = () => ({ ...host().usage(), coordinator: { calls: launches().length - baseCalls },
+    validWakes: launches().length - baseCalls === 2 ? [digest(wake)] : [] });
+  assert.deepEqual(await coordinateWorkflow(ctx, wake), { plan: "docs", version: 2 });
+  assert.equal(workflowState(db, ctx).spec.steps[0].validator, "node");
 });

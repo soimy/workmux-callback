@@ -4,7 +4,7 @@ import { atomic } from "./private-db.mjs";
 import { digest } from "./local-policy.mjs";
 import { uuid } from "./runtime.mjs";
 import { parsePlan } from "./worker-plan.mjs";
-import { compileWorkflow } from "./workflow-config.mjs";
+import { compileWorkflow, isBoundaryGrant } from "./workflow-config.mjs";
 
 const sources = ["user", "github", "validator", "resource", "budget", "timeout", "progress", "ack"];
 const actions = {
@@ -75,21 +75,40 @@ export function reviseFlow(db, ctx, text, grant, expected) {
     check(ctx, flow, "revise");
     requireFlow(old.version === expected && ["active", "paused"].includes(flow.status) &&
       !Object.values(flow.tasks).some(task => task.pending));
+    const boundary = isBoundaryGrant(grant);
     const spec = compileWorkflow(text, grant, old.started, expected + 1);
     requireFlow(spec.name === old.name && spec.coordinator === old.coordinator && spec.deadline > ctx.now() &&
       ["deadline", "repairs", "supplements", "calls"].every(k => spec[k] <= old[k]) &&
       Object.keys(spec.resources).every(k => spec.resources[k] <= old.resources[k]) &&
-      same(spec.agents, old.agents) && spec.steps.length === old.steps.length);
+      same(spec.agents, old.agents) && (boundary || spec.steps.length === old.steps.length));
     // Preserve serialized template hashes even if a coordinator reordered JSON keys.
     spec.agents = old.agents;
     db.prepare("INSERT INTO flow_versions VALUES(?,?,?)").run(flow.scope, old.version, JSON.stringify(flow));
+    const priorById = new Map(old.steps.map(s => [s.id, s]));
+    const nextIds = new Set(spec.steps.map(s => s.id));
+    if (boundary) {
+      for (const row of db.prepare("SELECT plan,data FROM flows WHERE repo=? AND plan<>?").iterate(flow.repo, spec.name))
+        requireFlow(JSON.parse(row.data).spec.steps.every(other => !nextIds.has(other.id)));
+      for (const prior of old.steps) {
+        const task = flow.tasks[prior.id];
+        if (task.started || task.status === "completed") requireFlow(nextIds.has(prior.id));
+        else if (!nextIds.has(prior.id)) delete flow.tasks[prior.id];
+      }
+    }
     for (const [i, step] of spec.steps.entries()) {
-      const prior = old.steps[i];
+      const prior = boundary ? priorById.get(step.id) : old.steps[i];
+      if (!prior) {
+        flow.tasks[step.id] = { revision: randomUUID(), sequences: {}, repairs: 0, supplements: 0,
+          status: step.needs.every(dep => flow.tasks[dep]?.status === "completed") ? "ready" : "waiting" };
+        continue;
+      }
       const task = flow.tasks[step.id];
-      requireFlow(step.id === prior.id && prior.needs.every(n => step.needs.includes(n)) &&
-        same(step.validators, prior.validators) &&
-        (spec.agents[step.developer].permission !== "workspace-write" ||
-          old.agents[prior.developer].permission === "workspace-write"));
+      if (!boundary) {
+        requireFlow(step.id === prior.id && prior.needs.every(n => step.needs.includes(n)) &&
+          same(step.validators, prior.validators) &&
+          (spec.agents[step.developer].permission !== "workspace-write" ||
+            old.agents[prior.developer].permission === "workspace-write"));
+      }
       if (task.started || task.status === "completed") {
         step.version = prior.version;
         requireFlow(same(step, prior));
@@ -97,8 +116,9 @@ export function reviseFlow(db, ctx, text, grant, expected) {
       }
       task.revision = randomUUID();
       delete task.evidence;
-      task.status = step.needs.every(dep => flow.tasks[dep].status === "completed") ? "ready" : "waiting";
+      task.status = step.needs.every(dep => flow.tasks[dep]?.status === "completed") ? "ready" : "waiting";
     }
+    if (boundary) requireFlow(spec.steps.some(step => flow.tasks[step.id].status !== "completed"));
     flow.spec = spec;
     finishCoordination(db, ctx, flow);
     save(db, ctx, flow);

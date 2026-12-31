@@ -8,7 +8,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync, mkdirSync, readFileSy
 const home = realpathSync(mkdtempSync(join(tmpdir(), "workflow-config-")));
 process.env.HOME = home;
 assert.equal(homedir(), home);
-const { compileWorkflow, selectAgent, resolveTeam } = await import("../src/workflow-config.mjs");
+const { compileWorkflow, coordinatorSession, validateGrant, selectAgent, resolveTeam } = await import("../src/workflow-config.mjs");
 const { createFlow, reviseFlow, workflowState, processEvent } = await import("../src/workflow-events.mjs");
 const { workflowStore } = await import("../src/workflow-store.mjs");
 
@@ -49,41 +49,152 @@ test("templates select the named authorized engine and model only when capabilit
   }
 });
 
-test("all 27 role assignments select the exact authorized templates, including teams without Codex", () => {
+test("all 27 role assignments pass with fixed multi-file workspace-write and fixed proposal without backend branching", () => {
   const backends = ["codex", "agy", "dst"];
-  for (const lead of backends) for (const developer of backends) for (const reviewer of backends) {
-    const { config } = fixture();
-    const { agents, workflow } = config;
-    workflow.coordinator = "lead";
-    agents.lead = { ...agents.peer, role: "coordinator", harness: lead, permission: "intent" };
-    agents.author.harness = developer;
-    agents.author.permission = developer === "codex" ? "workspace-write" : "proposal";
-    agents.peer.harness = reviewer;
-    const spec = compileWorkflow(JSON.stringify(config), config, 1);
-    assert.equal(spec.coordinator, "lead");
-    const caps = [agents.lead, agents.author, { ...agents.peer, receipt: "packet-v1" }];
-    assert.deepEqual(resolveTeam(spec, spec.steps[0], caps), {
-      coordinator: agents.lead, developer: agents.author, reviewer: agents.peer,
-    });
-    assert.throws(() => resolveTeam(spec, spec.steps[0], caps.slice(1)));
-    if (reviewer !== "codex") {
-      assert.throws(() => resolveTeam(spec, spec.steps[0], Object.values(agents)));
-      assert.throws(() => resolveTeam(spec, spec.steps[0], [...caps.slice(0, 2), { ...caps[2], model: "other" }]));
-    }
-    const grant = structuredClone(config);
-    for (const change of [
-      c => delete c.workflow.coordinator,
-      c => c.workflow.coordinator = "peer",
-      c => c.workflow.coordinator = ["lead"],
-      c => c.agents.lead.permission = "workspace-write",
-      c => c.agents.lead.concurrency = 2,
-    ]) {
-      const bad = structuredClone(config);
-      change(bad);
-      assert.throws(() => compileWorkflow(JSON.stringify(bad), grant, 1));
-      assert.throws(() => compileWorkflow(JSON.stringify(bad), bad, 1));
+  for (const permission of ["workspace-write", "proposal"]) {
+    for (const lead of backends) for (const developer of backends) for (const reviewer of backends) {
+      const { config } = fixture();
+      const { agents, workflow, validators } = config;
+      workflow.coordinator = "lead";
+      agents.lead = { ...agents.peer, role: "coordinator", harness: lead, permission: "intent" };
+      agents.author = { ...agents.author, harness: developer, permission };
+      agents.peer = { ...agents.peer, harness: reviewer, permission: "read-only" };
+      workflow.steps[0].files = ["src/a.mjs", "src/b.mjs"];
+      workflow.steps[0].brief = "同时修改服务端和客户端超时逻辑";
+      validators.node.tests = ["test/a.test.mjs", "test/b.test.mjs"];
+      const spec = compileWorkflow(JSON.stringify(config), config, 1);
+      assert.equal(spec.coordinator, "lead");
+      assert.equal(spec.steps[0].brief, "同时修改服务端和客户端超时逻辑");
+      const caps = [agents.lead, agents.author, agents.peer];
+      assert.deepEqual(resolveTeam(spec, spec.steps[0], caps), {
+        coordinator: agents.lead, developer: agents.author, reviewer: agents.peer,
+      });
+      // Missing any role capability or mismatched model/permission fails symmetrically for all backends.
+      assert.throws(() => resolveTeam(spec, spec.steps[0], caps.slice(1)));
+      assert.throws(() => resolveTeam(spec, spec.steps[0], [agents.lead, { ...agents.author, model: "other" }, agents.peer]));
+      assert.throws(() => resolveTeam(spec, spec.steps[0], [agents.lead, agents.author, { ...agents.peer, model: "other" }]));
+      const grant = structuredClone(config);
+      for (const change of [
+        c => delete c.workflow.coordinator,
+        c => c.workflow.coordinator = "peer",
+        c => c.workflow.coordinator = ["lead"],
+        c => c.agents.lead.permission = "workspace-write",
+        c => c.agents.lead.concurrency = 2,
+      ]) {
+        const bad = structuredClone(config);
+        change(bad);
+        assert.throws(() => compileWorkflow(JSON.stringify(bad), grant, 1));
+        assert.throws(() => compileWorkflow(JSON.stringify(bad), bad, 1));
+      }
     }
   }
+});
+
+test("boundary grants allow dynamic step decomposition with brief inside allowedFiles", t => {
+  const { config } = fixture();
+  const grant = {
+    ...config,
+    workflow: { name: "timeout", allowedFiles: ["src/", "README.md"], maxSteps: 4 },
+  };
+  const checked = validateGrant(JSON.stringify(grant), 1000);
+  assert.equal(checked.name, "timeout");
+
+  const plan = {
+    ...config,
+    workflow: {
+      name: "timeout",
+      steps: [
+        { id: "server", brief: "为服务端请求增加超时控制", needs: [], developer: "author", reviewer: "peer",
+          files: ["src/server.mjs", "src/client.mjs"], validator: "node" },
+        { id: "docs", brief: "补充超时参数说明", needs: ["server"], developer: "small", reviewer: "other",
+          files: ["README.md"], validator: "node" },
+      ],
+    },
+  };
+  const spec = compileWorkflow(JSON.stringify(plan), grant, 1000);
+  assert.equal(spec.steps.length, 2);
+  assert.equal(spec.steps[0].brief, "为服务端请求增加超时控制");
+
+  for (const mutate of [
+    p => p.workflow.steps[0].files = ["outside.mjs"],
+    p => p.workflow.steps[0].files = ["src-extra/a.mjs"],
+    p => p.workflow.steps[0].files = "src/server.mjs",
+    p => p.workflow.steps[0].files = [123],
+    p => p.agents = null,
+    p => p.workflow.steps[0].brief = "",
+    p => p.workflow.steps[0].brief = "contains password",
+    p => p.workflow.steps = Array.from({ length: 5 }, (_, i) => ({
+      id: "s" + i, needs: [], developer: "author", reviewer: "peer", files: ["README.md"], validator: "node",
+    })),
+  ]) {
+    const bad = structuredClone(plan);
+    mutate(bad);
+    assert.throws(() => compileWorkflow(JSON.stringify(bad), grant, 1000), /Invalid or unauthorized/);
+  }
+  assert.throws(() => validateGrant(JSON.stringify({ ...grant, agents: null }), 1000), /Invalid or unauthorized/);
+  assert.throws(() => validateGrant(JSON.stringify({ ...grant, workflow: { ...grant.workflow, allowedFiles: ["../x"] } }), 1000), /Invalid or unauthorized/);
+  assert.throws(() => coordinatorSession({ coordinator: "lead", agents: { lead: { harness: "agy" } } }, null), /Invalid or unauthorized/);
+  // Pinned-steps grant rejects adding an unauthorized brief.
+  const pinnedBad = structuredClone(config);
+  pinnedBad.workflow.steps[0].brief = "injected";
+  assert.throws(() => compileWorkflow(JSON.stringify(pinnedBad), config, 1000), /Invalid or unauthorized/);
+
+  const db = workflowStore();
+  t.after(() => db.close());
+  const ctx = {
+    binding: "orig", policy: "private", plan: "timeout", check: () => true, now: () => 2000,
+    execute: intent => ({ id: intent.id, confirmed: true }),
+  };
+  createFlow(db, ctx, spec);
+  // Register a sibling plan to verify cross-plan step ID collision is rejected on boundary revision.
+  const siblingPlan = {
+    ...config,
+    workflow: { name: "otherplan", steps: [
+      { id: "taken", needs: [], developer: "author", reviewer: "peer", files: ["README.md"], validator: "node" },
+    ] },
+  };
+  createFlow(db, { ...ctx, plan: "otherplan" }, compileWorkflow(JSON.stringify(siblingPlan), siblingPlan, 1000));
+
+  const flow = workflowState(db, ctx);
+  // Complete step "server" directly via a verified L3 pass, then test boundary revision constraints.
+  processEvent(db, ctx, { task: "server", sequence: 1, revision: flow.tasks.server.revision, source: "user",
+    expires: 5000, id: randomUUID() }, () => ({ outcome: "pass", action: null, attempt: "one", generation: 1,
+    candidate: "a".repeat(64), proof: "b".repeat(64), level: 3 }));
+  assert.equal(workflowState(db, ctx).tasks.server.status, "completed");
+
+  // Deleting all unstarted steps so only completed steps remain must be rejected (prevents active deadlock).
+  const onlyDone = structuredClone(plan);
+  onlyDone.workflow.steps = [plan.workflow.steps[0]];
+  assert.throws(() => reviseFlow(db, ctx, JSON.stringify(onlyDone), grant, 1));
+
+  // Cross-plan step ID collision must be rejected on revision.
+  const collide = structuredClone(plan);
+  collide.workflow.steps = [
+    plan.workflow.steps[0],
+    { id: "taken", brief: "撞名步骤", needs: ["server"], developer: "author", reviewer: "peer",
+      files: ["src/retry.mjs"], validator: "node" },
+  ];
+  assert.throws(() => reviseFlow(db, ctx, JSON.stringify(collide), grant, 1));
+
+  const revised = structuredClone(plan);
+  revised.workflow.steps = [
+    plan.workflow.steps[0],
+    { id: "extra", brief: "补充客户端重试", needs: ["server"], developer: "author", reviewer: "peer",
+      files: ["src/retry.mjs"], validator: "node" },
+  ];
+  assert.equal(reviseFlow(db, ctx, JSON.stringify(revised), grant, 1), 2);
+  const after = workflowState(db, ctx);
+  assert.deepEqual(after.spec.steps.map(s => s.id), ["server", "extra"]);
+  assert.equal(after.tasks.docs, undefined);
+  assert.equal(after.tasks.extra.status, "ready");
+
+  // Dropping a started/completed step must be rejected.
+  const dropStarted = structuredClone(revised);
+  dropStarted.workflow.steps = [
+    { id: "extra", brief: "补充客户端重试", needs: [], developer: "author", reviewer: "peer",
+      files: ["src/retry.mjs"], validator: "node" },
+  ];
+  assert.throws(() => reviseFlow(db, ctx, JSON.stringify(dropStarted), grant, 2));
 });
 
 test("config cannot introduce scripts, cycles, unknown presets, hidden commands or more authority", () => {
@@ -181,30 +292,35 @@ test("only a private terminal grant and the original coordinator can propose or 
   assert.equal(execFileSync("git", ["status", "--short"], options), "?? grant\n");
 });
 
-test("the executor refuses ambiguous authority, unobservable reviews and stale engine capabilities", () => {
+test("the executor refuses ambiguous authority, invalid models and unavailable engine capabilities", () => {
   const { config, grant, compile } = fixture();
   const make = () => Object.values(config.agents).map(a => ({ ...a }));
   const spec = compile();
   assert.equal(resolveTeam(spec, spec.steps[0], make()).developer.model, "default");
   assert.throws(() => resolveTeam(spec, spec.steps[0], make().slice(0,1)));
+  // Capability mismatch (missing or different model/permission) rejects any backend symmetrically.
   for (const name of ["small", "other"]) {
     const { role } = spec.agents[name];
     config.workflow.steps[0][role] = name;
     const next = compile();
-    assert.throws(() => resolveTeam(next, next.steps[0], make()));
+    assert.equal(resolveTeam(next, next.steps[0], make())[role].harness, spec.agents[name].harness);
+    assert.throws(() => resolveTeam(next, next.steps[0], make().filter(c => c.harness !== spec.agents[name].harness)));
     config.workflow.steps[0][role] = grant.workflow.steps[0][role];
   }
-  for (const harness of ["agy", "dst"]) {
+  for (const harness of ["codex", "agy", "dst"]) {
     config.agents.small.harness = harness;
-    config.agents.small.model = "default";
+    config.agents.small.model = "custom-model-v2";
+    config.agents.small.permission = "workspace-write";
     config.workflow.steps[0].developer = "small";
     const next = compileWorkflow(JSON.stringify(config), config, 1000);
     assert.equal(resolveTeam(next, next.steps[0], make()).developer.harness, harness);
+    assert.throws(() => resolveTeam(next, next.steps[0], make().map(c =>
+      c.model === "custom-model-v2" ? { ...c, model: "other" } : c)));
   }
   for (const invalid of [
     c => c.agents.peer.permission = "workspace-write",
     c => c.agents.author.prompt = "password",
-    c => c.agents.other.model = "unavailable",
+    c => c.agents.other.model = "bad model!",
     c => c.validators.node.script = "/bin/sh",
     c => c.workflow.steps[1].needs = ["guide"],
     c => c.workflow.steps[0].files = ["test/A.test.mjs"],

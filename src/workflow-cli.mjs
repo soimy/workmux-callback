@@ -2,13 +2,12 @@ import { randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { parseEvent } from "./headless.mjs";
 import { loadPolicy, operator, writePolicy } from "./local-policy.mjs";
 import { checkInbox, requireCoordinator } from "./tickets.mjs";
 import { bindingID, local } from "./worker-state.mjs";
 import { checkTitle } from "./worker-label.mjs";
 import { coordinator } from "./workflow-coordinator.mjs";
-import { compileWorkflow, coordinatorSession } from "./workflow-config.mjs";
+import { compileWorkflow, coordinatorSession, validateGrant } from "./workflow-config.mjs";
 import { createFlow, reviseFlow } from "./workflow-events.mjs";
 import { workflowStore } from "./workflow-store.mjs";
 import { workflowView, describe } from "./workflow-view.mjs";
@@ -55,12 +54,11 @@ export function workflowCommand(args) {
     const thread = requireCoordinator();
     const binding = bindingID();
     const text = readConfig(input, true);
-    const config = parseEvent(text);
-    const spec = compileWorkflow(text, config, Date.now());
-    requireLocal(!loadPolicy(kind) && spec.name === plan);
-    coordinatorSession(spec, thread);
+    const grant = validateGrant(text, Date.now());
+    requireLocal(!loadPolicy(kind) && grant.name === plan);
+    coordinatorSession(grant, thread);
     requireLocal(binding === bindingID() && thread === requireCoordinator());
-    writePolicy(kind, { thread, binding, id: randomUUID(), config, grants: ["submit", "revise", "show"] });
+    writePolicy(kind, { thread, binding, id: randomUUID(), config: grant.config, grants: ["submit", "revise", "show"] });
     return { plan, authorized: true };
   }
   if (action === "inspect" || action === "show") {

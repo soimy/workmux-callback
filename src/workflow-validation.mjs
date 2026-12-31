@@ -11,7 +11,6 @@ import { snapshot } from "./development.mjs";
 import { checkInbox } from "./tickets.mjs";
 import { cleanCallbacks, usageCovered } from "./workflow-usage.mjs";
 import { packetReceipt } from "./workflow-review.mjs";
-import { receiptFormat } from "./workflow-config.mjs";
 
 function requireProof(ok) {
   if (!ok) throw new Error("Workflow proof not confirmed.");
@@ -25,6 +24,7 @@ function turn({ task, progress, proof, transcript }, job, commit, packet, templa
     task.workflow === 1 && Number.isSafeInteger(task.generation) && task.generation > 0 &&
     progress.accepted.id.toLowerCase() !== task.thread.split(":").at(-1).toLowerCase() &&
     task.chain?.includes(task.id) && progress.report?.checked === true && proof);
+  // Verifiable receipt paths (M2 will replace legacy rollout/proposal checks with unified adapters).
   if (task.agent === "codex") requireProof(retirementReceipt(task, progress) === proof);
   else if (packet) {
     requireProof(["agy", "dst"].includes(task.agent) && !task.interactive && !task.edit && !task.edits);
@@ -48,7 +48,8 @@ export function checkTemplate(ctx, step, role, task) {
   const agent = ctx.agents[step[role]];
   requireProof(agent.role === role && task.agent === agent.harness && task.model === agent.model &&
     task.templateHash === digest(agent));
-  if (receiptFormat(agent) === "proposal") requireProof(isDeepStrictEqual(step.files, [task.edit]) &&
+  // Legacy single-file proposal check retained until M2 unified proposal/workspace-write adapters land.
+  if (agent.permission === "proposal") requireProof(isDeepStrictEqual(step.files, [task.edit]) &&
     isDeepStrictEqual(step.tests, [task.testFile]));
 }
 

@@ -16,7 +16,7 @@
 - [ ] **回调**　分看执行 `state/stage`、投递 `delivery` 和资源 `resource`。开窗不证明接收，`running` 只证明本轮已接收。`queued` 只证明入队，另核原协调员实收。普通通知只查状态，自动复核请求须带原 `--request` 轮次，仅限只读。
 - [ ] **交付**　`pending-review` 时由协调员用 `worker review TASK` 独立复核。开发查完整差异、未跟踪文件并复跑获准的 `node --test`、`git diff --check`。另获提交授权后，核对干净工作树、非空差异和对应提交，再用 `worker verify TASK --commit SHA --checks TEXT` 核对 `completed`。只读复现结论，省略提交。
 - [ ] **agy、dst**　`--include` 只扩展普通窗格监听。受管任务须[显式选择执行模式](../setup.md#多引擎接入与限制)。一次性 `--headless` 只读或限定单文件替换和指定 Node 测试。核对 `.runner` 的轮次、输入摘要、进程、会话和报告，开发另核沙箱退出码和内容摘要。单记 Dashboard 可见性，不能据此认定可接续对话。
-- [ ] **GitHub 可选回调**　另获授权后对照[交接](multi-agent-handoff.md#本仓库工作流)，用 `github status`、`github tasks` 核实路由及任务，单查 `Workmux-GitHub` 采集进程。按新事件分记采集、入队、实收、复核。
+- [ ] **GitHub 可选回调**　另获授权后对照[历史交接归档](archive/r1-r7-history.md)，用 `github status`、`github tasks` 核实路由及任务，单查 `Workmux-GitHub` 采集进程。按新事件分记采集、入队、实收、复核。
 
 ## R1 与 R1.5 · 隔离复验
 

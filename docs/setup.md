@@ -285,11 +285,11 @@ workmux-callback worker verify docs --thread "$ID" --checks '已逐项核实入�
 }
 ```
 
-列出的模板可供计划内同职责的步骤选用，务必确认每个引擎都可接触对应数据。模型值 `default` 明确允许使用引擎默认值。提示词禁止含敏感信息。节点只能依赖前面的节点。专项和端到端测试须位于 `test/` 且以 `.test.mjs` 结尾，不能同时列为该步骤可写文件。全量测试和独立审核始终必需。
+列出的模板可供计划内同职责的步骤选用，务必确认每个引擎都可接触对应数据。模型值 `default` 明确允许使用引擎默认值。提示词禁止含敏感信息。节点只能依赖前面的节点。每步可附带非敏感任务说明 `brief`。除上例固定 `steps` 授权外，也可在仓外授权文件中改为声明边界授权（`workflow.allowedFiles` 路径或目录前缀白名单与可选 `maxSteps`），允许协调员在边界内动态拆解步骤。专项和端到端测试须位于 `test/` 且以 `.test.mjs` 结尾，不能同时列为该步骤可写文件。全量测试和独立审核始终必需。
 
 `harness` 选择 `codex`、`agy` 或 `dst`。同一后端可承担多个角色，必须用独立会话。协调员模板固定 `role: coordinator`、`permission: intent`、并发 1，必须与本机绑定一致，不能通过修订更换。旧计划省略 `workflow.coordinator` 时仅匹配原 Codex 绑定。
 
-例如在已明确选用专用 agy 绑定的隔离环境，可将上例 `lead.harness` 改为 `agy`，`writer.harness` 改为 `dst` 并将 `writer.permission` 改为 `proposal`，`peer.harness` 改为 `agy`。审核使用新会话，禁用协调员或作者会话自审。当前一次性提案限单文件和单项测试。agy、dst 协调及读包审核均需要[受信宿主和相应能力](dev/workflow-backends.md)。仅运行 `bind`、`authorize` 或 `start` 不会发起这些调用。没有宿主时不要代填会话 ID 或借用 Codex 绕过。
+例如在已明确选用专用 agy 绑定的隔离环境，可将上例 `lead.harness` 改为 `agy`、`writer.harness` 改为 `dst`、`peer.harness` 改为 `agy`（支持 `workspace-write` 或显式 `proposal`）。审核使用新会话，禁用协调员或作者会话自审。当前 R8 执行宿主和三后端统一适配器仍在按里程碑推进，见[工作流规范](dev/workflow-backends.md)与[实施状态](dev/workflow.md)。仅运行 `bind`、`authorize` 或 `start` 不会启动 R8 执行，不要代填会话 ID 或借用 Codex 绕过。
 
 原绑定 Codex 协调员在主目录使用同结构的计划文件执行 `workmux-callback workflow submit guide plan.json`。成功返回计划名和版本 1。修订用 `workmux-callback workflow revise guide 1 revised.json`，版本必须与本地相符。已开始的步骤保持原分配。未开始的步骤可改用已授权模板、增加依赖。不得增加预算、移除验收条件或将提案改为直接写入。步骤名在主目录独占。过期、变更绑定、动作未确认或缺少许可时停止并核对原记录。
 

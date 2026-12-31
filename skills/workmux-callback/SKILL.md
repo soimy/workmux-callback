@@ -5,6 +5,8 @@ description: Connect a main Codex conversation to Workmux agents in Rex on macOS
 
 # Workmux Callback
 
+> 本文件适用于现行 R1–R7（`watch` / `worker` / `github`）的 Codex 协调入口。R8 三后端受管启动由本地启动器直接从本仓库 `skills/workmux-callback/roles/` 按角色注入，不加载本完整手册。
+
 在 Rex 终端用 `node --version` 确认 Node.js 26 LTS（至少 26.13.1）。在要协调的 Git 主工作区运行 `workmux-callback`，找不到命令时检查 `~/.local/bin/workmux-callback`。不要在工具源码目录代替目标仓库启动。
 
 ## 选择引擎和执行方式

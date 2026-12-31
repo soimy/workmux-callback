@@ -9,7 +9,7 @@ export function installEngine(home, agent) {
 
 function fake() {
   const fs = require("node:fs");
-  const { HOME, FAULT, VERDICT, SESSION } = process.env;
+  const { HOME, FAULT, VERDICT, SESSION, PLAN_STEPS } = process.env;
   const agy = process.argv[1].endsWith("agy");
   const args = process.argv.slice(2);
   const resume = args.indexOf(agy ? "--conversation" : "--session-id");
@@ -39,7 +39,8 @@ function fake() {
       if (agy) update({ step_type: "tool", step_index: 1, tool_name: "read_file" });
       else send({ type: "tool_call", callId: "one", tool: "read", input: { file_path: "a" } });
     }
-    answer = JSON.stringify({ steps: data.steps, ...(FAULT === "extra" && { commit: true }) });
+    const steps = PLAN_STEPS ? JSON.parse(PLAN_STEPS) : data.steps;
+    answer = JSON.stringify({ steps, ...(FAULT === "extra" && { commit: true }) });
     if (FAULT === "duplicate") answer = '{"steps":[],' + answer.slice(1);
     if (FAULT === "upgrade") answer = answer.replace('"writer"', '"ungranted"');
   } else {

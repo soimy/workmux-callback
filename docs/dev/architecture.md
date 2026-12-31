@@ -1,14 +1,11 @@
 # 本地回调架构
 
-现行通知入口为独立 CLI，可选 Skill 引导主 Codex 调用相同的命令。默认路径为每台机器安装一次，每个主仓库启动一个监听进程，每个主 checkout 显式登记一次主 Codex 对话，启动时指定 Rex 会话。业务仓库保留自己的 Workmux 布局与开发规范。
+仓库当前包含两层清晰的边界：
 
-[事件驱动的持续编排](event-driven-orchestration.md)已实现本地计划和批量领取。默认逐项通知，显式纳入计划的 Worker 使用批次。自动复核只为符合策略的轮次提供复核请求。只读回调不能触发提交或后续派发。
+1. **R1–R7 现行系统（维护冻结区）**：独立 CLI + 监听器（`watch` / `worker` / `github`）+ 可选 Codex Skill。用于日常 Workmux/Rex 窗格提醒、本地 Worker 派发、短交接与 GitHub 协作。下文除 R8 段落外均描述此现行路径。
+2. **R8 工作流引擎（活跃开发区）**：以 [workflow-backends.md](workflow-backends.md) 为单一权威规范，目标为 Codex / agy / dst 三后端平权互换与本地确定性编排。当前 `src/workflow-*.mjs` 模块状态见 [workflow.md](workflow.md)（核心执行层尚为 `unit-only`，待 M2 统一适配器与 M3 宿主接入）。
 
-R8 遵守[工作流与后端互换方案](workflow-backends.md)。协调员、开发者和审核者分别引用模板，角色和本机许可限制动作，适配器核实原生能力与证据。目标是在相同职责与权限下互换 Codex、agy、dst，允许全程无 Codex。当前仍有[按后端限制开发权限的代码](workflow-backends.md#当前差距)。
-
-[R8 实施记录](workflow.md)说明计划配置、事件、资源、验证与私有状态。主目录的 `workflow` 入口管理计划意图，执行宿主须另行提供逐动作授权、真实能力探测和原始记录。旧监听器没有自动切换路径。下文关于 Codex 绑定和 `worker` 的说明限现行入口。
-
-R8 的状态视图只读私有账本。审核者按本轮原始回执复算候选，独立的轮次文件不参与旧 Worker 扫描。可选[短交接](worker-handoff.md)沿用原收件箱事务，发送前登记引用，按通道、授权和批次隔离。旧协议仍可核对旧消息。
+[事件驱动的持续编排](event-driven-orchestration.md)记录 R7 的本地计划和批量领取；[短交接](worker-handoff.md)记录可选短引用消息；旧监听器没有自动切换到 R8 的路径。
 
 ## 代码路径
 
@@ -36,7 +33,8 @@ R8 的状态视图只读私有账本。审核者按本轮原始回执复算候�
 | `src/github-worker.mjs` | 核对 GitHub 任务与 Worker 预留，保护监听、查询和回收，判断执行位占用 |
 | `src/github-publish.mjs` | 协调员调用的专用工作树、受限推送与 GitHub 发布、维护者对账 |
 | `src/tickets.mjs` | 持久绑定、目录权限、单实例锁、批次领取、回复验证和短期文件 |
-| `scripts/install.mjs`、`skills/workmux-callback/` | CLI、可选 Skill 的链接安装和移除 |
+| `src/workflow-*.mjs` | R8 工作流契约、配置编译、角色 Skill 注入、SQLite 状态机、资源占位、L0–L3 验证、用量回放与 CLI 控制面 |
+| `scripts/install.mjs`、`skills/workmux-callback/` | CLI 安装、旧版 Codex Skill 与 R8 仓库级角色 Skill 片段（`roles/`） |
 
 ## 协调员身份
 
@@ -88,7 +86,7 @@ R8 的状态视图只读私有账本。审核者按本轮原始回执复算候�
 - 正式监听器在 `worker-listener` 声明 `labels: 1`、`interactive: 1` 和 `edits: 1`。原生 agy、dst 在预留和开窗时都要核对前两项能力，交互修改还须核对第三项。缺少 `edits: 1` 时拒绝交互修改，原有只读和一次性路径不要求该能力。其他路径可在缺少标签能力时沿用 `Worker-<完整轮次 UUID>`，新版监听器也接受旧派发记录。开窗前复查监听 PID 和能力版本。版本切换不会重命名现有窗口。旧版监听器无法保证失联的新标签排除代选，升级时先换监听器，已有可读标签时避免回退。
 - 新标签按 Rex 会话 ID 和候选全名取摘要，在用户主目录下的私有配置目录排他创建空锁文件，检查 Rex 已占名称，并在仓库私有收件箱排他保存任务 ID 和轮次。重名依次追加 ` · 02`、` · 03`。临时占位覆盖开窗调用，崩溃遗留只会跳过该候选名。持久记录随原任务保留，重试直接读原预留。派发、状态和复核返回相同的 `label` 和独立的 `id`。同一用户主目录下的不同 checkout 共享名称锁，不要求相同的临时目录。
 - 开窗回执丢失时，Codex 必须在本会话中唯一匹配 Workmux Agent、Rex 标签与窗格，核对工作目录、前台进程、登记实例、引擎会话及本轮首条输入。找回的窗口和窗格只写入 `.progress`，后续观测固定到该身份。缺少原开窗回执时继续保留资源。标签、原窗口、原窗格、找回的窗格和专用工作树均用于排除普通票据，代选前再次检查。回收还要核对原预留、名称占用、Rex 唯一性和 Workmux 登记，手改名、复用或歧义均保留。
-- 标签的核验范围见[交接记录](multi-agent-handoff.md#r6-名称并发与重复派发)。Workmux 的 `window_name` 与真实 Dashboard 的可见字段分别记录，焦点和真人接管也须分引擎验证。
+- 标签的核验范围见[历史交接归档](archive/r1-r7-history.md)。Workmux 的 `window_name` 与真实 Dashboard 的可见字段分别记录，焦点和真人接管也须分引擎验证。
 
 ### GitHub 任务替换与执行位
 
