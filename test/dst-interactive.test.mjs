@@ -32,8 +32,6 @@ const { bind, lock } = await import("../src/tickets.mjs");
 const { read, save } = await import("../src/worker-state.mjs");
 const { launch, reserve, reviewWorker, summary, verifyWorker, workerCommand } = await import("../src/workers.mjs");
 
-// The base CLI supports older Node releases than this dsh distribution.
-const nativeTest = dstRuntimeSupported() ? test : test.skip;
 const cli = resolve(import.meta.dirname, "../bin/workmux-callback.mjs");
 const json = (file) => JSON.parse(readFileSync(file, "utf8"));
 const options = {
@@ -425,7 +423,16 @@ function cliEnv() {
   return { PATH, HOME, CODEX_HOME, CODEX_THREAD_ID };
 }
 
-nativeTest("CLI pins the default route and rejects an unknown TUI version before opening Rex", (t) => {
+test("the declared Node floor supports native dst and excludes earlier runtimes", () => {
+  const { engines } = json(resolve(import.meta.dirname, "../package.json"));
+  assert.equal(engines.node, ">=26.13.1");
+  assert.equal(dstRuntimeSupported(engines.node.slice(2)), true);
+  for (const version of ["24.22.3", "26.12.9", "26.13.0"]) {
+    assert.equal(dstRuntimeSupported(version), false, version);
+  }
+});
+
+test("CLI pins the default route and rejects an unknown TUI version before opening Rex", (t) => {
   const f = project(t);
   install(f);
   const file = join(f.home, "@deepseek-harness-tui/dsh-tui/package.json");
@@ -442,7 +449,7 @@ nativeTest("CLI pins the default route and rejects an unknown TUI version before
   assert.equal(existsSync(join(f.home, "window")), false);
 });
 
-nativeTest("private launcher strips inherited controls and runs the synthetic TUI in a new background worktree", (t) => {
+test("private launcher strips inherited controls and runs the synthetic TUI in a new background worktree", (t) => {
   const f = project(t);
   install(f);
   const request = { ...options, title: "文档核对" };
@@ -498,7 +505,7 @@ nativeTest("private launcher strips inherited controls and runs the synthetic TU
   refused();
 });
 
-nativeTest("dst refuses a replaced bundle or unsafe DSH credential path before dispatch", (t) => {
+test("dst refuses a replaced bundle or unsafe DSH credential path before dispatch", (t) => {
   const f = project(t);
   install(f);
   const bundle = profile(f.home);
@@ -547,7 +554,7 @@ nativeTest("dst refuses a replaced bundle or unsafe DSH credential path before d
   assert.throws(() => execFileSync(args[0], args.slice(1), { stdio: "pipe" }));
 });
 
-if (process.env.NATIVE_SANDBOX === "1") nativeTest("macOS protects the original DSH login across exec and child launch", (t) => {
+if (process.env.NATIVE_SANDBOX === "1") test("macOS protects the original DSH login across exec and child launch", (t) => {
   const f = project(t);
   install(f);
   const credentials = join(f.home, ".dsh/.credentials.yaml");
@@ -574,7 +581,7 @@ if (process.env.NATIVE_SANDBOX === "1") nativeTest("macOS protects the original 
   assert.equal(readFileSync(join(f.home, ".workmux-callback", "dst-" + task.attempt, "isolated"), "utf8"), "ok");
 });
 
-nativeTest("rejects repository .env before opening the tab", (t) => {
+test("rejects repository .env before opening the tab", (t) => {
   const f = project(t);
   install(f);
   writeFileSync(".env", "DSH_TUI_PRESET=minimal");
@@ -684,7 +691,7 @@ function turn(f, task, paths = task.edits) {
   return { task, view, file, events, observe, write, update, projectDir, root };
 }
 
-nativeTest("dst CLI dispatch and watcher leave a verified proposal pending explicit application", async (t) => {
+test("dst CLI dispatch and watcher leave a verified proposal pending explicit application", async (t) => {
   const f = project(t, true);
   install(f);
   const listener = read("worker-listener");
@@ -740,7 +747,7 @@ nativeTest("dst CLI dispatch and watcher leave a verified proposal pending expli
     assert.equal(readFileSync(join(task.workspace.path, path), "utf8"), before);
 });
 
-nativeTest("dst edit receipts allow a running log to grow but reject a byte-identical replacement", (t) => {
+test("dst edit receipts allow a running log to grow but reject a byte-identical replacement", (t) => {
   const { task, events, file, view, write, observe } = live(t, editRequest);
   write(events.slice(0, 14));
   const running = observe();
@@ -754,7 +761,7 @@ nativeTest("dst edit receipts allow a running log to grow but reject a byte-iden
   assert.equal(summary(task).state, "blocked");
 });
 
-nativeTest("dst CLI aborts before the first replacement when the listener disappears during apply", (t) => {
+test("dst CLI aborts before the first replacement when the listener disappears during apply", (t) => {
   const { task, view, events, write, observe } = live(t, editRequest);
   view.records[0].state = "done";
   write(events);
@@ -777,7 +784,7 @@ nativeTest("dst CLI aborts before the first replacement when the listener disapp
     assert.equal(readFileSync(join(task.workspace.path, path), "utf8"), before);
 });
 
-nativeTest("dst CLI applies the authorized proposal, runs the fixed test and verifies a temporary commit", (t) => {
+test("dst CLI applies the authorized proposal, runs the fixed test and verifies a temporary commit", (t) => {
   const { task, events, view, write, observe } = live(t, editRequest);
   view.records[0].state = "done";
   write(events);
@@ -855,7 +862,7 @@ nativeTest("dst CLI applies the authorized proposal, runs the fixed test and ver
   assert.equal(evidence(task, read("audit.progress"), read("audit.decision")), true);
 });
 
-nativeTest("dst watcher refuses a proposal that skipped an authorized target", (t) => {
+test("dst watcher refuses a proposal that skipped an authorized target", (t) => {
   const { task, events, view, write, observe } = live(t, editRequest, ["README.md"]);
   write(events.slice(0, 14));
   assert.equal(observe().state, "running");
@@ -868,7 +875,7 @@ nativeTest("dst watcher refuses a proposal that skipped an authorized target", (
   assert.equal(readFileSync(join(task.workspace.path, "README.md"), "utf8"), "hello");
 });
 
-nativeTest("dst applied proposals keep the original turn, worktree and primary base pinned", (t) => {
+test("dst applied proposals keep the original turn, worktree and primary base pinned", (t) => {
   const { task, view, events, write, update } = live(t, editRequest);
   view.records[0].state = "done";
   update();
@@ -921,7 +928,7 @@ nativeTest("dst applied proposals keep the original turn, worktree and primary b
   assert.throws(() => check(true), { failure: { stage: "worker", code: "workspace-changed" } });
 });
 
-nativeTest("a complete log and a done signal without the pre-request identity cannot prove receipt", (t) => {
+test("a complete log and a done signal without the pre-request identity cannot prove receipt", (t) => {
   const { root, view, events, write, observe } = live(t);
   rmSync(join(root, "request.json"));
   view.records[0].state = "done";
@@ -933,7 +940,7 @@ nativeTest("a complete log and a done signal without the pre-request identity ca
   assert.throws(() => reviewWorker("audit", {}));
 });
 
-nativeTest("Retirement inventory skips native verification and its Git filters", async t => {
+test("Retirement inventory skips native verification and its Git filters", async t => {
   const { task, view, events, observe, write } = live(t);
   view.records[0].state = "done";
   write(events);
@@ -952,7 +959,7 @@ nativeTest("Retirement inventory skips native verification and its Git filters",
   assert.equal(existsSync(join(process.env.HOME, "filter-triggered")), false);
 });
 
-nativeTest("Rex identity and a complete sole turn are both required through review and verification", (t) => {
+test("Rex identity and a complete sole turn are both required through review and verification", (t) => {
   const { task, view, file, events, observe, write, update, projectDir } = live(t);
   assert.equal(observe().state, "blocked");
   write(events.slice(0, 14));
@@ -1020,7 +1027,7 @@ nativeTest("Rex identity and a complete sole turn are both required through revi
   assert.equal(evidence(task, saved, confirmed), false);
 });
 
-nativeTest("manual takeover denies review and verification and keeps the original pane", (t) => {
+test("manual takeover denies review and verification and keeps the original pane", (t) => {
   const { task, view, events, observe, write } = live(t);
   view.records[0].state = "done";
   write(events);
@@ -1035,7 +1042,7 @@ nativeTest("manual takeover denies review and verification and keeps the origina
 // Verification reads the live evidence in summary() and again before deciding.
 const verifyChecks = 2;
 for (const action of ["review", "verify"]) {
-  nativeTest("dst " + action + " refuses takeover during its last process check", (t) => {
+  test("dst " + action + " refuses takeover during its last process check", (t) => {
     const { task, view, events, write, observe } = live(t);
     view.records[0].state = "done";
     write(events);
@@ -1067,7 +1074,7 @@ function interceptGit(script) {
 }
 
 for (const change of ["untracked file", "replaced attempt"]) {
-  nativeTest("dst verify rejects " + change + " during the final primary HEAD check", (t) => {
+  test("dst verify rejects " + change + " during the final primary HEAD check", (t) => {
     const { task, view, events, write, observe } = live(t);
     view.records[0].state = "done";
     write(events);
@@ -1092,7 +1099,7 @@ for (const change of ["untracked file", "replaced attempt"]) {
   });
 }
 
-nativeTest("dst review checks the session after the final workspace status and never logs extra input", (t) => {
+test("dst review checks the session after the final workspace status and never logs extra input", (t) => {
   const { view, file, events, write, observe } = live(t);
   view.records[0].state = "done";
   write(events);
@@ -1107,7 +1114,7 @@ nativeTest("dst review checks the session after the final workspace status and n
   assert.doesNotMatch(JSON.stringify(read("audit.progress")), /synthetic-input/);
 });
 
-nativeTest("dst verify rechecks the foreground PID after the final workspace status", (t) => {
+test("dst verify rechecks the foreground PID after the final workspace status", (t) => {
   const { view, events, write, observe } = live(t);
   view.records[0].state = "done";
   write(events);
@@ -1126,7 +1133,7 @@ nativeTest("dst verify rechecks the foreground PID after the final workspace sta
   assert.equal(read("audit.decision"), undefined);
 });
 
-nativeTest("audited dst proposals cannot grant workspace write to a repair", async t => {
+test("audited dst proposals cannot grant workspace write to a repair", async t => {
   const f = project(t, true);
   install(f);
   save("worker-listener", { ...read("worker-listener"), plans: 1, audits: 1 });

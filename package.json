@@ -15,6 +15,6 @@
     "uninstall:local": "node scripts/install.mjs --uninstall"
   },
   "engines": {
-    "node": ">=22.13"
+    "node": ">=26.13.1"
   }
 }

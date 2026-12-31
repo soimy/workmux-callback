@@ -5,7 +5,7 @@ description: Connect a main Codex conversation to Workmux agents in Rex on macOS
 
 # Workmux Callback
 
-在要协调的 Git 主工作区运行 `workmux-callback`，找不到命令时检查 `~/.local/bin/workmux-callback`。不要在工具源码目录代替目标仓库启动。
+在 Rex 终端用 `node --version` 确认 Node.js 26 LTS（至少 26.13.1）。在要协调的 Git 主工作区运行 `workmux-callback`，找不到命令时检查 `~/.local/bin/workmux-callback`。不要在工具源码目录代替目标仓库启动。
 
 ## 选择引擎和执行方式
 

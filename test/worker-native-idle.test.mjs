@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import cp from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
-import modules, { syncBuiltinESMExports } from "node:module";
+import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { inbox, state } from "../src/runtime.mjs";
@@ -13,10 +13,9 @@ const done = now - 60000;
 const iso = (ms) => new Date(ms).toISOString();
 
 // Isolate native UI validation from the engines' own receipt stores.
-// registerHooks is optional on older Node 22 releases.
 async function completedReceipt() {
   const url = new URL("../src/worker-native-idle.mjs?completed", import.meta.url);
-  const hook = modules.registerHooks({
+  const hook = registerHooks({
     resolve(specifier, context, next) {
       if (context.parentURL !== url.href || specifier !== "./worker-receipt.mjs")
         return next(specifier, context);
@@ -133,7 +132,7 @@ function fixture(ctx, engine) {
 
 for (const engine of ["agy", "dst"]) {
   test(engine + " accepts only the calibrated blank frame and original insertion point",
-    { skip: !modules.registerHooks }, async (ctx) => {
+    async (ctx) => {
       const inspect = await completedReceipt();
       const f = fixture(ctx, engine);
       const agy = engine === "agy";
@@ -177,7 +176,7 @@ for (const engine of ["agy", "dst"]) {
       assert.equal(check(), false);
     });
   test(engine + " retains an unknown composer even after a matching completed receipt",
-    { skip: !modules.registerHooks }, async (ctx) => {
+    async (ctx) => {
       const inspect = await completedReceipt();
       const f = fixture(ctx, engine);
       // Text supplied in a status record never establishes the native input state.

@@ -7,7 +7,7 @@
 - **所有开发文档必须放在仓库根目录的 `/docs/dev/` 下**，包括架构、设计方案、开发计划、技术决策、接口草案、测试记录及 AI 生成的开发文档。不要另外创建 `docs/spec/`、`docs/plans/` 或工具专属文档目录。
 - `README.md` 保留项目入口与快速开始。使用者安装、接入和排障放在 `docs/setup.md`。设计文档区分已实现、候选方案和验收结果。
 - `bin/` 放参数解析及启动入口，`src/` 放运行逻辑，`scripts/` 放安装维护脚本，`skills/workmux-callback/` 放可分发的 Skill，`test/` 放 Node 测试。
-- 使用 Node.js 22.13+、ES modules、两空格缩进。优先用标准库，运行时不依赖业务仓库的包管理器或 node_modules。
+- 开发与验收使用 Node.js 26 LTS（至少 26.13.1）、ES modules、两空格缩进。优先用标准库，运行时不依赖业务仓库的包管理器或 node_modules。
 
 ## Worker 开发约定
 

@@ -2,7 +2,7 @@
 
 ## 一台设备安装一次
 
-安装 Git、Node.js 22.13 或更新版本、Rex、Workmux 和 Codex CLI。在 Rex 内的终端检查以下命令。
+安装 Git、Node.js 26 LTS（至少 26.13.1）、Rex、Workmux 和 Codex CLI。在 Rex 内的终端检查以下命令。
 
 ```sh
 node --version
@@ -137,7 +137,7 @@ workmux-callback worker dispatch audit-dst --session "$SID" --agent dst --intera
 
 #### dst 的安装、认证与读取范围
 
-使用可信 PATH 下的 npm 分发版 dsh-tui 0.22.2（`dst`）和 dsh 0.4.0-rc.2，以及 dsh 支持的 Node 24.22.3 以上 24.x 或 26.13.1 及以上版本。仅用于已获准将任务和文件内容交给 DeepSeek 官方服务的可信项目。
+使用可信 PATH 下的 npm 分发版 dsh-tui 0.22.2（`dst`）和 dsh 0.4.0-rc.2。原生启动器沿用 CLI 的 Node.js，须支持 `process.execve`。仅用于已获准将任务和文件内容交给 DeepSeek 官方服务的可信项目。
 
 - 请先确认全局 `dst` 对应的完整包已安装在 `~/.dsh/profiles/dsh-tui/node_modules/@deepseek-harness-tui/dsh-tui`，且版本一致。派发器只把这个包链接到每轮新建的 profile，不安装依赖，不沿用用户的配置、模型偏好或自定义端点。
 - `~/.dsh` 必须位于项目外且仅本人可访问。若存在标准登录文件 `~/.dsh/.credentials.yaml`，它必须为本人的普通文件，权限 `0600`，不允许符号链接和硬链接。派发器只核对文件属性并传递路径。macOS 的 `/usr/bin/sandbox-exec` 禁止 DSH 对原 `~/.dsh` 进行写入，由 DSH 直接读取登录文件。沙箱不可用或登录格式需要迁移时保留现场，不会自动迁移或降级。请在派发前单独完成官方客户端登录。

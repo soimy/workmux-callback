@@ -15,7 +15,7 @@ Rex 窗格事件 ───────┘       ↑                        │
 
 ## 安装
 
-适用于 macOS、Git、Node.js 22.13+、[Rex](https://www.superlogical.com/rex)、[Workmux](https://workmux.dev/) 和支持 `codex queue --resume` 的 [Codex CLI](https://developers.openai.com/codex/cli/)。只使用 Node 标准库。
+适用于 macOS、Git、Node.js 26 LTS（至少 26.13.1）、[Rex](https://www.superlogical.com/rex)、[Workmux](https://workmux.dev/) 和支持 `codex queue --resume` 的 [Codex CLI](https://developers.openai.com/codex/cli/)。只使用 Node 标准库。
 
 ```sh
 git clone https://github.com/soimy/workmux-callback.git

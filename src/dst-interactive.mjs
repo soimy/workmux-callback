@@ -164,10 +164,9 @@ function checkProject(path) {
     !lstatSync(join(path, ".env"), { throwIfNoEntry: false }), "unsafe-mode");
 }
 
-export function dstRuntimeSupported() {
-  const [major, minor, patch] = process.versions.node.split(".").map(Number);
+export function dstRuntimeSupported(version = process.versions.node) {
+  const [major, minor, patch] = version.split(".").map(Number);
   return typeof process.execve === "function" && (
-    (major === 24 && (minor > 22 || (minor === 22 && patch >= 3))) ||
     major > 26 || (major === 26 && (minor > 13 || (minor === 13 && patch >= 1)))
   );
 }
