@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempDisposableSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtempDisposable } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import { getAdapter } from "./adapters/index.mjs";
@@ -40,11 +40,13 @@ function turn({ task, progress, proof, transcript }, job, commit, packet, templa
     const role = packet ? "reviewer" : "developer";
     const permission = packet ? "read-only" : template?.permission ?? task.sandbox;
     const { id, pid } = progress.accepted;
+    if (task.reviewDir !== undefined) requireProof(packet && typeof task.reviewDir === "string" &&
+      isAbsolute(task.reviewDir) && resolve(task.reviewDir) !== resolve(job.workspace.path));
     requireProof(permission === (packet ? "read-only" : "workspace-write") && task.sandbox === permission &&
       Number.isSafeInteger(pid) && progress.accepted.turn === undefined && progress.attempt === task.attempt &&
       progress.state === "pending-review" && !progress.failure && progress.proof === proof);
     const verified = getAdapter(task.agent).verifyReceipt({
-      role, permission, cwd: task.workspace.path, model: task.model ?? "default",
+      role, permission, cwd: task.reviewDir ?? task.workspace.path, model: task.model ?? "default",
       promptHash: task.promptHash, skillDigest: task.skillDigest, pid, proof,
     }, transcript);
     requireProof(verified.session === id && verified.proof === proof && id.toLowerCase() !== task.thread.toLowerCase() &&
@@ -83,7 +85,7 @@ export function checkTemplate(ctx, step, role, task) {
     isDeepStrictEqual(step.tests, [task.testFile]));
 }
 
-export function reviewPacket(job, author, commit) {
+export function reviewPacket(job, author, commit, testReceipt) {
   requireProof(author.proof === job.proof && author.task.id === job.id &&
     author.task.attempt === job.attempt && author.task.generation === job.generation && author.task.worker === job.worker);
   turn(author, job, commit);
@@ -91,13 +93,18 @@ export function reviewPacket(job, author, commit) {
   requireProof(view.hash === job.candidate);
   const pin = { id: job.id, attempt: job.attempt, base: job.base, generation: job.generation,
     candidate: digest([view.hash, job.proof, job.attempt, job.generation]) };
-  return { pin, files: view.files, tests: author.progress.report.tests };
+  const packet = { pin, files: view.files, tests: author.progress.report.tests };
+  if (testReceipt !== undefined) {
+    const { exit, tests, passed, skipped, output, proof } = testReceipt;
+    packet.localTest = { exit, tests, passed, skipped, output, proof };
+  }
+  return packet;
 }
 
-function audit(job, author, review, commit, template) {
+function audit(job, author, review, commit, template, test) {
   const a = author.task;
   const r = review.task;
-  const packet = reviewPacket(job, author, commit);
+  const packet = reviewPacket(job, author, commit, test);
   requireProof(r.sandbox === "read-only" && r.thread === a.thread &&
     r.workspace.path === job.repo && r.workspace.sha === job.base &&
     ["id", "worker", "attempt", "pane", "window"].every(k => a[k] && r[k] && a[k] !== r[k]) &&
@@ -215,12 +222,14 @@ export async function runCheckAsync(ctx, job, step, kind) {
   await using home = await mkdtempDisposable(join(tmpdir(), "workflow-check-"));
   authorize();
   await view.unchanged();
-  const result = await spawnCheck(args, options(home.path));
+  ctx.signal?.throwIfAborted();
+  const result = await spawnCheck(args, { ...options(home.path), signal: ctx.signal });
+  ctx.signal?.throwIfAborted();
   await view.unchanged();
   return receipt(result);
 }
 
-function tested(job, step, kind, receipt) {
+export function tested(job, step, kind, receipt) {
   const { proof, ...record } = receipt;
   requireProof(record.pin === runPin(job, step, kind) && proof === digest(record) &&
     Number.isInteger(record.exit) && /^[a-f0-9]{64}$/.test(record.output));
@@ -239,7 +248,7 @@ export function validateGoal(ctx, step, seen) {
     checkTemplate(ctx, step, "developer", author.task);
     turn(author, job, commit, undefined, ctx.agents?.[step.developer]);
     if (review) checkTemplate(ctx, step, "reviewer", review.task);
-    if (review) audit(job, author, review, commit, ctx.agents?.[step.reviewer]);
+    if (review) audit(job, author, review, commit, ctx.agents?.[step.reviewer], test);
     view?.unchanged();
   }
   function result(outcome, action) {
@@ -268,7 +277,7 @@ export function validateGoal(ctx, step, seen) {
     level = 2;
     if (!review) return result("pass", "review");
     checkTemplate(ctx, step, "reviewer", review.task);
-    const verdict = audit(job, author, review, commit, ctx.agents?.[step.reviewer]);
+    const verdict = audit(job, author, review, commit, ctx.agents?.[step.reviewer], test);
     if (verdict === "changes") return result("fail", "repair");
     requireProof(verdict === "pass");
     if (!full) return result("pass", "full");

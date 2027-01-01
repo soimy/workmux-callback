@@ -29,7 +29,7 @@ export function getAdapter(harness) {
   };
 }
 
-export function probeCli(harness, { execFile = execFileSync, env = process.env, timeoutMs = 5000 }, check) {
+export function probeCli(harness, { execFile = execFileSync, env = process.env, timeoutMs = 15000 }, check) {
   const { program } = adapters[harness];
   const result = {
     harness, program, available: false, version: null, modes: [], permissions: [],
@@ -241,7 +241,7 @@ function launch(harness, turnSpec, { spawn = spawnChild, env = process.env } = {
   // A child can exit zero after SIGTERM even when capture stopped before stdout closed.
   const transcript = () => Object.freeze({ harness, pid: identity.pid, cwd, promptHash, skillDigest, exitCode,
     lines: Object.freeze(lines.slice()), ...(exitCode === 0 && (stopped || error) && { incomplete: true }) });
-  const observe = () => Object.freeze({ ...identity, state, ended: state !== "running", exitCode,
+  const observe = () => Object.freeze({ ...identity, state, ended: state !== "running" && (!identity.pid || closed), exitCode,
     ...receipt, transcript: transcript(), error });
   const output = capture(line => {
     if (lines.length >= lineCount) throw new Error("Transcript line count limit exceeded.");

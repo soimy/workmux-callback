@@ -249,6 +249,8 @@ test("only a private terminal grant and the original coordinator can propose or 
   terminal("authorize", plan, file);
   assert.throws(() => command("submit", plan, file, "--thread", thread));
   assert.throws(() => command("submit", plan, file, "--repo", cwd, "--repo", cwd));
+  assert.throws(() => command("submit", plan, file, "--retire"), /Invalid workflow options/);
+  assert.throws(() => command("show", plan, "--session", "team"), /Invalid workflow options/);
   assert.throws(() => command("submit", "different", file));
   config.policy.calls++;
   save();
@@ -290,6 +292,72 @@ test("only a private terminal grant and the original coordinator can propose or 
   assert.throws(() => command("show", plan));
   assert.throws(() => command("revise", plan, "2", file));
   assert.equal(execFileSync("git", ["status", "--short"], options), "?? grant\n");
+});
+
+for (const harness of ["codex", "agy", "dst"]) test("workflow CLI checks the bound " + harness + " coordinator", t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "workflow-identity-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwd = join(root, "repo");
+  mkdirSync(cwd);
+  const env = { HOME: root, PATH: process.env.PATH };
+  const options = { cwd, env, encoding: "utf8", stdio: "pipe" };
+  const cli = join(import.meta.dirname, "../bin/workmux-callback.mjs");
+  const run = (...args) => execFileSync(process.execPath, args, options);
+  const terminal = (...args) => run("--import", 'data:text/javascript,Object.defineProperty(process.stdin,"isTTY",{value:true})',
+    cli, "workflow", ...args);
+  const thread = (harness === "dst" ? "session-" : "") + randomUUID();
+  const qualified = harness + ":" + thread;
+  const { config } = fixture();
+  config.agents.lead = { ...config.agents.peer, role: "coordinator", harness, permission: "intent" };
+  config.workflow.coordinator = "lead";
+  const plan = config.workflow.name;
+  const file = join(root, "plan.json");
+  const save = () => writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
+  save();
+  execFileSync("git", ["init", "-qb", "main"], options);
+  run(cli, "bind", "--agent", harness, "--thread", thread);
+  assert.throws(() => terminal("authorize", plan, file, "--thread", thread));
+  assert.throws(() => terminal("inspect", "audit-1234567890abcdef12", "--thread", thread), /Invalid workflow options/);
+  assert.equal(JSON.parse(terminal("authorize", plan, file)).authorized, true);
+  const submit = ["submit", plan, file];
+  const revise = ["revise", plan, "1", file];
+  const show = ["show", plan];
+  const watch = ["watch", plan];
+  env.CODEX_THREAD_ID = harness === "codex" ? thread : randomUUID();
+  assert.throws(() => terminal(...submit, "--thread", thread));
+  if (harness === "codex") {
+    assert.equal(JSON.parse(terminal(...submit)).version, 1);
+    for (const args of [show, watch, revise]) assert.throws(() => terminal(...args, "--thread", thread));
+    delete env.CODEX_THREAD_ID;
+    assert.throws(() => terminal(...show));
+    return;
+  }
+  delete env.CODEX_THREAD_ID;
+  assert.throws(() => terminal(...submit));
+  assert.throws(() => terminal(...submit, "--thread", randomUUID()));
+  assert.throws(() => run(cli, "workflow", ...submit, "--thread", qualified));
+  assert.equal(JSON.parse(terminal(...submit, "--thread", qualified)).version, 1);
+  assert.equal(JSON.parse(terminal(...show, "--thread", thread)).version, 1);
+  assert.equal(JSON.parse(terminal(...show)).version, 1);
+  assert.match(terminal(...watch, "--thread", qualified), /draft.*就绪/);
+  assert.match(terminal(...watch), /draft.*就绪/);
+  for (const args of [show, watch]) {
+    assert.throws(() => run(cli, "workflow", ...args));
+    assert.throws(() => terminal(...args, "--thread", "wrong:" + thread));
+    assert.throws(() => terminal(...args, "--thread", thread, "--thread", thread));
+  }
+  config.workflow.steps[1].reviewer = "other";
+  save();
+  assert.throws(() => terminal(...revise));
+  assert.throws(() => terminal(...revise, "--thread", harness + ":" + randomUUID()));
+  assert.equal(JSON.parse(terminal(...revise, "--thread", thread)).version, 2);
+  run(cli, "rebind", "--agent", harness, "--thread", (harness === "dst" ? "session-" : "") + randomUUID());
+  assert.throws(() => terminal(...show));
+  assert.throws(() => terminal(...watch, "--thread", thread));
+  run(cli, "rebind", "--agent", harness, "--thread", thread);
+  assert.throws(() => terminal(...show, "--thread", qualified));
+  assert.throws(() => terminal("revoke", plan, "--thread", thread));
+  assert.equal(JSON.parse(terminal("revoke", plan)).authorized, false);
 });
 
 test("the executor refuses ambiguous authority, invalid models and unavailable engine capabilities", () => {

@@ -6,12 +6,13 @@ export const sessionPattern = uuid;
 
 export function probe(options = {}) {
   return probeCli("codex", options, run =>
-    hasOptions(run(["exec", "--help"]), ["--json", "--sandbox", "--model", "--cd", "resume"]));
+    hasOptions(run(["exec", "--help"]), ["--json", "--sandbox", "--model", "--cd", "--skip-git-repo-check", "resume"]));
 }
 
-export function prepare({ cwd, permission, model, effort, resume }, prompt) {
+export function prepare({ cwd, permission, model, effort, resume, skipGitRepoCheck }, prompt) {
   const sandbox = permission === "workspace-write" ? permission : "read-only";
-  const args = ["exec", ...(resume ? ["resume", resume] : ["-s", sandbox, "-C", cwd]), "--json"];
+  const args = ["exec", "-s", sandbox, "-C", cwd, ...(resume ? ["resume", resume] : []), "--json"];
+  if (permission === "read-only" && skipGitRepoCheck === true) args.push("--skip-git-repo-check");
   if (model && model !== "default") args.push("-m", model);
   if (effort) args.push("--effort", effort);
   return { args: [...args, "-"], input: prompt };
@@ -39,7 +40,8 @@ export function readEvent(row, turn, { permission }) {
   }
   const exec = type === "command_execution" || (type === "tool_call" && row.item.tool === "exec");
   if (exec && ["read-only", "proposal"].includes(permission)) return;
-  if (permission !== "workspace-write" && !["agent_message", "reasoning", "todo_list"].includes(type))
+  if (["mcp_tool_call", "web_search"].includes(type) ||
+      (permission !== "workspace-write" && !["agent_message", "reasoning", "todo_list"].includes(type)))
     throw new Error("Denied Codex tool.");
   if (type === "agent_message" && row.type === "item.completed") turn.answer = text;
 }

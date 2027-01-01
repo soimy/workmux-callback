@@ -74,7 +74,7 @@ function project(t, managed = false, replay = false) {
     if (template) Object.assign(task, { templateHash: digest(template), model: template.model });
     let packet;
     if (review) {
-      packet = reviewPacket(job, seen.author);
+      packet = reviewPacket(job, seen.author, undefined, seen.test);
       Object.assign(task, { id: reviewer, chain: [job.id, reviewer], attempt: slot?.attempt ?? randomUUID(), workspace: { path: root, sha },
         sandbox: "read-only", pin: packet.pin, inspection: digest(packet) });
       Object.assign(report, { candidate: task.pin.candidate, verdict });
@@ -186,7 +186,7 @@ for (const harness of ["codex", "agy", "dst"]) test(harness + " adapter-v1 verif
   assert.equal(validate().action, "test");
   seen.test = check("test");
   assert.equal(validate().action, "review");
-  const packet = reviewPacket(job, author);
+  const packet = reviewPacket(job, author, undefined, seen.test);
   assert.deepEqual(packet.files.map(file => file.path), step.files);
   assert.ok(Buffer.byteLength(JSON.stringify(packet)) > 16384);
   const peer = { ...job, id: "audit", attempt: randomUUID(), worker: "independent" };
@@ -246,6 +246,24 @@ for (const harness of ["codex", "agy", "dst"]) test(harness + " adapter-v1 verif
   seen.usage = adapterUsage([author, raw]);
   const result = validate();
   assert.deepEqual([result.level, result.outcome, result.action], [3, "pass", null]);
+});
+
+test("inspection binds the independent test receipt even if a replacement has a valid proof", t => {
+  const { job, seen, record, validate, check } = project(t);
+  seen.test = check("test");
+  const legacy = reviewPacket(job, seen.author);
+  assert.deepEqual(Object.keys(legacy), ["pin", "files", "tests"]);
+  const { pin, ...localTest } = seen.test;
+  const packet = reviewPacket(job, seen.author, undefined, seen.test);
+  assert.deepEqual(packet, { ...legacy, localTest });
+  assert.notEqual(digest(packet), digest(legacy));
+  seen.review = record(true);
+  const gate = validate();
+  assert.equal(gate.action, "full");
+  const { proof, ...changed } = { ...seen.test, output: digest("different TAP") };
+  Object.assign(seen.test, changed, { proof: digest(changed) });
+  assert.throws(gate.guard);
+  assert.equal(validate().outcome, "blocked");
 });
 
 test("runCheckAsync yields to the event loop and produces the same receipts on success and failure", async t => {
@@ -542,7 +560,7 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
     assert.throws(() => command(randomUUID()));
     const packet = JSON.parse(page ? page("review", root, [cli, "workflow", "inspect", task.id, "--repo", root], progress.accepted.id)
       : command(progress.accepted.id));
-    assert.deepEqual(packet, reviewPacket(job, seen.author));
+    assert.deepEqual(packet, reviewPacket(job, seen.author, undefined, seen.test));
     const record = (original, changes, current = original.progress) =>
       save(original.task.attempt + ".workflow-round", { task: { ...original.task, ...changes }, progress: current });
     for (const changes of [{ templateHash: "x" }, { workspace: { path: root, sha: "c".repeat(40) } }]) {
@@ -590,7 +608,8 @@ test("local rejection, repair and recheck with " + (deny ?? "verified Git delive
       const review = slot.role === "reviewer";
       let raw;
       if (review) {
-        assert.deepEqual(packet, reviewPacket(job, seen.author));
+        seen.test = JSON.parse(db.prepare("SELECT receipt FROM flow_checks WHERE attempt=? AND kind='test'").get(job.attempt).receipt);
+        assert.deepEqual(packet, reviewPacket(job, seen.author, undefined, seen.test));
         const expected = launches.length === 2 ? "changes" : "pass";
         const verdict = history ? exerciseBoundary(mutation, history, packet.files[0].after) : expected;
         assert.equal(verdict, expected);
@@ -976,7 +995,7 @@ for (const agent of ["agy", "dst"]) test(agent + " peer must read exactly the pr
     model: agent === "agy" ? "gemini-4-neon-high" : "default", concurrency: 1 };
   ctx.agents = { independent: template };
   step.reviewer = "independent";
-  const packet = reviewPacket(job, seen.author);
+  const packet = reviewPacket(job, seen.author, undefined, seen.test);
   const run = async (fault = "", verdict = "pass", guard = () => true) => {
     process.env.FAULT = fault;
     process.env.VERDICT = verdict;

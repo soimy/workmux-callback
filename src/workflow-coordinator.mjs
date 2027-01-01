@@ -1,12 +1,14 @@
+import { getAdapter } from "./adapters/index.mjs";
 import { headless, parseEvent } from "./headless.mjs";
-import { digest, loadPolicy } from "./local-policy.mjs";
+import { digest, loadPolicy, operator } from "./local-policy.mjs";
 import { atomic } from "./private-db.mjs";
 import { checkInbox, requireCoordinator } from "./tickets.mjs";
 import { bindingID, local } from "./worker-state.mjs";
 import { uuid } from "./runtime.mjs";
 import { authorizeIntent } from "./workflow-contract.mjs";
 import { boundedText, compileWorkflow, coordinatorSession, isBoundaryGrant, resolveTeam, selectAgent, validateGrant } from "./workflow-config.mjs";
-import { checkNewPlan, createFlow, reviseFlow, workflowState } from "./workflow-events.mjs";
+import { checkNewPlan, createFlow, repoOf, reviseFlow, workflowState } from "./workflow-events.mjs";
+import { repoOperations } from "./workflow-resources.mjs";
 import { requiredUsage } from "./workflow-runner.mjs";
 import { buildRolePrompt } from "./workflow-skill.mjs";
 import { workflowStore } from "./workflow-store.mjs";
@@ -16,35 +18,53 @@ function confirm(ok) {
   if (!ok) throw new Error("Workflow coordinator unconfirmed. Reconcile before continuing.");
 }
 
-// CLI coordinator() currently authenticates Codex via CODEX_THREAD_ID (M3 expands CLI to all three backends).
-// coordinateWorkflow() authenticates agy/dst via namespaced local bindings.
-function coordinatorAccess(plan, action, thread) {
-  confirm(typeof plan === "string" && local.test(plan) && ["show", "submit", "revise"].includes(action));
-  const kind = ".workflow-" + plan;
-  const grant = loadPolicy(kind);
-  confirm(thread && grant?.thread === requireCoordinator(thread) &&
+function boundGrant(plan) {
+  checkInbox();
+  const grant = loadPolicy(".workflow-" + plan);
+  confirm(grant?.thread && grant.thread === requireCoordinator(grant.thread) &&
     grant.binding === bindingID() && uuid.test(grant.id));
+  return grant;
+}
+
+const inRepo = repoOperations(import.meta, boundGrant);
+
+export function workflowGrant(plan, repo = repoOf()) {
+  confirm(typeof plan === "string" && local.test(plan));
+  return inRepo(repo, boundGrant, plan);
+}
+
+function coordinatorAccess(plan, action, expected, repo = repoOf()) {
+  const grant = workflowGrant(plan, repo);
+  const { thread } = grant;
+  confirm((expected === undefined || thread === expected) && ["show", "submit", "revise"].includes(action));
   const check = (flow, verb) => {
-    checkInbox();
     coordinatorSession(flow.spec, thread);
-    confirm([action, "show", "record"].includes(verb) && grant.binding === bindingID() &&
-      grant.thread === requireCoordinator(thread) && digest(loadPolicy(kind)) === digest(grant));
+    confirm([action, "show", "record"].includes(verb) && digest(workflowGrant(plan, repo)) === digest(grant));
     const pin = { plan, binding: grant.binding, policy: grant.id, generation: flow.spec.version,
       attempt: grant.id, candidate: null };
     authorizeIntent({ role: "coordinator", id: thread }, verb === "record" ? action : verb, pin,
       { ...pin, coordinator: grant.thread, grants: grant.grants });
     return true;
   };
-  return { ctx: { plan, binding: grant.binding, policy: grant.id, now: Date.now, check }, config: grant.config };
+  return { ctx: { repo, plan, binding: grant.binding, policy: grant.id, now: Date.now, check }, config: grant.config, thread };
 }
 
-export function coordinator(plan, action) {
+export function coordinator(plan, action, expected) {
   const thread = process.env.CODEX_THREAD_ID;
-  confirm(uuid.test(thread));
-  return coordinatorAccess(plan, action, thread);
+  if (thread) {
+    confirm(expected === undefined && uuid.test(thread));
+    return coordinatorAccess(plan, action, thread);
+  }
+  operator();
+  const access = coordinatorAccess(plan, action);
+  const [, bare] = access.thread.split(":");
+  confirm(bare && (expected === access.thread || expected === bare || (expected === undefined && action === "show")));
+  return access;
 }
 
-function promptFor(agent, config, spec, flow, goal) {
+export const jsonOnly = "禁止使用代码围栏或额外解释文字，仅输出纯 JSON。";
+
+function promptFor(agent, config, spec, flow, { goal, coordinate }) {
   const boundary = isBoundaryGrant(config);
   const choices = Object.entries(config.agents).filter(([, a]) => a.role !== "coordinator")
     .map(([name, { role, harness, model, permission }]) => ({ name, role, harness, model, permission }));
@@ -55,18 +75,20 @@ function promptFor(agent, config, spec, flow, goal) {
   ));
   const status = flow && spec && Object.fromEntries(spec.steps.map(({ id }) => [id, flow.tasks[id].status]));
   const instruction = boundary
-    ? "仅返回含 steps 的 JSON。可在授权文件范围内拆解或修订未开始步骤，每步含 id、brief、needs、files、developer、reviewer、validator。禁止调用工具。"
+    ? "仅返回含 steps 的 JSON。可在授权文件范围内拆解或修订未开始步骤，每步含 id、brief、needs、files、developer、reviewer、validator。id 须以小写英文字母开头，仅含小写字母、数字或连字符（如 add-timeout，最多 28 字符，禁止下划线）。禁止调用工具。"
     : "仅返回含 steps 的 JSON。按原顺序保留全部步骤和字段。只能为未开始步骤增加前置依赖、选同职责模板。禁止调用工具。";
   const payload = boundary
     ? { plan: config.workflow.name, version: flow?.spec.version ?? 0, ...(goal && { goal }),
-        allowedFiles: config.workflow.allowedFiles, validators: Object.keys(config.validators),
+        allowedFiles: config.workflow.allowedFiles, maxSteps: config.workflow.maxSteps, validators: Object.keys(config.validators),
         ...(status && { status }), choices, ...(steps && { steps }) }
     : { plan: spec.name, version: flow?.spec.version ?? 0, status, choices, steps };
-  return buildRolePrompt({
+  const data = JSON.stringify(payload);
+  return {
     role: "coordinator",
     templatePrompt: agent.prompt,
-    body: [instruction, JSON.stringify(payload)],
-  }).prompt;
+    // The legacy headless protocol reads the payload from the last line.
+    body: coordinate ? [instruction, data, jsonOnly] : [instruction + jsonOnly, data],
+  };
 }
 
 function proposal(config, answer) {
@@ -93,9 +115,8 @@ export async function coordinateWorkflow(host, wake) {
   const initial = wake === undefined;
   const action = initial ? "submit" : "revise";
   confirm(host.isolated === true && local.test(plan) && (initial || /^[a-f0-9]{64}$/.test(wake)));
-  checkInbox();
-  const thread = requireCoordinator();
-  const { ctx, config } = coordinatorAccess(plan, action, thread);
+  const repo = repoOf(host);
+  const { ctx, config, thread } = coordinatorAccess(plan, action, undefined, repo);
   confirm(ctx.binding === binding && ctx.policy === policy && config.workflow.coordinator);
   const boundary = isBoundaryGrant(config);
   confirm(host.goal === undefined || boundedText(host.goal, 1200));
@@ -111,7 +132,7 @@ export async function coordinateWorkflow(host, wake) {
       : compileWorkflow(JSON.stringify(config), config, started));
     const agent = selectAgent(spec, spec.coordinator, host.capabilities());
     const resume = coordinatorSession(spec, thread);
-    confirm(spec.name === plan && ["agy", "dst"].includes(agent.harness));
+    confirm(spec.name === plan);
     const id = wake ?? policy;
     const owner = digest(thread);
     const original = () => db.prepare("SELECT intent FROM effects WHERE scope=? AND id=? AND confirmed IS NOT NULL")
@@ -124,7 +145,7 @@ export async function coordinateWorkflow(host, wake) {
     const active = () => {
       confirm(host.check(request, "coordinate") === true);
       ctx.check({ spec }, action);
-      if (initial) checkNewPlan(db, spec);
+      if (initial) checkNewPlan(db, spec, repo);
       else {
         const current = workflowState(db, ctx);
         const task = current.tasks[intent.task];
@@ -140,7 +161,8 @@ export async function coordinateWorkflow(host, wake) {
       confirm(usageCovered(usage, required) && cleanCallbacks(usage));
       return usage.coordinator.calls;
     };
-    const prompt = promptFor(agent, config, flow?.spec ?? (boundary ? undefined : spec), flow, host.goal);
+    const parts = promptFor(agent, config, flow?.spec ?? (boundary ? undefined : spec), flow, host);
+    const { prompt, promptHash, skillDigest } = buildRolePrompt(parts);
     const before = atomic(db, () => {
       active();
       const calls = used(true);
@@ -148,7 +170,7 @@ export async function coordinateWorkflow(host, wake) {
       db.prepare("INSERT INTO flow_coordinates(id,owner) VALUES(?,?)").run(id, owner);
       return calls;
     });
-    const transcript = {};
+    let answer, transcript;
     try {
       selectAgent(spec, spec.coordinator, host.capabilities());
       confirm(used(true) === before);
@@ -158,8 +180,16 @@ export async function coordinateWorkflow(host, wake) {
       db.prepare("DELETE FROM flow_coordinates WHERE id=? AND owner=? AND proof IS NULL").run(id, owner);
       throw error;
     }
-    const answer = await headless(agent.harness, prompt, { resume, model: agent.model, transcript,
-      signal: AbortSignal.timeout(Math.max(1, expires - Date.now())), accepted: active });
+    const timeout = AbortSignal.timeout(Math.max(1, expires - Date.now()));
+    const signal = host.signal ? AbortSignal.any([host.signal, timeout]) : timeout;
+    if (host.coordinate) {
+      const turn = { ...agent, ...parts, cwd: repo, resume, signal };
+      transcript = await host.coordinate(turn, id);
+      ({ answer } = getAdapter(agent.harness).verifyReceipt({ ...turn, promptHash, skillDigest }, transcript));
+    } else {
+      transcript = {};
+      answer = await headless(agent.harness, prompt, { cwd: repo, resume, model: agent.model, transcript, signal, accepted: active });
+    }
     active();
     const calls = used(false);
     confirm(calls > before && calls <= spec.calls);

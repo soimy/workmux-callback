@@ -61,7 +61,7 @@ export function readEvent(row, turn, { permission, cwd, model }) {
     if (type === "tool" || type === "tool_call" || tool !== undefined || info !== undefined || event.subagent_info !== undefined) {
       if (permission === "intent" || event.subagent_info !== undefined || typeof tool !== "string" || !tool.trim() ||
           (info?.name !== undefined && info.name !== tool) || (event.tool !== undefined && event.tool !== tool) ||
-          ["unsandboxed", "read_url", "execute_url", "mcp"].includes(tool) ||
+          ["unsandboxed", "read_url", "execute_url"].includes(tool) || /^mcp(?:$|:|__)/i.test(tool) ||
           (permission !== "workspace-write" && !reads.includes(tool))) throw new Error("Denied agy tool.");
     }
     if (event.state === "DONE" && event.usage) turn.usage = tokenUsage(event.usage, turn.usage, { separateCache: true });

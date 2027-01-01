@@ -33,8 +33,9 @@ const help = `workmux-callback · Workmux → Rex → Codex / agy / dst
   collect BATCH
   advise TICKET 'ADVICE' [--choose N]
   workflow authorize NAME PRIVATE_FILE | workflow revoke NAME
-  workflow submit NAME FILE | workflow revise NAME VERSION FILE
-  workflow show|watch NAME
+  workflow run NAME [--goal TEXT] [--commit] [--push] [--remote NAME] [--session NAME|ID] [--retire] [--repo PATH]
+  workflow submit NAME FILE [--thread ID] | workflow revise NAME VERSION FILE [--thread ID]
+  workflow show|watch NAME [--thread ID]
   workflow inspect REVIEW_TASK
   worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] [--plan NAME] --interactive --agent agy --read-only --model gemini-4-neon-high [--effort high]
   worker dispatch NAME --session NAME|ID --brief TEXT [--title TITLE] [--plan NAME] [--agent codex] [--read-only]
@@ -76,14 +77,20 @@ const help = `workmux-callback · Workmux → Rex → Codex / agy / dst
   github publish TASK --result TEXT (--review COMMENT|REQUEST_CHANGES | --commit SHA)
 
 Run from the primary Git checkout, or pass --repo PATH.
-Workflow grants are local maintainer actions for planning only. No dispatch or Git access.
+Workflow grants cover planning only. Run requires a local maintainer terminal outside Codex.
+--commit and --push authorize separate actions for this run. The default remote is origin.
+Workflow run is headless by default. --session validates a Rex session and records its ID in the summary.
+--retire permits non-forced removal of verified worktrees when a queued step needs a slot.
+In the bound Codex session, omit --thread for workflow commands.
+At a maintainer terminal, agy/dst submit/revise require --thread (agy:UUID, dst:session-UUID or the bare ID).
+For agy/dst, show/watch can use the saved binding at a maintainer terminal.
 Workflow show is read-only. Watch follows changes in a terminal or prints one snapshot in a pipe.
 Short references are one-use, bound to the original channel and coordinator. They grant no action.
 Only bind/rebind default to CODEX_THREAD_ID. Stop the listener before changing the binding.
 start/watch always use the saved coordinator. --thread only checks the binding.
-Codex uses queue --resume. agy/dst require explicit, idle IDs and only return advice.
+Legacy listeners use queue --resume for Codex. agy/dst require explicit, idle IDs and only return advice.
 Use --include to monitor additional agents. Auto-choice and GitHub require Codex.
-agy/dst Workers require --read-only or a Codex coordinator and an explicit edit/test pair.
+Legacy agy/dst Workers require --read-only or a Codex coordinator and an explicit edit/test pair.
 Only a verified DSH tool result may have a truncated body. agy allows one verified local miss followed by a fresh read.
 Native TUIs use read tools only. Local edits require explicit paths, a fixed test and worker apply.
 For agy specify --model gemini-4-neon-high. High is selected by the model ID.
@@ -151,11 +158,7 @@ async function start(session, thread, autoChoose, include, engine) {
 }
 
 async function main() {
-  const {
-    values: v,
-    tokens,
-    positionals: [command, ...args],
-  } = parseArgs({
+  const parser = {
     allowPositionals: true,
     tokens: true,
     options: {
@@ -203,16 +206,31 @@ async function main() {
       deliver: { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
-  });
-  if (!command || v.help) return process.stdout.write(help + "\n");
+  };
+  // Resolve the command even with a leading --repo. Worker and GitHub take a SHA for --commit.
+  if (parseArgs({ ...parser, strict: false }).positionals[0] === "workflow") {
+    Object.assign(parser.options, {
+      goal: { type: "string" }, commit: { type: "boolean" }, push: { type: "boolean" }, remote: { type: "string" },
+    });
+  }
+  const { values: v, tokens, positionals: [command, ...args] } = parseArgs(parser);
   if (command === "workflow") {
-    if (Object.keys(v).some(key => key !== "repo") ||
-        tokens.filter(token => token.kind === "option").length > 1) throw new Error("Invalid workflow options.");
+    const allowed = ["repo", "help"];
+    if (args[0] === "run") allowed.push("goal", "commit", "push", "remote", "session", "retire");
+    if (["submit", "revise", "show", "watch"].includes(args[0])) allowed.push("thread");
+    const keys = Object.keys(v);
+    if (keys.some(key => !allowed.includes(key)) || v.repo === "" ||
+        tokens.filter(token => token.kind === "option").length !== keys.length)
+      throw new Error("Invalid workflow options.");
+    if (v.help) return process.stdout.write(help + "\n");
     useRepository(v.repo);
     const { workflowCommand, watchWorkflow } = await import("../src/workflow-cli.mjs");
-    if (args[0] === "watch") return watchWorkflow(args);
-    return process.stdout.write(JSON.stringify(workflowCommand(args)) + "\n");
+    if (args[0] === "watch") return watchWorkflow(args, v);
+    const result = await workflowCommand(args, v);
+    if (args[0] === "run" && result.status !== "completed") process.exitCode = 1;
+    return process.stdout.write(JSON.stringify(result) + "\n");
   }
+  if (!command || v.help) return process.stdout.write(help + "\n");
   if (command === "worker") {
     const [action, id] = args;
     const allowed = {

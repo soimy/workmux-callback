@@ -18,7 +18,7 @@ const replies = {
   "codex --version": "codex-cli 1.9.0",
   "codex exec --help": [
     "Commands:", "  resume  Continue a session", "Options:", "  --json", "  -s, --sandbox <MODE>",
-    "  -m, --model <MODEL>", "  -C, --cd <DIR>",
+    "  -m, --model <MODEL>", "  -C, --cd <DIR>", "  --skip-git-repo-check",
   ].join("\n"),
   "agy --version": "3.0.0",
   "agy --help": "--sandbox --mode --input-format --output-format --conversation --model --settings",
@@ -30,6 +30,15 @@ const replies = {
 function execFile(program, args) {
   return replies[[program, ...args].join(" ")] + "\n";
 }
+
+test("CLI probes allow 15 seconds per command for cold starts by default", () => {
+  const timeouts = new Set();
+  probeAdapters(undefined, { execFile(program, args, { timeout }) {
+    timeouts.add(timeout);
+    return execFile(program, args);
+  } });
+  assert.deepEqual([...timeouts], [15000]);
+});
 
 test("adapter contract uses only known programs, fixed arguments and the supplied environment and timeout", () => {
   assert.deepEqual(ADAPTER_HARNESSES, Object.keys(programs));
@@ -272,7 +281,7 @@ function checkCommand(harness, child, spec, prompt) {
   assert.ok(child.stdin.writableEnded);
   assert.equal(child.input, harness === "agy" ? JSON.stringify({ event: "user", message: { content: prompt } }) + "\n" : prompt);
   if (harness === "codex") {
-    assert.deepEqual(args, ["exec", ...(resume ? ["resume", resume] : ["-s", sandbox, "-C", cwd]),
+    assert.deepEqual(args, ["exec", "-s", sandbox, "-C", cwd, ...(resume ? ["resume", resume] : []),
       "--json", ...(explicit ? ["-m", model] : []), ...(effort ? ["--effort", effort] : []), "-"]);
   } else if (harness === "agy") {
     const deny = [...(write ? [] : ["write_file(*)", "command(*)"]),
@@ -740,6 +749,16 @@ test("agy checks nested and outer fields and uses completed step counters when r
   assert.equal(verify([init, { event: "result", result }]).usage, null);
   assert.deepEqual(verify([init, { event: "step_update", step_update: { ...step.step_update, usage } },
     { event: "result", result }]).usage, expectedUsage);
+});
+
+test("an adapter error with a pid but no child close cannot confirm exit", async () => {
+  const child = fakeCli();
+  child.stdout = null;
+  const adapter = getAdapter("codex");
+  const handle = adapter.launch(specFor("workspace-write"), { spawn: child.spawn });
+  const result = await handle.done;
+  assert.equal(result.state, "failed");
+  assert.equal(result.ended, false);
 });
 
 test("DSH patches are removed on synchronous and asynchronous spawn errors, pre-abort never starts a CLI", async () => {

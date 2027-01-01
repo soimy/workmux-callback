@@ -1,14 +1,15 @@
-import { execFile, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { lstatSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, lstatSync, mkdtempDisposableSync, readdirSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { deserialize, serialize } from "node:v8";
 import { digest } from "./local-policy.mjs";
 import { atomic } from "./private-db.mjs";
 import { local } from "./worker-state.mjs";
 import { run } from "./runtime.mjs";
-import { createWorkspace, worktree } from "./workspace.mjs";
+import { checkWorkspaceLocation, createWorkspace, primaryMatches, worktree } from "./workspace.mjs";
 import { candidateSnapshot, removedSnapshot, retirementSnapshot } from "./worker-candidate.mjs";
 import { repoOf } from "./workflow-events.mjs";
 
@@ -36,7 +37,64 @@ export function repoOperations(meta, ...operations) {
   };
 }
 
-const snapshots = { candidate: candidateSnapshot, retirement: retirementSnapshot, removed: removedSnapshot };
+const snapshots = { candidate, retirement: retirementSnapshot, removed: removedSnapshot };
+
+function checkoutStamp(path, dir = run("git", ["-C", path, "rev-parse", "--absolute-git-dir"]).trimEnd()) {
+  // update-ref creates a lock in dir. The linked HEAD, real index and checkout must stay untouched.
+  const watched = ["HEAD", "gitdir", "commondir", "index"].map(file => join(dir, file));
+  watched.push(path, ...readdirSync(path, { recursive: true }).sort().map(file => join(path, file)));
+  return digest(watched.map(file => {
+    const { dev, ino, ctimeNs, mtimeNs, mode, size } = lstatSync(file, { bigint: true });
+    return [file, dev, ino, ctimeNs, mtimeNs, mode, size].join("/");
+  }));
+}
+
+// Read immutable objects directly. The real index still represents the pre-commit checkout.
+export function verifyCommit(job, sha) {
+  const { base, workspace: { path } } = job;
+  requireJob(typeof sha === "string" && /^[a-f0-9]+$/.test(sha) && sha.length === base.length && sha !== base);
+  const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  const git = (...args) => utf8.decode(execFileSync("git", ["--no-replace-objects", ...args], {
+    cwd: path, timeout: 8000, stdio: "pipe", env: { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" },
+  }));
+  const parents = git("cat-file", "commit", sha).split("\n\n", 1)[0].split("\n").filter(s => s.startsWith("parent "));
+  requireJob(parents.length === 1 && parents[0] === "parent " + base);
+  const raw = git("diff-tree", "-r", "-z", "--no-renames", "--no-abbrev", "--no-ext-diff", "--no-textconv",
+    "--ignore-submodules=none", "--raw", base, sha, "--").split("\0");
+  requireJob(raw.pop() === "" && raw.length > 0 && raw.length <= 128);
+  const files = [];
+  for (let i = 0; i < raw.length; i += 2) {
+    const match = /^:(000000|100644|100755) (000000|100644|100755) ([a-f0-9]+) ([a-f0-9]+) [AMD]$/.exec(raw[i]);
+    requireJob(match && raw[i + 1]);
+    const [, from, to, oldId, newId] = match;
+    files.push(Object.freeze({ path: raw[i + 1],
+      before: from === "000000" ? null : git("cat-file", "blob", oldId),
+      after: to === "000000" ? null : git("cat-file", "blob", newId),
+      beforeMode: from === "000000" ? null : from, afterMode: to === "000000" ? null : to }));
+  }
+  files.sort((a, b) => a.path === b.path ? 0 : a.path < b.path ? -1 : 1);
+  requireJob(digest([base, files]) === job.candidate && job.checkout === checkoutStamp(path));
+  return Object.freeze(files);
+}
+
+function candidate(job, commit) {
+  if (!job.checkout) return candidateSnapshot(job, commit);
+  if (commit === undefined) {
+    const view = candidateSnapshot(job);
+    requireJob(checkoutStamp(job.workspace.path) === job.checkout);
+    view.unchanged();
+    return view;
+  }
+  const { dir, sameHead } = checkWorkspaceLocation(job, commit);
+  const files = verifyCommit(job, commit);
+  function unchanged() {
+    requireJob(checkoutStamp(job.workspace.path, dir) === job.checkout &&
+      sameHead() && primaryMatches(dirname(dirname(dir)), job.base));
+    return true;
+  }
+  unchanged();
+  return { files, hash: job.candidate, unchanged };
+}
 
 function snapshotData(job, commit, kind) {
   const view = snapshots[kind](job, commit);
@@ -45,12 +103,8 @@ function snapshotData(job, commit, kind) {
   if (kind !== "removed") {
     // Preserve the in-process guard against same-byte rewrites and replaced worktree metadata.
     const dir = run("git", ["-C", path, "rev-parse", "--absolute-git-dir"]).trimEnd();
-    const watched = [dir, ...["HEAD", "gitdir", "commondir", "index"].map(file => join(dir, file)),
-      path, ...readdirSync(path, { recursive: true }).sort().map(file => join(path, file))];
-    stamp = digest([commit, watched.map(file => {
-      const { dev, ino, ctimeNs, mtimeNs, mode, size } = lstatSync(file, { bigint: true });
-      return [file, dev, ino, ctimeNs, mtimeNs, mode, size].join("/");
-    })]);
+    const { dev, ino, ctimeNs, mtimeNs, mode, size } = lstatSync(dir, { bigint: true });
+    stamp = digest([commit, checkoutStamp(path, dir), [dir, dev, ino, ctimeNs, mtimeNs, mode, size].join("/")]);
   }
   view.unchanged();
   return { hash: view.hash, files: view.files, stamp };
@@ -162,7 +216,7 @@ export function enqueue(db, ctx, { id, role, template, worker, source }) {
   });
 }
 
-function capacity(db, ctx, job) {
+export function capacity(db, ctx, job, retiring) {
   const rows = db.prepare("SELECT data FROM allocations").all().map(r => JSON.parse(r.data));
   const repo = rows.filter(r => r.repo === job.repo);
   const groups = { machine: rows, repository: repo, plan: repo.filter(r => r.plan === job.plan),
@@ -173,7 +227,8 @@ function capacity(db, ctx, job) {
       jobs.filter(predicate).length < limits[kind];
     return room(job.role, r => r.role === job.role && r.busy) &&
       room("windows", r => r.window) &&
-      (job.tree || job.role !== "developer" || room("trees", r => r.tree));
+      (job.tree || job.role !== "developer" || room("trees", r => r.tree &&
+        (!retiring || r.repo !== retiring.repo || r.id !== retiring.id)));
   });
 }
 
@@ -201,26 +256,32 @@ export function startJob(db, ctx, id, attempt) {
   if (slot.existing) return slot.existing;
 
   // Commit before each external effect. An interrupted start is never launchable again.
-  let job = slot.fresh;
-  if (job.tree && !job.workspace) {
-    check(ctx, job, "launch");
-    const name = "wm-" + id;
-    const target = { sha: job.base };
-    const workspace = ctx.create ? ctx.create(name, target) : inRepo(job.repo, createWorkspace, name, target);
-    requireJob(workspace.name === name && workspace.sha === job.base &&
-      workspace.path === join(job.repo, ".worktrees", name));
-    const view = workflowSnapshot({ repo: job.repo, workspace }, undefined, "retirement");
-    requireJob(!view.files.length);
-    job = atomic(db, () => {
-      current(db, ctx, job, "launch", "starting");
-      view.unchanged();
-      return save(db, job, { workspace, ownership: ownership(workspace), snapshot: view.hash });
-    });
+  let job = slot.fresh, workspace;
+  try {
+    if (job.tree && !job.workspace) {
+      check(ctx, job, "launch");
+      const name = "wm-" + id;
+      const target = { sha: job.base };
+      const created = ctx.create ? ctx.create(name, target) : inRepo(job.repo, createWorkspace, name, target);
+      requireJob(created.name === name && created.sha === job.base &&
+        created.path === join(job.repo, ".worktrees", name));
+      workspace = created;
+      const view = workflowSnapshot({ repo: job.repo, workspace }, undefined, "retirement");
+      requireJob(!view.files.length);
+      job = atomic(db, () => {
+        current(db, ctx, job, "launch", "starting");
+        view.unchanged();
+        return save(db, job, { workspace, ownership: ownership(workspace), snapshot: view.hash });
+      });
+    }
+    const view = job.tree && snapshot(job);
+    if (job.previous) released(ctx, job.previous);
+    current(db, ctx, job, "launch", "starting");
+    if (view) view.unchanged();
+  } catch (error) {
+    closeFailedJob(db, ctx, { id, attempt, workspace }, null);
+    throw error;
   }
-  const view = job.tree && snapshot(job);
-  if (job.previous) released(ctx, job.previous);
-  current(db, ctx, job, "launch", "starting");
-  if (view) view.unchanged();
   const handle = ctx.launch(job);
   requireJob(handle?.instance === job.attempt);
   return atomic(db, () => {
@@ -229,30 +290,62 @@ export function startJob(db, ctx, id, attempt) {
   });
 }
 
+// Only a pre-launch failure or a confirmed exit can release capacity after cancellation.
+export function closeFailedJob(db, ctx, { id, attempt, workspace }, pid) {
+  return atomic(db, () => {
+    const job = resource(db, id, repoOf(ctx));
+    requireJob(job?.plan === ctx.plan && job.binding === ctx.binding && job.policy === ctx.policy &&
+      job.attempt === attempt && (pid === null ? job.state === "starting" :
+        job.state === "running" && job.handle.instance === attempt && job.handle.pid === pid));
+    if (job.tree && !job.workspace) {
+      // Workmux may have created the checkout before failing to return a valid receipt.
+      job.workspace = workspace;
+      job.tree = !!workspace || existsSync(join(job.repo, ".worktrees", "wm-" + id, ".git"));
+    }
+    return save(db, job, { state: "closed", busy: false, window: false, ended: ctx.now(),
+      proof: undefined, candidate: undefined });
+  });
+}
+
 export function reconcileJob(db, ctx, expected) {
   const job = current(db, ctx, expected, "release", "running", "idle", "closing");
   const seen = ctx.observe(job);
   requireJob(seen?.attempt === job.attempt && seen.ended === true && /^[0-9a-f]{64}$/.test(seen.proof));
-  const view = job.tree ? workflowSnapshot(job, undefined, "retirement") : null;
+  const closed = seen.gone === true && (!job.tree || seen.released === true);
+  let view;
+  try {
+    if (job.tree) view = workflowSnapshot(job, undefined, "retirement");
+  } catch (error) {
+    if (job.state === "running" && closed) closeFailedJob(db, ctx, job, job.handle.pid);
+    throw error;
+  }
   const candidate = view?.files.length ? digest([job.base, view.files]) : null;
+  const checkout = job.tree && ctx.temporaryIndex ? checkoutStamp(job.workspace.path) : undefined;
   if (job.state !== "running")
     requireJob(job.proof === seen.proof && job.snapshot === view?.hash && job.candidate === candidate);
   return atomic(db, () => {
     current(db, ctx, job, "release", "running", "idle", "closing");
     view?.unchanged();
+    let { handle } = job;
     if (job.state === "running") {
+      if (seen.viewer !== undefined || handle.viewer === null || (handle.pid && !handle.viewer)) {
+        requireJob(typeof seen.viewer === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,255}$/.test(seen.viewer) &&
+          (handle.viewer == null || handle.viewer === seen.viewer) &&
+          !handle.excludedViewers?.includes(digest(seen.viewer.toLowerCase())) &&
+          (handle.turn || (Number.isSafeInteger(handle.pid) && handle.pid > 0)));
+        handle = { ...handle, viewer: seen.viewer };
+      }
       db.prepare("INSERT INTO rounds VALUES(?,?,?,?,?,?,?,?)").run(job.repo, job.id, job.attempt,
         job.generation, job.worker, candidate, view?.hash ?? null, seen.proof);
-      const { viewer, turn, pid } = job.handle;
+      const { viewer, turn, pid } = handle;
       if (viewer && (turn || pid)) {
         const record = db.prepare("INSERT INTO flow_checks VALUES(?,?,?)");
         record.run(job.attempt, "turn", JSON.stringify(digest([viewer, turn ?? pid])));
         record.run(job.attempt, "viewer", JSON.stringify(digest(viewer.toLowerCase())));
       }
     }
-    const closed = seen.gone === true && (!job.tree || seen.released === true);
     const state = closed ? "closed" : job.state === "closing" ? "closing" : "idle";
-    return save(db, job, { state, busy: false, window: !closed,
+    return save(db, job, { handle, state, checkout, busy: false, window: !closed,
       ended: job.ended ?? ctx.now(), proof: seen.proof, candidate, snapshot: view?.hash });
   });
 }
@@ -321,6 +414,14 @@ export function retireTree(db, ctx, expected) {
   const view = workflowSnapshot(job, job.commit);
   const review = verdict(ctx, job, "pass");
   requireJob(review.dependencies === 0 && review.commit === job.commit && view.hash === job.candidate);
+  // Git's non-forced removal checks HEAD against the index. Never discard independently staged content.
+  using dir = job.checkout ? mkdtempDisposableSync(join(tmpdir(), "workflow-retire-")) : null;
+  const env = dir && { ...process.env, GIT_INDEX_FILE: join(dir.path, "index") };
+  const git = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.splitIndex=false"];
+  if (dir) {
+    run("git", ["-C", path, ...git, "diff-index", "--cached", "--quiet", job.base, "--"]);
+    execFileSync("git", [...git, "read-tree", job.commit], { cwd: path, env, timeout: 8000, stdio: "pipe" });
+  }
   released(ctx, job);
   const reserved = atomic(db, () => {
     current(db, ctx, job, "retire", "accepted");
@@ -330,8 +431,8 @@ export function retireTree(db, ctx, expected) {
   released(ctx, job);
   current(db, ctx, reserved, "retire", "removing");
   view.unchanged();
-  run("git", ["-C", job.repo, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-    "worktree", "remove", "--", path]);
+  execFileSync("git", [...git, "worktree", "remove", "--", path],
+    { cwd: job.repo, env: env ?? process.env, timeout: 8000, stdio: "pipe" });
   return recoverJob(db, ctx, reserved);
 }
 
