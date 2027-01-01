@@ -6,12 +6,14 @@ export const sessionPattern = uuid;
 
 export function probe(options = {}) {
   return probeCli("codex", options, run =>
-    hasOptions(run(["exec", "--help"]), ["--json", "--sandbox", "--model", "--cd", "--skip-git-repo-check", "resume"]));
+    hasOptions(run(["exec", "--help"]), ["--json", "--sandbox", "--model", "--cd", "--skip-git-repo-check",
+      "--ignore-user-config", "--web-search", "resume"]));
 }
 
 export function prepare({ cwd, permission, model, effort, resume, skipGitRepoCheck }, prompt) {
   const sandbox = permission === "workspace-write" ? permission : "read-only";
-  const args = ["exec", "-s", sandbox, "-C", cwd, ...(resume ? ["resume", resume] : []), "--json"];
+  const args = ["exec", "--ignore-user-config", "--web-search", "disabled", "-s", sandbox, "-C", cwd,
+    ...(resume ? ["resume", resume] : []), "--json"];
   if (permission === "read-only" && skipGitRepoCheck === true) args.push("--skip-git-repo-check");
   if (model && model !== "default") args.push("-m", model);
   if (effort) args.push("--effort", effort);

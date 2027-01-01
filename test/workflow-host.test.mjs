@@ -95,7 +95,7 @@ const mode = file => statSync(file).mode & 0o777;
 const read = file => readFileSync(file, "utf8");
 const large = "x".repeat(24000) + "\n";
 const flags = "--json --sandbox --cd --model --mode --input-format --output-format --conversation --settings\n" +
-  "--permission-mode --approval-policy --session-id --patch --skip-git-repo-check\nresume";
+  "--permission-mode --approval-policy --session-id --patch --skip-git-repo-check --ignore-user-config --web-search\nresume";
 const step = { id: "draft", needs: [], files: ["src/a", "src/b"], brief: "同步更新两个文件",
   developer: "writer", reviewer: "peer", validator: "node" };
 
@@ -166,6 +166,8 @@ function project(t, { lead = "agy", peer = "agy", reject = false, reuse, pinned 
     });
     child.stdin.on("data", chunk => setImmediate(() => {
       assert.equal(shell, false);
+      if (program === "codex")
+        assert.deepEqual(args.slice(0, 4), ["exec", "--ignore-user-config", "--web-search", "disabled"]);
       const prompt = program === "agy" ? JSON.parse(chunk).message.content : chunk.toString();
       launches.push(program);
       assert.equal(prompt.split("Workmux Callback · 公共规则").length, 2);
@@ -195,7 +197,9 @@ function project(t, { lead = "agy", peer = "agy", reject = false, reuse, pinned 
         writeFileSync(join(cwd, "src/b"), large);
       } else {
         assert.match(prompt, /角色：独立审核 Worker/);
-        assert.match(prompt, /严禁调用 shell/);
+        assert.match(prompt, /无内置文件读取工具时仅可用只读查看命令读取本目录文件/);
+        assert.match(prompt, /严禁修改文件、执行候选代码、运行测试、联网或调用 MCP/);
+        assert.match(prompt, /passed 表示审核任务完成，无论 verdict 为 pass 还是 changes 都必须填 true/);
         assert.ok(!cwd.startsWith(repo + "/"));
         if (program === "codex") assert.ok(args.includes("--skip-git-repo-check"));
         reviews.push(cwd);

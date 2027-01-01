@@ -19,6 +19,7 @@ const replies = {
   "codex exec --help": [
     "Commands:", "  resume  Continue a session", "Options:", "  --json", "  -s, --sandbox <MODE>",
     "  -m, --model <MODEL>", "  -C, --cd <DIR>", "  --skip-git-repo-check",
+    "  --ignore-user-config", "  --web-search <MODE>",
   ].join("\n"),
   "agy --version": "3.0.0",
   "agy --help": "--sandbox --mode --input-format --output-format --conversation --model --settings",
@@ -281,8 +282,9 @@ function checkCommand(harness, child, spec, prompt) {
   assert.ok(child.stdin.writableEnded);
   assert.equal(child.input, harness === "agy" ? JSON.stringify({ event: "user", message: { content: prompt } }) + "\n" : prompt);
   if (harness === "codex") {
-    assert.deepEqual(args, ["exec", "-s", sandbox, "-C", cwd, ...(resume ? ["resume", resume] : []),
-      "--json", ...(explicit ? ["-m", model] : []), ...(effort ? ["--effort", effort] : []), "-"]);
+    assert.deepEqual(args, ["exec", "--ignore-user-config", "--web-search", "disabled", "-s", sandbox, "-C", cwd,
+      ...(resume ? ["resume", resume] : []), "--json", ...(explicit ? ["-m", model] : []),
+      ...(effort ? ["--effort", effort] : []), "-"]);
   } else if (harness === "agy") {
     const deny = [...(write ? [] : ["write_file(*)", "command(*)"]),
       "unsandboxed(*)", "read_url(*)", "execute_url(*)", "mcp(*)", ...(permission === "intent" ? ["read_file(*)"] : [])];
