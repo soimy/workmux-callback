@@ -19,7 +19,7 @@ function requireLocal(ok) {
   if (!ok) throw new Error("Workflow plan or local permission not confirmed.");
 }
 
-function readConfig(file, grant = false) {
+export function readConfig(file, grant = false) {
   let fd;
   try {
     if (grant) {
@@ -43,22 +43,18 @@ async function run(plan, options) {
   requireLocal(options.goal === undefined || boundedText(options.goal));
   requireLocal(options.session === undefined || !options.session.startsWith("-"));
   const session = options.session === undefined ? undefined : resolveSession(options.session);
-  const controller = new AbortController();
-  const abort = () => controller.abort();
-  const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
-  for (const name of signals) process.on(name, abort);
-  try {
-    const result = await runWorkflow({ plan, repo: process.cwd(), goal: options.goal, allowCommit: options.commit === true,
-      allowPush: options.push === true, allowRetire: options.retire === true, remote: options.remote ?? "origin",
-      session, signal: controller.signal });
-    return session ? { ...result, session } : result;
-  } finally {
-    for (const name of signals) process.off(name, abort);
-  }
+  const result = await runWorkflow({ plan, repo: process.cwd(), goal: options.goal, allowCommit: options.commit === true,
+    allowPush: options.push === true, allowRetire: options.retire === true, remote: options.remote ?? "origin",
+    session, signal: options.signal });
+  return session ? { ...result, session } : result;
 }
 
 export function workflowCommand(args, options = {}) {
   const [action, plan, input, file] = args;
+  if (action === "quick") {
+    requireLocal(args.length === 1);
+    return import("./workflow-quick.mjs").then(({ runQuickWorkflow }) => runQuickWorkflow(options));
+  }
   const arity = { authorize: 3, revoke: 2, run: 2, submit: 3, revise: 4, show: 2, inspect: 2 };
   requireLocal(Object.hasOwn(arity, action) && args.length === arity[action] && local.test(plan));
   if (action === "inspect") requireLocal(/^audit-[0-9a-f]{18}$/.test(plan));
@@ -70,7 +66,7 @@ export function workflowCommand(args, options = {}) {
     writePolicy(kind);
     return { plan, authorized: false };
   }
-  checkInbox();
+  if (action === "authorize" || action === "inspect") checkInbox();
   if (action === "authorize") {
     operator();
     const thread = requireCoordinator();

@@ -208,7 +208,8 @@ test(reuse ? "a first-round author cannot review a repair under another PID" :
         Object.assign(task, { sandbox: "read-only", workspace: { path: process.cwd(), sha: slot.base } });
         if (reuse && records.size === 3) {
           // Even if a launcher loses the first exclusion, the final check must reread the ledger.
-          assert.equal(slot.excludedViewers.length, 2);
+          assert.equal(slot.excludedViewers.length, 3);
+          assert.ok(slot.excludedViewers.includes(digest(thread.toLowerCase())));
           task.excludedViewers = [digest([...records.values()].at(-1).progress.accepted.id)];
         }
         const url = new URL("../src/workflow-review.mjs", import.meta.url);

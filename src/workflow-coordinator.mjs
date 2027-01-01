@@ -19,8 +19,14 @@ function confirm(ok) {
 }
 
 function boundGrant(plan) {
-  checkInbox();
   const grant = loadPolicy(".workflow-" + plan);
+  if (grant?.quick === true) {
+    confirm(typeof grant.id === "string" && uuid.test(grant.id) && typeof grant.binding === "string" &&
+      uuid.test(grant.binding) && typeof grant.thread === "string" && grant.config?.workflow?.name === plan);
+    coordinatorSession({ coordinator: grant.config.workflow.coordinator, agents: grant.config.agents }, grant.thread);
+    return grant;
+  }
+  checkInbox();
   confirm(grant?.thread && grant.thread === requireCoordinator(grant.thread) &&
     grant.binding === bindingID() && uuid.test(grant.id));
   return grant;
@@ -33,8 +39,7 @@ export function workflowGrant(plan, repo = repoOf()) {
   return inRepo(repo, boundGrant, plan);
 }
 
-function coordinatorAccess(plan, action, expected, repo = repoOf()) {
-  const grant = workflowGrant(plan, repo);
+function coordinatorAccess(plan, action, expected, repo = repoOf(), grant = workflowGrant(plan, repo)) {
   const { thread } = grant;
   confirm((expected === undefined || thread === expected) && ["show", "submit", "revise"].includes(action));
   const check = (flow, verb) => {
@@ -51,12 +56,16 @@ function coordinatorAccess(plan, action, expected, repo = repoOf()) {
 
 export function coordinator(plan, action, expected) {
   const thread = process.env.CODEX_THREAD_ID;
-  if (thread) {
-    confirm(expected === undefined && uuid.test(thread));
-    return coordinatorAccess(plan, action, thread);
+  if (thread) confirm(expected === undefined && uuid.test(thread));
+  else operator();
+  const grant = workflowGrant(plan);
+  if (grant.quick === true) {
+    const creator = grant.config.workflow.coordinator ? grant.creator : grant.thread;
+    confirm(action === "show" && expected === undefined && (!thread || thread === creator));
+    return coordinatorAccess(plan, action, grant.thread, repoOf(), grant);
   }
-  operator();
-  const access = coordinatorAccess(plan, action);
+  const access = coordinatorAccess(plan, action, thread || undefined, repoOf(), grant);
+  if (thread) return access;
   const [, bare] = access.thread.split(":");
   confirm(bare && (expected === access.thread || expected === bare || (expected === undefined && action === "show")));
   return access;

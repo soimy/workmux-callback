@@ -19,23 +19,29 @@ function verified(ok) {
 
 export const auditId = job => "audit-" + digest([job.id, job.attempt]).slice(0, 18);
 
+function localOwner(plan) {
+  const grant = loadPolicy(".workflow-" + plan);
+  return grant?.quick === true ? grant.thread : requireCoordinator();
+}
+
 function localGrant(plan, owner, policy, binding, grantHash) {
   const grant = loadPolicy(".workflow-" + plan);
-  if (grant?.thread === requireCoordinator(owner) && grant.id === policy &&
-    grant.binding === binding && bindingID() === binding && grant.grants.includes("show") &&
-    (!grantHash || grantHash === digest(grant))) return grant.config;
+  const quick = grant?.quick === true;
+  if (grant?.thread === (quick ? owner : requireCoordinator(owner)) && grant.id === policy &&
+    grant.binding === binding && (quick ? uuid.test(binding) : bindingID() === binding) &&
+    grant.grants.includes("show") && (!grantHash || grantHash === digest(grant))) return grant.config;
 }
 
 function available(task) {
   return !workerDecision(task) && !planBlocked(task);
 }
 
-const inRepo = repoOperations(import.meta, requireCoordinator, localGrant, read, available);
+const inRepo = repoOperations(import.meta, localOwner, localGrant, read, available);
 
 function executionContext(host, spec) {
   const ctx = { ...host, agents: spec.agents, version: spec.version };
   if (!spec.coordinator && !host.grantHash) return ctx;
-  const owner = inRepo(repoOf(ctx), requireCoordinator);
+  const owner = inRepo(repoOf(ctx), localOwner, host.plan);
   coordinatorSession(spec, owner);
   verified(!host.owner || host.owner === owner);
   ctx.owner = owner;
@@ -428,6 +434,9 @@ export function driveWorkflow(db, ctx, event) {
         ready();
         verified(ctx.check(slot, "launch") === true && (!candidate || ctx.check(slot, "inspect") === true));
         excluded = excludedViewers(db, slot);
+        if (slot.role === "reviewer" && ctx.owner)
+          excluded.push(digest(coordinatorSession(spec, ctx.owner).toLowerCase()));
+        excluded = [...new Set(excluded)];
       } catch (error) {
         closeFailedJob(db, ctx, slot, null);
         throw error;

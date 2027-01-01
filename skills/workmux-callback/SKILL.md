@@ -44,6 +44,9 @@ description: Connect a main Codex conversation to Workmux agents in Rex on macOS
 
 ## R8 计划登记
 
+- 用户用自然语言要求编排开发与独立审核时，主 checkout 中的 Codex、agy、dst 先按 [R8 快速编排](r8-quick.md) 核对范围和测试，再调用一次 `workmux-callback workflow quick`，等待用户在 macOS 弹窗确认。
+- 默认由当前对话给出步骤；需要自主规划时用 `--lead`。无需手写授权文件、抄会话 ID 或更改日常绑定。提交、推送、回收各自需要明确授权。
+
 - 用 `workflow.coordinator` 引用本机已授权的协调员模板，职责 `coordinator`、权限 `intent`、并发 1。模板的 `harness` 可为 codex、agy 或 dst。开发、独立审核与协调分别使用不同会话。旧计划省略协调员时只沿用原 Codex 绑定。
 - agy、dst 由受信隔离宿主在额外授权后续接原会话，只交计划意图，禁止调用工具。审核需另启只读会话并核实固定候选全文与原始工具结果。没有对应适配器、用量或权限就暂停，不借用其他会话、不伪造环境变量。
 

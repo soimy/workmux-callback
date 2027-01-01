@@ -33,6 +33,13 @@ const help = `workmux-callback · Workmux → Rex → Codex / agy / dst
   collect BATCH
   advise TICKET 'ADVICE' [--choose N]
   workflow authorize NAME PRIVATE_FILE | workflow revoke NAME
+  workflow quick --dev ENGINE --review ENGINE --test FILE[,FILE...] [--name PLAN] [--confirm dialog|tty]
+      (--files FILE[,FILE...] --brief TEXT [--step-id ID] | --steps-file PATH
+       | --lead ENGINE --allow RULE[,RULE...] --goal TEXT [--max-steps N])
+      [--dev-model MODEL] [--review-model MODEL] [--lead-model MODEL]
+      [--dev-prompt TEXT] [--review-prompt TEXT] [--lead-prompt TEXT]
+      [--e2e FILE[,FILE...]] [--artifacts FILE[,FILE...]] [--minutes N] [--repairs N] [--trees N] [--parallel N]
+      [--commit] [--push] [--remote NAME] [--retire] [--session NAME|ID] [--repo PATH]
   workflow run NAME [--goal TEXT] [--commit] [--push] [--remote NAME] [--session NAME|ID] [--retire] [--repo PATH]
   workflow submit NAME FILE [--thread ID] | workflow revise NAME VERSION FILE [--thread ID]
   workflow show|watch NAME [--thread ID]
@@ -77,6 +84,9 @@ const help = `workmux-callback · Workmux → Rex → Codex / agy / dst
   github publish TASK --result TEXT (--review COMMENT|REQUEST_CHANGES | --commit SHA)
 
 Run from the primary Git checkout, or pass --repo PATH.
+Quick uses codex, agy or dst for each ENGINE. List options may repeat. E2E defaults to --test.
+Quick asks for local approval in a macOS dialog. Only a maintainer terminal can use --confirm tty.
+L3 requires both --commit and --push. Each step needs a distinct ID and a tree slot unless --retire frees one.
 Workflow grants cover planning only. Run requires a local maintainer terminal outside Codex.
 --commit and --push authorize separate actions for this run. The default remote is origin.
 Workflow run is headless by default. --session validates a Rex session and records its ID in the summary.
@@ -158,6 +168,10 @@ async function start(session, thread, autoChoose, include, engine) {
 }
 
 async function main() {
+  const quickLists = ["files", "allow", "test", "e2e", "artifacts"];
+  const quickStrings = ["dev", "review", "lead", "name", "brief", "step-id", "steps-file", "max-steps",
+    "dev-model", "review-model", "lead-model", "dev-prompt", "review-prompt", "lead-prompt",
+    "minutes", "repairs", "trees", "parallel", "confirm"];
   const parser = {
     allowPositionals: true,
     tokens: true,
@@ -212,23 +226,36 @@ async function main() {
     Object.assign(parser.options, {
       goal: { type: "string" }, commit: { type: "boolean" }, push: { type: "boolean" }, remote: { type: "string" },
     });
+    for (const key of quickStrings) parser.options[key] = { type: "string" };
+    for (const key of quickLists) parser.options[key] = { type: "string", multiple: true };
   }
   const { values: v, tokens, positionals: [command, ...args] } = parseArgs(parser);
   if (command === "workflow") {
     const allowed = ["repo", "help"];
-    if (args[0] === "run") allowed.push("goal", "commit", "push", "remote", "session", "retire");
+    const execute = ["run", "quick"].includes(args[0]);
+    if (execute) allowed.push("goal", "commit", "push", "remote", "session", "retire");
+    if (args[0] === "quick") allowed.push(...quickStrings, ...quickLists);
     if (["submit", "revise", "show", "watch"].includes(args[0])) allowed.push("thread");
     const keys = Object.keys(v);
     if (keys.some(key => !allowed.includes(key)) || v.repo === "" ||
-        tokens.filter(token => token.kind === "option").length !== keys.length)
+        keys.some(key => !parser.options[key].multiple &&
+          tokens.filter(token => token.kind === "option" && token.name === key).length !== 1))
       throw new Error("Invalid workflow options.");
     if (v.help) return process.stdout.write(help + "\n");
-    useRepository(v.repo);
+    v.repo = useRepository(v.repo);
     const { workflowCommand, watchWorkflow } = await import("../src/workflow-cli.mjs");
     if (args[0] === "watch") return watchWorkflow(args, v);
-    const result = await workflowCommand(args, v);
-    if (args[0] === "run" && result.status !== "completed") process.exitCode = 1;
-    return process.stdout.write(JSON.stringify(result) + "\n");
+    const controller = new AbortController();
+    const signals = execute ? ["SIGINT", "SIGTERM", "SIGHUP"] : [];
+    const abort = () => controller.abort();
+    for (const name of signals) process.on(name, abort);
+    try {
+      const result = await workflowCommand(args, { ...v, signal: controller.signal });
+      if (execute && result.status !== "completed") process.exitCode = 1;
+      return process.stdout.write(JSON.stringify(result) + "\n");
+    } finally {
+      for (const name of signals) process.off(name, abort);
+    }
   }
   if (!command || v.help) return process.stdout.write(help + "\n");
   if (command === "worker") {
