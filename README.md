@@ -77,11 +77,11 @@ workmux-callback worker pending guide
 
 需要独立审核并跨回合继续时，创建计划可加 `--audit draft+review+fix+recheck`。审核者用 `worker inspect` 只读核对固定候选。退回后在新工作树修复，复审通过并验收对应提交后才释放依赖。按[独立审核与续接](docs/setup.md#独立审核与续接)区分 `worker next` 和普通只读批次。无需 persistent 模式，监听器不会自行派发或提交。
 
-### R8 计划登记（开发版）
+### R8 计划登记与本地执行（开发版）
 
-[本机计划授权](docs/setup.md#r8-计划登记)支持用 `workflow.coordinator` 指定协调员模板。Codex、agy、dst 都可配置为协调员、开发者或独立审核者。同一后端须使用不同会话。按本机许可、模型和可核验证据准入，不自动更换后端。
+[本机计划授权](docs/setup.md#r8-计划登记)支持用 `workflow.coordinator` 指定协调员模板。Codex、agy、dst 均可配置为协调员、开发者或独立审核者，同一后端须使用不同会话。按本机能力探测、许可和可核验证据准入，不自动更换后端。
 
-绑定的 Codex 可用 `workflow submit NAME FILE` 提交计划，用 `workflow revise NAME VERSION FILE` 修订未开工步骤。agy、dst 由[隔离宿主](docs/dev/workflow-backends.md)续接原会话，受控提交和修订仍走同一授权检查。普通 CLI 和监听器不会自动启动宿主、调用模型或操作 Git。
+绑定的 Codex 可直接运行 `workflow submit NAME FILE` / `workflow revise NAME VERSION FILE`；绑定 agy 或 dst 的主仓库也可在维护者终端显式传入 `--thread ID` 执行同样命令。维护者可在终端运行 `workmux-callback workflow run NAME [--goal TEXT] [--session SID] [--commit] [--push] [--remote NAME] [--retire]` 启动最小 R8 本地执行宿主，按独立授权驱动规划、Workmux 建树、Rex 后台状态页、三后端开发/独立审核与 L0–L3 交付。日常 R7 监听器仍保持冻结，不会自动启动 R8 宿主或操作 Git。
 
 用 `workflow show NAME` 查看只读快照，用 `workflow watch NAME` 跟踪步骤、资源和用量。两者均不领取或推进任务。唤醒次数只统计登记的重规划请求，模型调用量须另核对原始用量。
 

@@ -34,17 +34,18 @@ R1–R7（维护冻结区）及早期 R8.0–R8.4 的历史计划与交付记录
 
 **实测证据**：全量离线 `node --test` **662/662 通过**；`R8_REAL_CLI=1` 隔离实测确认 `codex 0.180.0`、`agy 1.6.7`、`dsh 0.4.0-rc.2` 均完成 >22 KiB 只读审核与双文件自主 `workspace-write`。
 
-### M3 · 最小 R8 本地执行宿主与无 Codex 端到端闭环（进行中）
+### M3 · 最小 R8 本地执行宿主与无 Codex 端到端闭环（已完成，独立复审通过）
 
 **目标**：补齐缺失的生产执行层，让 R8 不再停留在单测夹具中。
 
-- 新增 `workmux-callback workflow run <plan> --session <SID>` 最小本地执行宿主，串联 `driveWorkflow`、Workmux 建树、Rex 后台可见标签页与三个 `BackendAdapter`。
-- 让 `workflow` CLI 支持任一绑定后端（不再硬编码只认 `CODEX_THREAD_ID`）。
-- 跑通 `workflow-backends.md` 开篇示例：**agy 主持 + dst 多文件直接开发/测试/原树退回修复 + 另一 agy 独立审核**（全程无 Codex 进程、登录或绑定）。
+- [x] 新增 `src/workflow-host.mjs` 与 `workmux-callback workflow run <plan> [--goal] [--session <SID>] [--commit] [--push] [--remote] [--retire]` 最小本地执行宿主，串联 `driveWorkflow`、Workmux 建树、Rex 显式会话后台状态标签页（不抢焦点、退出精确 `block close`）与三个 `BackendAdapter`。
+- [x] 让 `workflow submit/revise/show/watch` 支持 Codex/agy/dst 任一绑定后端（不再硬编码只认 `CODEX_THREAD_ID`），同时保持原有防伪造绑定边界。
+- [x] 补齐异步 Git 交付（临时索引单父提交 + 远端 URL 绑定 + SIGTERM 让出拦截）、确定失败/撤权/快照异常原子释放名额、单树多前置汇合与已完成计划显式 `--retire` 回收。
+- [x] 跑通 `workflow-backends.md` 开篇示例：**agy 主持 + dst 多文件直接开发/测试/原树退回修复 + 另一 agy 独立审核**（全程 `codex` 不在 `PATH`）。
 
-**通过门槛**：隔离临时仓库 + 独立 Rex + 真实 CLI 完整跑通上述无 Codex L0–L3 闭环，保留完整原始证据与错误诊断。
+**实测证据**：全量离线 `node --test` **726/726 通过**（8 项 opt-in 实测默认跳过）；`R8_REAL_LAB=1` 确认隔离真 Rex 分屏保留通过；`R8_REAL_E2E=1` 隔离临时仓库 + 真实 `workmux` + 隔离 `rex` + 真实登录 `agy 1.6.7` / `dsh 0.4.0-rc.2` 跑通完整 L0–L3（含首审 `changes` 退回、0 唤醒原树修复 `repairs=1` / `coordinator.calls=1` / `wakes=0`、独立复审 `pass`、单父提交与裸远端推送回读）。
 
-### M4 · 互换轮换矩阵与 R8.5 成本/恢复验收
+### M4 · 互换轮换矩阵与 R8.5 成本/恢复验收（下一步）
 
 **目标**：按实测结果验证三后端互换与真实降本目标。
 

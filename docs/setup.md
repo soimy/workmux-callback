@@ -289,13 +289,19 @@ workmux-callback worker verify docs --thread "$ID" --checks '已逐项核实入�
 
 `harness` 选择 `codex`、`agy` 或 `dst`。同一后端可承担多个角色，必须用独立会话。协调员模板固定 `role: coordinator`、`permission: intent`、并发 1，必须与本机绑定一致，不能通过修订更换。旧计划省略 `workflow.coordinator` 时仅匹配原 Codex 绑定。
 
-例如在已明确选用专用 agy 绑定的隔离环境，可将上例 `lead.harness` 改为 `agy`、`writer.harness` 改为 `dst`、`peer.harness` 改为 `agy`（支持 `workspace-write` 或显式 `proposal`）。审核使用新会话，禁用协调员或作者会话自审。当前 R8 执行宿主和三后端统一适配器仍在按里程碑推进，见[工作流规范](dev/workflow-backends.md)与[实施状态](dev/workflow.md)。仅运行 `bind`、`authorize` 或 `start` 不会启动 R8 执行，不要代填会话 ID 或借用 Codex 绕过。
+例如在已明确选用专用 agy 绑定的隔离环境，可将上例 `lead.harness` 改为 `agy`、`writer.harness` 改为 `dst`、`peer.harness` 改为 `agy`（支持 `workspace-write` 或显式 `proposal`）。审核使用新会话，禁用协调员或作者会话自审。完整规范与当前实测状态见[工作流规范](dev/workflow-backends.md)与[实施状态](dev/workflow.md)。仅运行 `bind`、`authorize` 或 `start` 不会启动 R8 执行，不要代填会话 ID 或借用 Codex 绕过。
 
-原绑定 Codex 协调员在主目录使用同结构的计划文件执行 `workmux-callback workflow submit guide plan.json`。成功返回计划名和版本 1。修订用 `workmux-callback workflow revise guide 1 revised.json`，版本必须与本地相符。已开始的步骤保持原分配。未开始的步骤可改用已授权模板、增加依赖。不得增加预算、移除验收条件或将提案改为直接写入。步骤名在主目录独占。过期、变更绑定、动作未确认或缺少许可时停止并核对原记录。
+维护者可在智能体会话外的本地终端运行 `workmux-callback workflow run guide [--goal TEXT] [--session SID] [--commit] [--push] [--remote origin] [--retire]` 启动最小 R8 本地执行宿主：
+- 未提交计划时若提供 `--goal` 且协调员具有 `submit` 权限，宿主通过统一适配器续接绑定的协调员在授权边界内拆解并提交计划；
+- 为每个开发步骤在 `.worktrees/` 通过 Workmux 建树，按仓库级角色 Skill 启动对应后端执行多文件开发与独立只读审核（含退回原树修复与 L0–L3 本地复算）；
+- 传入 `--session SID` 时在显式指定的 Rex 会话打开不抢焦点的后台状态标签页，退出时仅关闭自身状态窗格，不影响用户同窗新增分屏；
+- `--commit`、`--push`、`--retire` 均须分别显式授权，默认只读验证到交付前停止。
+
+原绑定协调员（Codex 直接运行，agy/dst 在维护者终端显式加 `--thread ID`）在主目录使用同结构的计划文件执行 `workmux-callback workflow submit guide plan.json`。成功返回计划名和版本 1。修订用 `workmux-callback workflow revise guide 1 revised.json`，版本必须与本地相符。已开始的步骤保持原分配。未开始的步骤可改用已授权模板、增加依赖。不得增加预算、移除验收条件或将提案改为直接写入。步骤名在主目录独占。过期、变更绑定、动作未确认或缺少许可时停止并核对原记录。
 
 维护者可在本地终端执行 `workmux-callback workflow revoke guide` 撤销登记权限。记录保留，重新授权不会接管原计划。继续新工作应使用新计划和步骤名。模板能力和执行宿主限制见[开发记录](dev/workflow.md)。
 
-原 Codex 协调员执行 `workmux-callback workflow show guide` 可查看步骤、版本、验收层级、占用、等待原因和下一步。用 `workmux-callback workflow watch guide` 在终端每两秒刷新一次，内容变化时输出，完成、过期或按 Ctrl+C 时退出。重定向或管道只打印一次。用量来自最近一次本机记录，未知不能当作零。查询展示保存时的结论，不重做 Git 验收，不领取事件或操作 Worker。
+原绑定协调员执行 `workmux-callback workflow show guide`（非 Codex 绑定加 `--thread ID`）可查看步骤、版本、验收层级、占用、等待原因和下一步。用 `workmux-callback workflow watch guide` 在终端每两秒刷新一次，内容变化时输出，完成、过期或按 Ctrl+C 时退出。重定向或管道只打印一次。用量来自最近一次本机记录，未知不能当作零。查询展示保存时的结论，不重做 Git 验收，不领取事件或操作 Worker。
 
 “唤醒”指已登记的重规划请求，含发送结果待对账的请求。一次唤醒可能产生多次模型调用。用量核对包括退回前的开发和审核回合。缺少原始记录、用量回退或无法匹配时，保留现场并核对[验收依据](dev/workflow.md#r85-隔离验收)。
 

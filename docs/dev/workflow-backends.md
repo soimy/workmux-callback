@@ -92,8 +92,8 @@ flowchart LR
 
 | 能力 | 状态 | 说明 |
 | --- | --- | --- |
-| R8 权限契约、配置编译、事件状态机、资源占位、L0–L3 验证框架 | `unit-only` | M1 解除后端硬编码并支持 `brief` 与边界 Grant；M2 已接入 `adapter-v1` 复算、异步 `runCheckAsync` 与显式 `ctx.repo` |
-| 仓库级角色 Skill 片段与加载器 | `已接入适配器` | M1 实现 `skills/workmux-callback/roles/` 与 `src/workflow-skill.mjs`，M2 已接入三后端统一启动与回执核验 |
-| 统一后端适配器 `src/adapters/{index,codex,agy,dst}.mjs`（含 agy/dst `workspace-write`） | `真实 CLI 已实测（M2）` | 零版本号/单模型硬锁，破除 8 KiB 审核上限；`R8_REAL_CLI=1` 已实测 `codex` / `agy` / `dsh` 各完成 >22 KiB 只读与双文件自主写入 |
-| 生产级本地执行宿主（`workflow run`） | `进行中（M3）` | 正在构建串联 `driveWorkflow`、适配器、Workmux/Rex 与三后端 CLI 的最小执行宿主 |
-| R8.5 真实登录跨回合与 80% 降本验收 | `未验收（M4）` | 需在 M3 宿主就绪后关闭 persistent 实测 |
+| R8 权限契约、配置编译、事件状态机、资源占位、L0–L3 验证框架 | `已接入生产宿主（M1–M3）` | M1 解除后端硬编码并支持 `brief` 与边界 Grant；M2 接入 `adapter-v1` 复算、异步 `runCheckAsync` 与显式 `ctx.repo`；M3 接入异步 Git 交付与失败名额释放 |
+| 仓库级角色 Skill 片段与加载器 | `已接入适配器与宿主` | M1 实现 `skills/workmux-callback/roles/` 与 `src/workflow-skill.mjs`，M2/M3 覆盖三后端三角色首题注入与 L0 核验 |
+| 统一后端适配器 `src/adapters/{index,codex,agy,dst}.mjs`（含 agy/dst `workspace-write`） | `真实 CLI + E2E 已实测（M2–M3）` | 零版本号/单模型硬锁，破除 8 KiB 审核上限；`R8_REAL_CLI=1` 已实测三后端 >22 KiB 只读与双文件自主写入，M3 补齐 Codex `resume` 显式只读沙箱与 15s 探测超时 |
+| 生产级本地执行宿主（`src/workflow-host.mjs` / `workflow run`） | `已完成（M3，含真实 E2E 与真 Rex 实测）` | 串联 `driveWorkflow`、Workmux 建树、Rex 显式会话后台状态页（精确 `block close`）、三后端 CLI 与 L0–L3 提交推送；`R8_REAL_E2E=1` 已实测无 Codex（`agy` 协调 + `dsh` 开发/原树修复 + 独立 `agy` 复审）L3 闭环 |
+| 27 组互换矩阵与 R8.5 真实登录降本/恢复验收 | `未验收（M4）` | 需在 M3 宿主上完成 27 组轮换实测并关闭 persistent 验证降本与恢复 |

@@ -3,7 +3,7 @@
 仓库当前包含两层清晰的边界：
 
 1. **R1–R7 现行系统（维护冻结区）**：独立 CLI + 监听器（`watch` / `worker` / `github`）+ 可选 Codex Skill。用于日常 Workmux/Rex 窗格提醒、本地 Worker 派发、短交接与 GitHub 协作。下文除 R8 段落外均描述此现行路径。
-2. **R8 工作流引擎（活跃开发区）**：以 [workflow-backends.md](workflow-backends.md) 为单一权威规范，目标为 Codex / agy / dst 三后端平权互换与本地确定性编排。M2 已完成三后端统一适配器（`src/adapters/`）、`adapter-v1` 原始回执复算、异步验证器与显式 `ctx.repo`；模块状态见 [workflow.md](workflow.md)，当前正在 M3 构建本地执行宿主。
+2. **R8 工作流引擎（活跃开发区）**：以 [workflow-backends.md](workflow-backends.md) 为单一权威规范，目标为 Codex / agy / dst 三后端平权互换与本地确定性编排。M2 已完成三后端统一适配器（`src/adapters/`）、`adapter-v1` 原始回执复算、异步验证器与显式 `ctx.repo`；M3 已完成本地执行宿主 `src/workflow-host.mjs`（`workflow run`）、Rex 后台状态标签页与无 Codex 真实 L3 闭环；模块状态见 [workflow.md](workflow.md)，下一步在 M4 完成 27 组互换与 R8.5 降本验收。
 
 [事件驱动的持续编排](event-driven-orchestration.md)记录 R7 的本地计划和批量领取；[短交接](worker-handoff.md)记录可选短引用消息；旧监听器没有自动切换到 R8 的路径。
 
@@ -34,7 +34,7 @@
 | `src/github-publish.mjs` | 协调员调用的专用工作树、受限推送与 GitHub 发布、维护者对账 |
 | `src/tickets.mjs` | 持久绑定、目录权限、单实例锁、批次领取、回复验证和短期文件 |
 | `src/adapters/` | R8 三后端统一适配器（`codex` / `agy` / `dst` 的能力探测、`launch/observe/stop` 与原始 `transcript` 重算 `verifyReceipt`） |
-| `src/workflow-*.mjs` | R8 工作流契约、配置编译、角色 Skill 注入、SQLite 状态机、资源占位、L0–L3 验证、用量回放与 CLI 控制面 |
+| `src/workflow-*.mjs` | R8 工作流契约、配置编译、角色 Skill 注入、SQLite 状态机、资源占位、L0–L3 验证、本地执行宿主（`workflow-host.mjs`）、用量回放与 CLI 控制面 |
 | `scripts/install.mjs`、`skills/workmux-callback/` | CLI 安装、旧版 Codex Skill 与 R8 仓库级角色 Skill 片段（`roles/`） |
 
 ## 协调员身份
