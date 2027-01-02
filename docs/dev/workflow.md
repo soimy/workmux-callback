@@ -2,7 +2,7 @@
 
 本文记录 `src/workflow-*.mjs` 的实际实现与验证边界。目标架构见 [workflow-backends.md](workflow-backends.md)，里程碑进度见 [multi-agent-plan.md](multi-agent-plan.md)。
 
-> **当前状态总览**：M1–M4 已全部收口。生产执行宿主 `src/workflow-host.mjs`（`workmux-callback workflow run`）已通过全 **27 组宿主隔离模拟矩阵**、**10 项运维韧性回归**、**核心 7 组真实登录 CLI 互换实测**（含 3 组纯单后端与 4 组无 Codex）以及 **R8.5 关闭 persistent 真实双步降本验收**（主协调员调用 1 次 vs 基线 123 次，降幅 99.2%；总未缓存输入 78,020 vs 430,611，降幅 81.9%）。
+> **当前状态总览**：M1–M5 已全部收口。生产执行宿主 `src/workflow-host.mjs`（`workflow run`）与一键自然语言编排入口 `src/workflow-quick.mjs`（`workflow quick`：模式 C 当前对话直编 + 模式 A 自主 `--lead` + macOS 原生确认弹窗）均已实测通过；完成全 **27 组宿主隔离模拟**、**10 项运维韧性回归**、**核心 7 组真实登录 CLI 互换实测**与 **R8.5 真实双步降本验收**（主协调员调用 1 次 vs 基线 123 次，降幅 99.2%；总未缓存输入 78,020 vs 430,611，降幅 81.9%）。
 
 ## 模块与实现状态
 
@@ -10,6 +10,7 @@
 | --- | --- | --- | --- |
 | `src/adapters/{index,codex,agy,dst}.mjs` | 三后端能力探测（15s 默认超时）、角色 Skill 首题注入、统一 `launch/observe/stop`（含 Codex `--ignore-user-config --web-search disabled` 与 `resume` 显式沙箱）与原始 `transcript` 重算 `verifyReceipt` | `真实 CLI + 7 组矩阵已实测` | M2 完成，M3/M4 补齐 Codex 用户配置/MCP 隔离、`resume` 显式 `-s/-C` 与 `ended` 关闭确认 |
 | `src/workflow-host.mjs` | 最小 R8 本地执行宿主（`runWorkflow`）：串联协调员规划、Workmux 建树、Rex 显式会话后台状态页、私有证据库、只读 `reviewDir`、异步 Git 交付与名额收口 | `真实 7 组矩阵 + R8.5 已实测` | M3 新增，M4 完成三后端中立审核首题修正、27 组隔离模拟、核心 7 组实测与 R8.5 降本对账 |
+| `src/workflow-quick.mjs` | 一键自然语言编排入口（`workflow quick`）：模式 C 当前对话直编、模式 A 自主 `--lead`、防注入 macOS 原生确认弹窗与 `quick: true` 零干扰作用域 | `真实模式 A+C 已实测` | M5 新增；禁止 `--yes`/`--force` 绕过；真实登录无 Codex 实测模式 C（90.9s，0 协调员调用）与模式 A（84.6s）均达 L3 |
 | `src/workflow-contract.mjs` | 角色意图与版本边界校验 | `已接入宿主` | 随 `workflow-host` 在动作边界复查绑定与授权 |
 | `src/workflow-skill.mjs` | 从本仓库 `skills/workmux-callback/roles/` 加载公共+角色 Skill 拼装首题 | `已接入适配器与宿主` | M1 实现，M2–M4 已在三后端三角色实机运行中全链路核验 |
 | `src/workflow-config.mjs` | 编译五组 JSON、支持 `step.brief` 与 Boundary/Pinned-Steps 两种 Grant、按能力匹配模板 | `已接入宿主` | M1 解除按 `harness` 名称硬锁权限与单模型名限制 |

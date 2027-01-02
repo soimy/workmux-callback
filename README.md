@@ -77,13 +77,24 @@ workmux-callback worker pending guide
 
 需要独立审核并跨回合继续时，创建计划可加 `--audit draft+review+fix+recheck`。审核者用 `worker inspect` 只读核对固定候选。退回后在新工作树修复，复审通过并验收对应提交后才释放依赖。按[独立审核与续接](docs/setup.md#独立审核与续接)区分 `worker next` 和普通只读批次。无需 persistent 模式，监听器不会自行派发或提交。
 
-### R8 计划登记与本地执行（开发版）
+### R8 计划登记与一键编排（开发版）
 
-[本机计划授权](docs/setup.md#r8-计划登记)支持用 `workflow.coordinator` 指定协调员模板。Codex、agy、dst 均可配置为协调员、开发者或独立审核者，同一后端须使用不同会话。按本机能力探测、许可和可核验证据准入，不自动更换后端。
+[本机计划授权](docs/setup.md#r8-计划登记)支持 Codex、agy、dst 三后端平权分工（协调员、开发者、独立审核者任意组合，同一后端自动使用独立会话）。
 
-绑定的 Codex 可直接运行 `workflow submit NAME FILE` / `workflow revise NAME VERSION FILE`；绑定 agy 或 dst 的主仓库也可在维护者终端显式传入 `--thread ID` 执行同样命令。维护者可在终端运行 `workmux-callback workflow run NAME [--goal TEXT] [--session SID] [--commit] [--push] [--remote NAME] [--retire]` 启动最小 R8 本地执行宿主，按独立授权驱动规划、Workmux 建树、Rex 后台状态页、三后端开发/独立审核与 L0–L3 交付。日常 R7 监听器仍保持冻结，不会自动启动 R8 宿主或操作 Git。
+**推荐一键入口（`workflow quick`）**：在主分支任意 Codex / agy / dst 对话或本地终端中，无需手写 Grant JSON、无需手抄会话 UUID、也不改动已有 R7 绑定，一条命令即可经 **macOS 原生确认弹窗**（默认按钮为「取消」，禁止 `--yes` 绕过）一键授权并驱动 Workmux 建树、多文件开发、独立只读审核、退回原树修复与 L0–L3 交付：
 
-用 `workflow show NAME` 查看只读快照，用 `workflow watch NAME` 跟踪步骤、资源和用量。两者均不领取或推进任务。唤醒次数只统计登记的重规划请求，模型调用量须另核对原始用量。
+```sh
+# 模式 C（默认，当前对话直接规划，0 次额外协调员调用）
+workmux-callback workflow quick --dev dst --review agy \
+  --files src/client.mjs,src/server.mjs --step-id timeout \
+  --brief '统一超时默认值并保留 0 与 null' --test test/timeout.test.mjs --commit
+
+# 模式 A（指定 --lead 由独立协调员自主拆解）
+workmux-callback workflow quick --lead agy --dev dst --review agy \
+  --allow src/ --goal '统一超时默认值并保留 0 与 null' --test test/timeout.test.mjs --commit --push
+```
+
+如需手动管理仓外 Grant 文件，仍可使用底层命令 `workflow authorize` / `submit` / `revise` / `run` / `revoke`。用 `workflow show NAME` 查看只读快照，用 `workflow watch NAME` 跟踪步骤、资源和用量。日常 R7 监听器保持冻结，不会自动启动 R8 宿主或操作 Git。
 
 维护者也可为新增的本地 Worker 单独选择[短交接](docs/setup.md#短交接)。消息仅包含短引用、首项摘要和下一步。旧消息仍走原入口。
 

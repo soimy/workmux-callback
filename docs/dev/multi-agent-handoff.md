@@ -5,7 +5,7 @@
 
 ## 当前基线
 
-- **分支**：`feat/r8-workflow`（M1 `95f53fe` + M2 `5f02060` + M3 `a3344d9` + M4 `7ff1ea7`，Node.js 26 LTS `>= 26.13.1`）。
+- **分支**：`feat/r8-workflow`（M1 `95f53fe` + M2 `5f02060` + M3 `a3344d9` + M4 `7ff1ea7` + M5 `9af02ef`，Node.js 26 LTS `>= 26.13.1`）。
 - **日常环境**：R1–R7（`worker`、`github`、旧 `watch`）保持维护冻结态，未切换日常绑定或监听器。
 
 ## 真实状态矩阵（区分单测与实测）
@@ -15,7 +15,8 @@
 | R8 文档、角色 Skill 与配置平权（M1） | `已完成（95f53fe）` | 独立复审通过；`AGENTS.md` 瘦身、R1–R7 归档、角色 Skill 注入、Boundary Grant + `step.brief`、固定权限 27 组无分支准入全绿 |
 | 三后端统一适配器与异步/显式仓库核心（M2） | `已完成（5f02060，含真实 CLI 实测）` | 独立复审通过，全量离线 **662/662 通过**；`R8_REAL_CLI=1` 实测确认本机 `codex 0.180.0`、`agy 1.6.7`、`dsh 0.4.0-rc.2` 均跑通 >22 KiB 只读审核与双文件自主 `workspace-write`；`adapter-v1` 回执重算、`runCheckAsync` 与显式 `ctx.repo` 已就绪 |
 | 最小 R8 本地执行宿主与无 Codex 闭环（M3） | `已完成（a3344d9，含真实 E2E 与真 Rex 实测）` | 独立复审通过，全量离线 **726/726 通过**；`R8_REAL_LAB=1` 实测隔离真 Rex 后台标签页与精确 `block close` 分屏保留；`R8_REAL_E2E=1` 实测无 Codex（`ENOENT`）全链路 L3 |
-| 27 组互换矩阵、R8.5 降本与运维韧性验收（M4） | `已完成（7ff1ea7，含核心 7 组 + R8.5 实机实测）` | 独立复审 `PASS`，全量离线 **765/765 通过**（27/27 宿主隔离模拟 + 10/10 并发/回收/崩溃/接管韧性回归）；修复 `codex.mjs` `--ignore-user-config --web-search disabled` 与中立审核提示词；`R8_REAL_MATRIX=1` 实测核心 7/7 组合（3 纯单后端 + 4 混合）全过 L3；`R8_REAL_R85=1` 实测非 persistent 协调员 1 次调用（较基线 123 降 99.2%），总未缓存输入 78,020（降 81.9%），无隐性成本转移 |
+| 27 组互换矩阵、R8.5 降本与运维韧性验收（M4） | `已完成（7ff1ea7，含核心 7 组 + R8.5 实机实测）` | 独立复审 `PASS`，全量离线 **765/765 通过**（27/27 宿主隔离模拟 + 10/10 并发/回收/崩溃/接管韧性回归）；修复 `codex.mjs` `--ignore-user-config --web-search disabled` 与中立审核提示词；`R8_REAL_MATRIX=1` 实测核心 7/7 组合全过 L3；`R8_REAL_R85=1` 实测非 persistent 协调员 1 次调用（较基线 123 降 99.2%），总未缓存输入 78,020（降 81.9%） |
+| 自然语言一键编排与原生确认入口（M5） | `已完成（9af02ef，含实机模式 A+C 与弹窗实测）` | 独立复审 `PASS`，全量离线 **785/785 通过**；新增 `workflow quick`（模式 C 当前对话直编 + 模式 A 自主 `--lead`）、防注入 macOS 原生确认弹窗、`quick: true` 零干扰 R7 作用域与 `skills/workmux-callback/r8-quick.md`；真实登录无 Codex 实测模式 C（90.9s，0 协调员调用）与模式 A（84.6s）均达 L3 |
 
 ## 历史用量基线与 R8.5 实测对照
 
