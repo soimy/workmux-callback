@@ -58,13 +58,13 @@ R1–R7（维护冻结区）及早期 R8.0–R8.4 的历史计划与交付记录
 
 **实测证据**：全量离线 `node --test` **765/765 通过**（16 项 opt-in 实测默认跳过），独立只读复审 `VERDICT: PASS`。详表见 [workflow.md](workflow.md)。
 
-### M5 · 自然语言一键编排与原生确认入口（`workflow quick`，已完成，独立复审通过）
+### M5 · 自然语言一键编排与分级信任入口（`workflow quick`，已完成，独立复审通过）
 
-**目标**：消除手写 Grant JSON、手抄会话 UUID 与切换 5 条命令的摩擦，支持在主分支任意 Codex / agy / dst 对话中以自然语言直接发起编排，同时守住防自授权底线且零干扰 R7 绑定。
+**目标**：消除手写 Grant JSON、手抄会话 UUID、切换多条命令与生硬弹窗的摩擦，支持在主分支任意 Codex / agy / dst 对话（本机 / Rex / SSH 通用）中以自然语言直接发起编排，同时守住受管 Worker 禁递归与 GitHub 回调先只读分析底线且零干扰 R7 绑定。
 
-- [x] 新增 `src/workflow-quick.mjs` 与 `workmux-callback workflow quick`，统一支持 **模式 C（当前对话直编，默认，0 额外协调员调用，支持 `--files/--brief` 与 `--steps-file`）** 与 **模式 A（自主 `--lead`，自动初始化独立协调员会话）**。
-- [x] 落地防 AppleScript 注入的 macOS 原生确认弹窗（`osascript` + `on run argv`，默认按钮为「取消」，严格禁止 `--yes` / `--force` / 环境变量绕过，取消零副作用；维护者终端可选 `--confirm tty`）。
+- [x] 新增 `src/workflow-quick.mjs` 与 `workmux-callback workflow quick`，统一支持 **模式 C（当前对话直编，默认，0 额外协调员调用，支持 `--files/--brief` 与 `--steps-file`）** 与 **模式 A（自主 `--lead`，自动初始化独立协调员会话）**，无弹窗与 `--confirm` 摩擦，直接兼容本机 / Rex / SSH。
+- [x] 落地分级信任硬防线：`src/adapters/index.mjs` 对三后端所有受管子进程注入 `WORKMUX_WORKER=1`，`workflow quick` 入口硬拒绝 `WORKMUX_WORKER` 与 linked worktree 调用（零副作用），并在模式 A 与模式 C 均排除发起会话自审。
 - [x] 在 `src/workflow-coordinator.mjs` 与 `src/workflow-runner.mjs` 最小支持计划级 `quick: true` 策略作用域（绝不读写 `.local/workmux-callback/coordinator.json`），并将 `ctx.owner` 纳入审核者 `excludedViewers` 去重防自审。
-- [x] 新增 `skills/workmux-callback/r8-quick.md` 并在 `SKILL.md` 的 R8 小节增加 3 行入口（R1–R7 零改动）；新增 `test/workflow-quick.test.mjs`。
+- [x] 新增 `skills/workmux-callback/r8-quick.md`（明确人类主对话直启、受管 Worker 禁递归、GitHub 回调一律先出只读分析报告待人类授权再开启工作流）并在 `SKILL.md` 的 R8 小节增加 3 行入口（R1–R7 零改动）；新增 `test/workflow-quick.test.mjs`。
 
-**实测证据**：全量离线 `node --test` **785/785 通过**（18 项 opt-in 实测默认跳过），独立只读复审 `VERDICT: PASS`（含本机 `osascript` 防注入实测）；真实登录无 Codex 实测通过模式 C（90.9s，0 协调员调用，L3）与模式 A（84.6s，自动初始化 `agy` 协调员，L3），且均确认 R7 `coordinator.json` 零改动。
+**实测证据**：全量离线 `node --test` **788/788 通过**（18 项 opt-in 实测默认跳过），独立只读复审 `VERDICT: PASS`；无弹窗真实 CLI `R8_REAL_QUICK=1` 实测通过模式 C（含首审退回原树修复，150.8s，0 协调员调用，L3）与模式 A（114.2s，自动初始化 `agy` 协调员，L3），且均确认 R7 `coordinator.json` 零改动。

@@ -268,7 +268,7 @@ workmux-callback worker verify docs --thread "$ID" --checks '已逐项核实入�
 **一键快速入口（`workflow quick`，推荐）**：在主分支的 Codex、agy 或 dst 对话及维护者终端中，可直接用 `workmux-callback workflow quick` 完成编排，无需事先执行 `bind` 或手写 Grant JSON，也不会改动 `.local/workmux-callback/coordinator.json`（保留现有 R7 绑定与监听器）：
 - **模式 C（当前对话直编，默认，省略 `--lead`）**：传 `--dev <backend> --review <backend> --files <paths> --brief <text> --test <tests>`（多步改用 `--steps-file PATH`），0 次额外协调员调用，且自动将调用方 `CODEX_THREAD_ID` 纳入审核排除名单；
 - **模式 A（自主协调员，`--lead <backend>`）**：传 `--lead <backend> --dev <backend> --review <backend> --allow <rules> --goal <text> --test <tests>`，经确认后自动初始化全新独立协调员会话并规划；
-- **安全确认**：命令先完成主 checkout、已跟踪测试、后端能力探测与配置校验，再弹出 **macOS 原生确认弹窗**（默认与取消按钮均为「取消」，禁止 `--yes`/`--force` 绕过；维护者本地终端可显式选用 `--confirm tty`）。`--commit`、`--push`、`--retire`、`--session` 分别按需启用；完整自然语言触发说明见 [skills/workmux-callback/r8-quick.md](../skills/workmux-callback/r8-quick.md)。
+- **分级信任与防线**：本机、Rex 与 SSH 终端中的人类主对话均可直接执行 `workflow quick`，无需弹窗或手输二次确认；命令先完成主 checkout、已跟踪测试、后端能力探测与配置校验后即刻执行；受管 Worker（`WORKMUX_WORKER=1`）及 linked worktree 硬禁止调用；GitHub 回调事件一律先做只读分析报告，严禁自动开启工作树或工作流，须待人类审阅报告并明确授权后再由主对话启动。`--commit`、`--push`、`--retire`、`--session` 分别按需启用；完整自然语言触发说明见 [skills/workmux-callback/r8-quick.md](../skills/workmux-callback/r8-quick.md)。
 
 **手动底层控制面（`workflow authorize` / `run`）**：此入口使用已有主目录绑定，与下文的 `worker plan` 分开保存。按用户指定的后端和专用会话选择协调员，不要借用日常绑定。登记只允许管理计划，不授权启动模型、执行测试、提交、推送或清理资源。日常监听器不会读取这些计划。
 

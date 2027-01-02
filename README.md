@@ -81,7 +81,7 @@ workmux-callback worker pending guide
 
 [本机计划授权](docs/setup.md#r8-计划登记)支持 Codex、agy、dst 三后端平权分工（协调员、开发者、独立审核者任意组合，同一后端自动使用独立会话）。
 
-**推荐一键入口（`workflow quick`）**：在主分支任意 Codex / agy / dst 对话或本地终端中，无需手写 Grant JSON、无需手抄会话 UUID、也不改动已有 R7 绑定，一条命令即可经 **macOS 原生确认弹窗**（默认按钮为「取消」，禁止 `--yes` 绕过）一键授权并驱动 Workmux 建树、多文件开发、独立只读审核、退回原树修复与 L0–L3 交付：
+**推荐一键入口（`workflow quick`）**：采用分级信任模型——在主分支任意 Codex / agy / dst 对话或本机 / Rex / SSH 终端中，无需手写 Grant JSON、无需手抄会话 UUID、也无需弹窗二次确认，一条命令直接驱动 Workmux 建树、多文件开发、独立只读审核、退回原树修复与 L0–L3 交付（零干扰已有 R7 绑定；受管 Worker 通过 `WORKMUX_WORKER=1` 与 linked worktree 硬禁止递归派工；GitHub 回调一律先产出只读分析报告，等待人类明确授权后再开启工作流）：
 
 ```sh
 # 模式 C（默认，当前对话直接规划，0 次额外协调员调用）
