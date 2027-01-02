@@ -22,7 +22,6 @@ const autonomous = ["--lead", "agy", "--allow", "src/", "--goal", brief];
 const deliver = ["--commit", "--push"];
 const read = file => readFileSync(file, "utf8");
 const json = file => JSON.parse(read(file));
-const approved = "button returned:授权并运行";
 
 // Exercise the actual CLI, adapters, Git worktrees, validation and a local bare remote.
 function fixtureCLI() {
@@ -31,16 +30,11 @@ function fixtureCLI() {
   const { randomUUID } = require("node:crypto");
   const { appendFileSync, readFileSync, writeFileSync } = require("node:fs");
   const { basename, join } = require("node:path");
-  const { HOME, ANSWER, HOLD, BAD_INIT, OUTSIDE, REVIEW_AS } = process.env;
+  const { HOME, HOLD, BAD_INIT, OUTSIDE, REVIEW_AS } = process.env;
   const cwd = process.cwd(), name = basename(process.argv[1]), args = process.argv.slice(2);
   const option = key => args.includes(key) && args[args.indexOf(key) + 1];
   const read = file => readFileSync(file, "utf8");
   const emit = row => console.log(JSON.stringify(row));
-  if (name === "osascript") {
-    writeFileSync(join(HOME, "dialog"), JSON.stringify(args));
-    if (ANSWER === undefined) process.exit(1);
-    return process.stdout.write(ANSWER);
-  }
   if (name === "rex") {
     if (!args.includes("team")) process.exit(1);
     return emit({ session_id: "session:" + randomUUID() });
@@ -50,10 +44,14 @@ function fixtureCLI() {
     execFileSync("git", ["worktree", "add", "-qb", branch, path, option("--base")]);
     return emit({ branch, worktree_path: path, post_create_hooks_run: 0 });
   }
-  if (args.includes("--version")) return console.log("1.0");
+  if (args.includes("--version")) {
+    if (process.env.REDIRECT) execFileSync("git", ["remote", "set-url", "origin", "different.git"]);
+    return console.log("1.0");
+  }
   if (args.includes("--help")) return console.log("--json --sandbox --cd --model --skip-git-repo-check " +
     "--ignore-user-config --web-search\nresume\n" +
     "--mode --input-format --output-format --conversation --settings --permission-mode --approval-policy --session-id --patch");
+  assert.equal(process.env.WORKMUX_WORKER, "1");
   const input = read(0);
   const prompt = name === "agy" ? JSON.parse(input).message.content : input;
   const resume = option("resume") || option("--conversation") || option("--session-id");
@@ -126,7 +124,7 @@ function project(t, { real = false, bound = true } = {}) {
   const env = { HOME: home, TMPDIR: home, GIT_CONFIG_NOSYSTEM: "1", PATH: bin + ":/usr/bin:/bin" };
   mkdirSync(bin);
   symlinkSync(process.execPath, join(bin, "node"));
-  for (const name of ["git", "workmux", "codex", "agy", "dsh", "osascript", "rex"]) {
+  for (const name of ["git", "workmux", "codex", "agy", "dsh", "rex"]) {
     if (name === "git" || real) {
       if (real && ["codex", "rex"].includes(name)) continue;
       const path = process.env.PATH.split(":").map(d => join(d, name)).find(existsSync);
@@ -173,37 +171,76 @@ function project(t, { real = false, bound = true } = {}) {
   }
   const state = join(home, ".workmux-callback");
   const policy = plan => join(state, digest(repo) + ".workflow-" + plan + ".json");
-  const dialog = join(home, "dialog");
   const call = (args, tty = false, extra = {}) => spawnSync(process.execPath,
     [...(tty ? terminal : []), cli, "workflow", ...args], { ...opts, timeout: real ? 1800000 : 90000, ...extra });
   const quick = (...args) => call(["quick", ...common, ...args]);
-  function pristine() {
+  function pristine(treeCount = 1) {
     assert.ok(!existsSync(state));
     assert.ok(!existsSync(join(home, "turns")));
     assert.ok(!existsSync(join(repo, ".worktrees")));
-    assert.equal(git("worktree", "list", "--porcelain").match(/^worktree /gm).length, 1);
+    assert.equal(git("worktree", "list", "--porcelain").match(/^worktree /gm).length, treeCount);
     assert.equal(git("rev-parse", "HEAD"), base);
+    assert.equal(read(binding), original);
   }
   const db = () => new DatabaseSync(join(state, "workflow.sqlite"), { readOnly: true });
   const turns = () => read(join(home, "turns")).trim().split("\n").map(line => JSON.parse(line));
-  return { home, repo, env, opts, base, git, binding, original, state, policy, dialog, call, quick, pristine, db, turns };
+  return { home, repo, env, opts, base, git, binding, original, state, policy, call, quick, pristine, db, turns };
 }
 
-test("quick rejects unsupported options, mixed modes and invalid permissions before confirmation", t => {
+test("quick rejects removed and unsupported flags without side effects", t => {
   const p = project(t);
-  assert.match(p.call(["quick", "--help"]).stdout, /workflow quick .*--dev.*--review.*--test/);
-  for (const args of [["--yes"], ["--force"], ["--bogus"], ["--thread", randomUUID()], ["--commit", "--commit"],
-    ["--dev", "agy"], ["--confirm", "auto"], ["--confirm", "tty"], ["--remote", "../other"], ["--name", "bad.name"],
+  for (const args of [["--confirm", "dialog"], ["--confirm", "tty"], ["--yes"], ["--force"]]) {
+    const result = p.quick(...single, ...args);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Unknown option/);
+    assert.equal(result.stdout, "");
+    p.pristine();
+  }
+  const help = p.call(["quick", "--help"]).stdout;
+  assert.match(help, /workflow quick .*--dev.*--review.*--test/);
+  assert.match(help, /primary checkout.*SSH.*Rex/);
+  assert.match(help, /managed Workers.*no commit or push/);
+  assert.doesNotMatch(help, /--confirm/);
+});
+
+test("quick refuses managed Workers before validation or side effects", t => {
+  const p = project(t);
+  p.env.WORKMUX_WORKER = "1";
+  for (const args of [[], single, autonomous]) {
+    const run = p.quick(...args);
+    assert.equal(run.status, 1);
+    assert.match(run.stderr, /Managed Workers cannot start a quick workflow/);
+    assert.equal(run.stdout, "");
+    p.pristine();
+  }
+});
+
+test("quick refuses linked worktrees without side effects", t => {
+  const p = project(t);
+  const linked = join(p.home, "linked");
+  p.git("worktree", "add", "-q", "--detach", linked);
+  for (const run of [p.call(["quick", ...common, ...single], false, { cwd: linked }),
+    p.quick(...autonomous, "--repo", linked)]) {
+    assert.equal(run.status, 1);
+    assert.match(run.stderr, /primary checkout/);
+    assert.equal(run.stdout, "");
+    assert.ok(!existsSync(join(linked, ".worktrees")));
+    p.pristine(2);
+  }
+});
+
+test("quick rejects mixed modes and invalid permissions before dispatch", t => {
+  const p = project(t);
+  for (const args of [["--bogus"], ["--thread", randomUUID()], ["--commit", "--commit"],
+    ["--dev", "agy"], ["--remote", "../other"], ["--name", "bad.name"],
     ["--minutes", "0"], ["--minutes", "1441"], ["--parallel", "9"], ["--trees", "0"], ["--repairs", "11"],
     ["--review-prompt", "password"], ["--dev-model", "api-key"], ["--goal", "x"], ["--lead-model", "abc"],
     ["--max-steps", "2"], ["--allow", "src/"], autonomous, ["--steps-file", "invalid"], ["--session", "missing"],
-    ["--test", "test/untracked.test.mjs"], ["--e2e", "test/not.test.mjs"], ["extra"]]) {
+    ["--session=-bad"], ["--test", "test/untracked.test.mjs"], ["--e2e", "test/not.test.mjs"], ["extra"]]) {
     const r = p.quick(...single, ...args);
     assert.equal(r.status, 1, args[0]);
     assert.equal(r.stdout, "");
   }
-  p.env.CODEX_THREAD_ID = randomUUID();
-  assert.match(p.call(["quick", ...common, ...single, "--confirm", "tty"], true).stderr, /maintainer terminal/);
   for (const args of [[], ["--files", files[0]], ["--brief", brief], ["--files", files[0], "--brief", "密钥"],
     ["--files", checks[0], "--brief", brief], ["--files", checks[1], "--brief", brief, "--e2e", checks[1]],
     [...autonomous, "--allow", "test/"], [...autonomous, "--allow", "TEST/core/"],
@@ -211,7 +248,6 @@ test("quick rejects unsupported options, mixed modes and invalid permissions bef
     assert.equal(p.quick(...args).status, 1);
   for (let i = 0; i < common.length; i += 2)
     assert.equal(p.call(["quick", ...common.toSpliced(i, 2), ...single]).status, 1);
-  assert.ok(!existsSync(p.dialog));
   p.pristine();
 });
 
@@ -233,97 +269,48 @@ test("quick validates bounded regular steps files, exact fields and dependency o
   symlinkSync(file, file + ".link");
   assert.equal(p.quick("--steps-file", file + ".link").status, 1);
   assert.equal(p.quick("--steps-file", file, "--step-id", "bad").status, 1);
-  assert.ok(!existsSync(p.dialog));
+  assert.equal(p.quick("--steps-file", file, ...autonomous).status, 1);
   p.pristine();
 });
 
 test("quick scopes explicit artifacts to their steps in the selected primary checkout", t => {
   const p = project(t);
   const path = join(p.home, "steps.json");
-  writeFileSync(path, JSON.stringify(files.map((file, i) => ({ id: "edit-" + i, files: [file], brief }))));
+  const steps = [{ id: "both", files, brief }, { id: "server", needs: ["both"], files: [files[1]], brief }];
+  writeFileSync(path, JSON.stringify(steps));
   const call = list => p.call(["quick", ...common, "--steps-file", path, "--repo", "repo", "--artifacts", list],
     false, { cwd: p.home });
   assert.equal(call("src/outside.mjs").status, 1);
-  assert.ok(!existsSync(p.dialog));
-  assert.equal(call(files.join(",")).status, 1);
-  assert.ok(json(p.dialog)[3].includes("产物 " + files.join(", ")));
   p.pristine();
+  const { plan, reason } = JSON.parse(call(files.join(",")).stdout);
+  assert.equal(reason, "permission");
+  const { validators } = json(p.policy(plan)).config;
+  assert.deepEqual(validators.node.artifacts, files);
+  assert.deepEqual(validators["node-1"].artifacts, [files[1]]);
 });
 
-test("quick passes untrusted text only via argv and fails closed on cancel, error or malformed stdout", t => {
+test("quick checks tracked test objects and backend capabilities before dispatch", t => {
   const p = project(t);
-  const text = '引号 " & do shell script "x" \\ 反斜杠\n下一行';
-  for (const answer of [undefined, "button returned:取消", " " + approved, approved + " ", approved + "\nextra", approved + "\n\n"]) {
-    if (answer !== undefined) p.env.ANSWER = answer;
-    const result = p.quick("--lead", "agy", "--allow", "src/", "--goal", text, "--session", "team", ...deliver, "--retire");
-    assert.equal(result.status, 1);
-    assert.ok(!result.stderr.includes(text));
-    const args = json(p.dialog);
-    assert.equal(args.length, 4);
-    const [flag, script, title, message] = args;
-    assert.equal(flag, "-e");
-    assert.match(script, /on run argv/);
-    assert.match(script, /item 1 of argv/);
-    assert.match(script, /item 2 of argv/);
-    assert.match(script, /buttons \{"取消", "授权并运行"\} default button "取消" cancel button "取消" with icon caution/);
-    assert.ok(!script.includes("do shell script") && !title.includes(text));
-    for (const item of [text, p.repo, "自主协调员", "dst", "agy", "default", "src/", checks[0], "session:",
-      "本地提交(--commit)", "推送远端(--push)", "回收工作树(--retire)"]) assert.ok(message.includes(item), item);
-    assert.match(message, /quick-[a-f0-9]{6}\b/);
-    p.pristine();
-  }
-});
-
-test("quick checks the checkout, test objects and backend capabilities before the JS confirmation hook", t => {
-  const p = project(t);
-  const source = new URL("../src/workflow-quick.mjs", import.meta.url).href;
-  const options = { dev: "dst", review: "agy", files, brief, test: checks, repo: p.repo };
-  function attempt(change = {}) {
-    const body = 'import { runQuickWorkflow } from ' + JSON.stringify(source) + ';' +
-      'try { await runQuickWorkflow(' + JSON.stringify({ ...options, ...change }) +
-      ', {confirm: message => { console.log(message); return false; }}); } catch { process.exitCode = 1; }';
-    const r = spawnSync(process.execPath, ["--input-type=module", "-e", body], { ...p.opts, cwd: p.home });
-    assert.equal(r.status, 1);
-    return r.stdout;
-  }
   writeFileSync(join(p.repo, "test/temp.test.mjs"), "throw Error();");
-  assert.equal(attempt({ test: "test/temp.test.mjs" }), "");
-  assert.equal(attempt({ repo: p.home }), "");
-  assert.match(attempt(), /当前对话直编/);
+  assert.match(p.quick(...single, "--test", "test/temp.test.mjs").stderr, /tracked at HEAD/);
+  assert.equal(p.quick(...single, "--repo", p.home).status, 1);
   writeFileSync(join(p.home, "bin/agy"), "#!/bin/sh\nexit 0\n");
-  assert.equal(attempt(), "");
-  assert.ok(!existsSync(p.dialog));
+  assert.match(p.quick(...single).stderr, /capability is unavailable/);
   p.pristine();
 });
 
-test("quick tty requires explicit terminal input and defaults to cancellation", t => {
+test("quick refuses a redirected remote during backend probes", t => {
   const p = project(t);
-  const r = p.call(["quick", ...common, ...single, "--confirm", "tty"], true, { input: "\n" });
-  assert.equal(r.status, 1);
-  assert.match(r.stderr, /授权并运行/);
-  assert.ok(!existsSync(p.dialog));
-  p.pristine();
-});
-
-test("quick refuses a redirected remote between confirmation and dispatch", t => {
-  const p = project(t);
-  const source = new URL("../src/workflow-quick.mjs", import.meta.url).href;
-  const options = { dev: "dst", review: "agy", files, brief, test: checks, commit: true, push: true };
-  const body = `import { runQuickWorkflow } from ${JSON.stringify(source)};
-    import { execFileSync } from "node:child_process";
-    await runQuickWorkflow(${JSON.stringify(options)}, { confirm() {
-      execFileSync("git", ["remote", "set-url", "origin", "different.git"]);
-      return true;
-    }});`;
-  const result = spawnSync(process.execPath, ["--input-type=module", "-e", body], p.opts);
+  p.env.REDIRECT = "1";
+  const result = p.quick(...single, "--session", "team", ...deliver);
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /changed during confirmation/);
+  assert.match(result.stderr, /Checkout or remote changed/);
   p.pristine();
 });
 
 test("quick does not persist a grant or resume an unconfirmed initialization", t => {
   const p = project(t);
-  Object.assign(p.env, { ANSWER: approved, BAD_INIT: "1" });
+  p.env.BAD_INIT = "1";
   const args = [...autonomous, "--name", "reserved"];
   assert.equal(p.quick(...args).status, 1);
   assert.ok(!existsSync(p.policy("reserved")));
@@ -336,7 +323,7 @@ test("quick does not persist a grant or resume an unconfirmed initialization", t
 
 test("quick A resumes only the initialized session and rejects an out-of-bound plan before creating a tree", t => {
   const p = project(t);
-  Object.assign(p.env, { ANSWER: approved, OUTSIDE: "1" });
+  p.env.OUTSIDE = "1";
   const run = p.quick(...autonomous, ...deliver);
   assert.equal(run.status, 1);
   const { plan, version, usage, setupUsage, status } = JSON.parse(run.stdout);
@@ -351,7 +338,7 @@ test("quick A resumes only the initialized session and rejects an out-of-bound p
 
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) test("quick forwards " + signal + " during initialization", async t => {
   const p = project(t);
-  Object.assign(p.env, { ANSWER: approved, HOLD: "1" });
+  p.env.HOLD = "1";
   const child = spawn(process.execPath, [cli, "workflow", "quick", ...common, ...autonomous, "--name", "stop"], p.opts);
   const exit = once(child, "exit");
   try {
@@ -405,9 +392,11 @@ function completed(p, run, ids, lead) {
     assert.ok(coordinator[0].progress.accepted.id === session);
   } else assert.ok(!p.env.CODEX_THREAD_ID || grant.thread === p.env.CODEX_THREAD_ID);
   const reviews = rounds.filter(r => r.task.role === "reviewer");
+  assert.equal(reviews.length, usage.worker.calls / 2);
   for (const r of reviews) {
     assert.ok(r.task.excludedViewers.includes(digest(session.toLowerCase())));
-    assert.ok(r.progress.accepted.id !== session);
+    assert.notEqual(r.progress.accepted.id.toLowerCase(), session.toLowerCase());
+    assert.notEqual(r.progress.accepted.id.toLowerCase(), p.env.CODEX_THREAD_ID?.toLowerCase());
     assert.equal(r.progress.report.passed, true);
   }
   using db = p.db();
@@ -454,10 +443,9 @@ function repaired(p, run) {
   return plan;
 }
 
-test("quick C repairs in place to L3 and excludes its caller", t => {
+test("quick C without a TTY repairs in place to L3 and excludes its caller", t => {
   const p = project(t);
-  const thread = randomUUID();
-  Object.assign(p.env, { CODEX_THREAD_ID: thread, ANSWER: approved + "\n" });
+  p.env.CODEX_THREAD_ID = randomUUID();
   const plan = repaired(p, p.quick("--files", files[0], "--files", files[1], "--brief", brief,
     "--review-prompt", reviewPrompt, ...deliver));
   assert.deepEqual(p.turns().map(row => row.role), ["dev", "review", "dev", "review"]);
@@ -468,7 +456,7 @@ test("quick C repairs in place to L3 and excludes its caller", t => {
 test("quick restricts show, watch and revoke, and checks policy and SQLite conflicts independently", t => {
   const p = project(t);
   const thread = randomUUID();
-  Object.assign(p.env, { CODEX_THREAD_ID: thread, ANSWER: approved });
+  p.env.CODEX_THREAD_ID = thread;
   const result = p.quick(...single, "--name", "reserved");
   assert.equal(result.status, 1);
   const { plan } = JSON.parse(result.stdout);
@@ -494,25 +482,23 @@ test("quick restricts show, watch and revoke, and checks policy and SQLite confl
   assert.equal(p.call(["show", plan], true).status, 0);
   assert.equal(p.call(["watch", plan], true).status, 0);
   assert.deepEqual(readFileSync(database), bytes);
-  const dialog = read(p.dialog);
   assert.match(p.quick("--name", plan, ...single).stderr, /already authorized/);
   assert.equal(p.call(["revoke", plan], true).status, 0);
   assert.ok(!existsSync(p.policy(plan)));
   assert.equal(p.call(["show", plan], true).status, 1);
   assert.match(p.quick("--name", plan, ...single).stderr, /already exists/);
-  assert.equal(read(p.dialog), dialog);
   assert.deepEqual(readFileSync(database), bytes);
   assert.equal(read(p.binding), p.original);
 });
 
-test("quick C accepts ordered steps, repeated tests and an independent E2E list without a lead", t => {
+test("quick C without a TTY runs ordered steps, repeated tests and an independent E2E list to L3", t => {
   const p = project(t);
   const file = join(p.home, "steps.json");
   const steps = [{ id: "first", files, brief }, { id: "next", needs: ["first"], files, brief }];
   writeFileSync(file, JSON.stringify(steps));
-  const run = p.call(["quick", ...common, "--test", checks[1], "--e2e", checks.join(","), "--name", "serial",
+  const run = p.quick("--test", checks[1], "--e2e", checks.join(","), "--name", "serial",
     "--steps-file", file, "--trees", "2", "--parallel", "2", "--minutes", "10", "--repairs", "0",
-    "--confirm", "tty", ...deliver], true, { input: "授权并运行\n" });
+    ...deliver);
   const { grant } = completed(p, run, ["first", "next"]);
   assert.deepEqual(grant.config.workflow.steps[1].needs, ["first"]);
   assert.deepEqual(grant.config.validators.node, { tests: checks, artifacts: [], e2e: checks });
@@ -521,17 +507,17 @@ test("quick C accepts ordered steps, repeated tests and an independent E2E list 
   assert.equal(grant.config.agents.review.concurrency, 2);
   assert.equal(grant.config.policy.repairs, 0);
   assert.deepEqual(p.turns().map(row => row.role), ["dev", "review", "dev", "review"]);
-  assert.ok(!existsSync(p.dialog));
 });
 
-for (const lead of ["agy", "codex", "dst"]) test("quick A initializes and resumes an independent " + lead + " lead to L3", t => {
+for (const lead of ["agy", "codex", "dst"]) test("quick A without a TTY resumes a fresh " + lead + " lead to L3", t => {
   const p = project(t);
-  Object.assign(p.env, { ANSWER: approved, CODEX_THREAD_ID: randomUUID() });
+  p.env.CODEX_THREAD_ID = randomUUID();
   const run = p.quick("--lead", lead, "--allow", "src/", "--goal", brief, "--lead-model", "active", ...deliver);
   const { plan, grant } = completed(p, run, ["timeout"], lead);
   const turns = p.turns();
   assert.deepEqual(turns.map(row => row.role), ["init", "plan", "dev", "review"]);
   assert.ok(turns[0].id === turns[1].id && turns[0].id !== p.env.CODEX_THREAD_ID);
+  assert.equal(grant.creator, p.env.CODEX_THREAD_ID);
   assert.equal(grant.config.agents.lead.model, "active");
   assert.equal(p.call(["show", plan]).status, 0);
   assert.equal(p.call(["watch", plan]).status, 0);
@@ -539,7 +525,6 @@ for (const lead of ["agy", "codex", "dst"]) test("quick A initializes and resume
 
 test("quick C needs no R7 inbox and cannot grant delivery implicitly", t => {
   const p = project(t, { bound: false });
-  p.env.ANSWER = approved;
   const run = p.quick(...single, "--step-id", "custom");
   assert.equal(run.status, 1);
   const { status, reason, plan, commits, steps } = JSON.parse(run.stdout);
@@ -550,14 +535,33 @@ test("quick C needs no R7 inbox and cannot grant delivery implicitly", t => {
   assert.equal(p.call(["revoke", plan], true).status, 0);
 });
 
-test("quick C rejects the caller as reviewer before any delivery", t => {
+for (const [mode, args] of [["C", single], ["A", autonomous]]) test("quick " + mode + " rejects caller review", t => {
   const p = project(t);
   const thread = randomUUID();
-  Object.assign(p.env, { ANSWER: approved, CODEX_THREAD_ID: thread, REVIEW_AS: thread.toUpperCase() });
-  const result = p.quick(...single, ...deliver);
+  Object.assign(p.env, { CODEX_THREAD_ID: thread, REVIEW_AS: thread.toUpperCase() });
+  const result = p.quick(...args, ...deliver);
+  assert.equal(result.status, 1);
+  const { reason, commits } = JSON.parse(result.stdout);
+  assert.deepEqual([reason, commits], ["receipt", {}]);
+  assert.deepEqual(p.turns().map(r => r.role), mode === "C" ? ["dev", "review"] : ["init", "plan", "dev", "review"]);
+  assert.equal(p.git("ls-remote", "origin"), "");
+});
+
+test("quick A still excludes its caller when a maintainer resumes after losing the Rex session", t => {
+  const p = project(t);
+  const thread = randomUUID();
+  p.env.CODEX_THREAD_ID = thread;
+  // The Rex fixture resolves the label but cannot find the session again by ID.
+  const start = p.quick(...autonomous, "--name", "resume", "--session", "team");
+  assert.equal(start.status, 1);
+  assert.equal(json(p.policy("resume")).creator, thread);
+  assert.deepEqual(p.turns().map(r => r.role), ["init"]);
+  delete p.env.CODEX_THREAD_ID;
+  p.env.REVIEW_AS = thread;
+  const result = p.call(["run", "resume", "--goal", brief, ...deliver], true);
   assert.equal(result.status, 1);
   assert.equal(JSON.parse(result.stdout).reason, "receipt");
-  assert.deepEqual(p.turns().map(r => r.role), ["dev", "review"]);
+  assert.deepEqual(p.turns().map(r => r.role), ["init", "plan", "dev", "review"]);
   assert.equal(p.git("ls-remote", "origin"), "");
 });
 

@@ -210,7 +210,7 @@ for (const [harness, program] of Object.entries(programs)) {
 
 const roles = { intent: "coordinator", "workspace-write": "developer", proposal: "developer", "read-only": "reviewer" };
 const noisyEnv = { PATH: "/mock", CODEX_HOME: "/mock", CODEX_THREAD_ID: "other", REX_BLOCK: "other",
-  GIT_DIR: "other", WORKMUX_TASK: "other", GH_HOST: "other", GITHUB_ACTIONS: "other" };
+  GIT_DIR: "other", WORKMUX_TASK: "other", WORKMUX_WORKER: "0", GH_HOST: "other", GITHUB_ACTIONS: "other" };
 const expectedUsage = { input: 25, cached: 7, uncached: 18, output: 9 };
 const sessionId = harness => (harness === "dst" ? "session-" : "") + randomUUID();
 const specFor = permission => ({
@@ -277,7 +277,7 @@ function checkCommand(harness, child, spec, prompt) {
   assert.equal(child.program, programs[harness]);
   assert.equal(options.shell, false);
   assert.equal(options.cwd, cwd);
-  assert.deepEqual(options.env, { PATH: "/mock", CODEX_HOME: "/mock",
+  assert.deepEqual(options.env, { PATH: "/mock", CODEX_HOME: "/mock", WORKMUX_WORKER: "1",
     ...(harness === "dst" && { DSH_PERMISSION_MODE: sandbox }) });
   assert.ok(child.stdin.writableEnded);
   assert.equal(child.input, harness === "agy" ? JSON.stringify({ event: "user", message: { content: prompt } }) + "\n" : prompt);

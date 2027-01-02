@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { loadPolicy, operator, writePolicy } from "./local-policy.mjs";
+import { digest, loadPolicy, operator, writePolicy } from "./local-policy.mjs";
 import { resolveSession } from "./runtime.mjs";
 import { checkInbox, requireCoordinator } from "./tickets.mjs";
 import { bindingID, local } from "./worker-state.mjs";
@@ -38,6 +38,11 @@ export function readConfig(file, grant = false) {
   }
 }
 
+// With --lead the runner excludes the lead as owner. Also exclude the original caller on launch and resume.
+export function quickLaunchOptions(grant) {
+  if (grant?.quick === true && grant.creator) return { excludedViewers: [digest(grant.creator.toLowerCase())] };
+}
+
 async function run(plan, options) {
   operator();
   requireLocal(options.goal === undefined || boundedText(options.goal));
@@ -45,7 +50,7 @@ async function run(plan, options) {
   const session = options.session === undefined ? undefined : resolveSession(options.session);
   const result = await runWorkflow({ plan, repo: process.cwd(), goal: options.goal, allowCommit: options.commit === true,
     allowPush: options.push === true, allowRetire: options.retire === true, remote: options.remote ?? "origin",
-    session, signal: options.signal });
+    session, signal: options.signal, launchOptions: quickLaunchOptions(loadPolicy(".workflow-" + plan)) });
   return session ? { ...result, session } : result;
 }
 

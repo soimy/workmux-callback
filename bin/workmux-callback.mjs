@@ -33,7 +33,7 @@ const help = `workmux-callback · Workmux → Rex → Codex / agy / dst
   collect BATCH
   advise TICKET 'ADVICE' [--choose N]
   workflow authorize NAME PRIVATE_FILE | workflow revoke NAME
-  workflow quick --dev ENGINE --review ENGINE --test FILE[,FILE...] [--name PLAN] [--confirm dialog|tty]
+  workflow quick --dev ENGINE --review ENGINE --test FILE[,FILE...] [--name PLAN]
       (--files FILE[,FILE...] --brief TEXT [--step-id ID] | --steps-file PATH
        | --lead ENGINE --allow RULE[,RULE...] --goal TEXT [--max-steps N])
       [--dev-model MODEL] [--review-model MODEL] [--lead-model MODEL]
@@ -85,7 +85,8 @@ const help = `workmux-callback · Workmux → Rex → Codex / agy / dst
 
 Run from the primary Git checkout, or pass --repo PATH.
 Quick uses codex, agy or dst for each ENGINE. List options may repeat. E2E defaults to --test.
-Quick asks for local approval in a macOS dialog. Only a maintainer terminal can use --confirm tty.
+Quick runs directly from the primary checkout in a main conversation or a local, SSH or Rex terminal.
+Quick is disabled for managed Workers and defaults to no commit or push.
 L3 requires both --commit and --push. Each step needs a distinct ID and a tree slot unless --retire frees one.
 Workflow grants cover planning only. Run requires a local maintainer terminal outside Codex.
 --commit and --push authorize separate actions for this run. The default remote is origin.
@@ -171,7 +172,7 @@ async function main() {
   const quickLists = ["files", "allow", "test", "e2e", "artifacts"];
   const quickStrings = ["dev", "review", "lead", "name", "brief", "step-id", "steps-file", "max-steps",
     "dev-model", "review-model", "lead-model", "dev-prompt", "review-prompt", "lead-prompt",
-    "minutes", "repairs", "trees", "parallel", "confirm"];
+    "minutes", "repairs", "trees", "parallel"];
   const parser = {
     allowPositionals: true,
     tokens: true,

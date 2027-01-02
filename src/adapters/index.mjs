@@ -226,7 +226,7 @@ function capture(consume) {
   };
 }
 
-function launch(harness, turnSpec, { spawn = spawnChild, env = process.env } = {}) {
+function launch(harness, turnSpec, { spawn = spawnChild, env = process.env, excludedViewers } = {}) {
   const { role, permission, cwd, model = "default", signal, timeoutMs = 600000 } = turnSpec;
   checkTurn(harness, turnSpec);
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647 ||
@@ -249,6 +249,8 @@ function launch(harness, turnSpec, { spawn = spawnChild, env = process.env } = {
     if (lines.length === 1) {
       const first = { model };
       readLine(harness, spec, first, line);
+      if (role === "reviewer" && excludedViewers?.includes(digest(first.session.toLowerCase())))
+        throw new Error("Excluded reviewer session.");
       receipt.session = first.session;
       receipt.model = first.model;
     }
@@ -282,6 +284,7 @@ function launch(harness, turnSpec, { spawn = spawnChild, env = process.env } = {
     const clean = { ...env, ...command.env };
     for (const key of Object.keys(clean))
       if (/^(?:REX_|CODEX_THREAD_ID$|GIT_|WORKMUX_|GH_|GITHUB_)/.test(key)) delete clean[key];
+    clean.WORKMUX_WORKER = "1";
     child = spawn(adapter.program, command.args, { cwd, env: clean, shell: false, stdio: ["pipe", "pipe", "ignore"] });
     identity.pid = child.pid ?? null;
     const { promise, resolve } = Promise.withResolvers();

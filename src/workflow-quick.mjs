@@ -1,18 +1,16 @@
-import { execFileSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { createInterface } from "node:readline";
 import { setImmediate } from "node:timers/promises";
 import { capabilitiesFor, getAdapter, probeAdapters } from "./adapters/index.mjs";
 import { parseEvent } from "./headless.mjs";
-import { digest, loadPolicy, operator, privateDirectory } from "./local-policy.mjs";
+import { digest, loadPolicy, privateDirectory } from "./local-policy.mjs";
 import { atomic } from "./private-db.mjs";
 import { resolveSession, run, uuid } from "./runtime.mjs";
 import { checkTitle } from "./worker-label.mjs";
 import { local } from "./worker-state.mjs";
-import { readConfig } from "./workflow-cli.mjs";
+import { quickLaunchOptions, readConfig } from "./workflow-cli.mjs";
 import { boundedText, compileWorkflow, coordinatorSession, selectAgent, validateGrant } from "./workflow-config.mjs";
 import { workflowGrant } from "./workflow-coordinator.mjs";
 import { checkNewPlan, createFlow } from "./workflow-events.mjs";
@@ -166,53 +164,6 @@ function checkStorage(repo, workflow) {
   checkVacant(repo, workflow, db);
 }
 
-function summary({ repo, plan, session, goal, allowCommit, allowPush, allowRetire, remote }, config) {
-  const { agents, workflow, resources, policy, validators: { node } } = config;
-  const artifacts = [...new Set(Object.values(config.validators).flatMap(v => v.artifacts))];
-  const clean = (text, limit = 240) => {
-    const value = text.replace(/(?!\n)\p{Cc}|[\p{Cf}\p{Zl}\p{Zp}]/gu, " ");
-    return value.length > limit ? value.slice(0, limit) + "…（已截断）" : value;
-  };
-  const engine = agent => agent.harness + " / " + agent.model;
-  const flag = enabled => enabled ? "【允许】" : "禁止";
-  const scope = workflow.allowedFiles ? "允许修改 " + workflow.allowedFiles.join(", ") :
-    workflow.steps.map(s => s.id + " → " + s.files.join(", ")).join("\n");
-  return [
-    "仓库 " + clean(repo.replaceAll("\n", " ")), "计划 " + plan + (agents.lead ? " · 自主协调员 " + engine(agents.lead) +
-      "（初始化一次，最多 " + workflow.maxSteps + " 步）" : " · 当前对话直编"),
-    "本地提交(--commit) " + flag(allowCommit) + "  推送远端(--push) " + flag(allowPush) + " " + clean(remote, 64),
-    "回收工作树(--retire) " + flag(allowRetire),
-    "开发 " + engine(agents.dev) + "  审核 " + engine(agents.review),
-    "预算 " + policy.minutes + " 分钟，每步修复 " + policy.repairs + " 次，工作树 " + resources.trees +
-      "，开发/审核各并发 " + resources.developer,
-    "Rex " + (session ?? "无"), clean(scope, 500), "测试 " + clean(node.tests.join(", ")),
-    "E2E " + clean(node.e2e.join(", ")), "产物 " + clean(artifacts.join(", ") || "无指定"),
-    "任务文本（仅供核对）", clean(goal ?? workflow.steps.map(s => s.id + " " + s.brief).join("\n"), 400),
-  ].join("\n");
-}
-
-function confirmDialog(message) {
-  const title = "Workmux Callback · 授权本次工作流";
-  const script = `on run argv
-  display dialog (item 2 of argv) with title (item 1 of argv) buttons {"取消", "授权并运行"} default button "取消" cancel button "取消" with icon caution
-end run`;
-  try {
-    const output = execFileSync("osascript", ["-e", script, title, message],
-      { encoding: "utf8", stdio: "pipe", timeout: 300000 });
-    // osascript terminates its single result record with one LF.
-    return output.replace(/\n$/, "") === "button returned:授权并运行";
-  } catch {
-    return false;
-  }
-}
-
-async function confirmTerminal(message, signal) {
-  process.stderr.write(message + "\n请输入「授权并运行」确认，直接回车取消：");
-  using lines = createInterface({ input: process.stdin, terminal: false, signal });
-  for await (const line of lines) return line === "授权并运行";
-  return false;
-}
-
 async function initialize(db, target, profile) {
   const { plan, repo, signal } = target;
   const owner = digest(["quick", repo, plan]);
@@ -239,10 +190,9 @@ async function initialize(db, target, profile) {
   } };
 }
 
-export async function runQuickWorkflow(options, hooks = {}) {
-  const { confirm = "dialog", remote = "origin", signal } = options;
-  requireQuick(["dialog", "tty"].includes(confirm));
-  if (confirm === "tty") operator();
+export async function runQuickWorkflow(options) {
+  requireQuick(!process.env.WORKMUX_WORKER, "Managed Workers cannot start a quick workflow.");
+  const { remote = "origin", signal } = options;
   signal?.throwIfAborted();
   const repo = realpathSync(options.repo ?? process.cwd());
   const profile = profileFor(options, repo);
@@ -258,16 +208,12 @@ export async function runQuickWorkflow(options, hooks = {}) {
   const capabilities = capabilitiesFor(probeAdapters(harnesses), agents);
   for (const key of Object.keys(agents)) selectAgent(profile, key, capabilities);
   const creator = uuid.test(process.env.CODEX_THREAD_ID) ? process.env.CODEX_THREAD_ID : undefined;
-  const message = summary(target, config);
-  const approved = hooks.confirm ? await hooks.confirm(message) :
-    confirm === "tty" ? await confirmTerminal(message, signal) : confirmDialog(message);
-  requireQuick(approved === true, "Quick workflow canceled or confirmation failed.");
-  // Let signals queued during synchronous probes or the modal dialog reach the controller.
+  // Let signals queued during synchronous probes reach the controller.
   await setImmediate();
   const timeout = AbortSignal.timeout(policy.minutes * 60000);
   target.signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   target.signal.throwIfAborted();
-  requireQuick(checkout(target, config) === pin, "Checkout or remote changed during confirmation.");
+  requireQuick(checkout(target, config) === pin, "Checkout or remote changed during preflight.");
   using db = workflowStore();
   const setup = agents.lead && await initialize(db, target, profile);
   if (setup) requireQuick(checkout(target, config) === pin, "Checkout or remote changed during initialization.");
@@ -290,6 +236,6 @@ export async function runQuickWorkflow(options, hooks = {}) {
   // A serial plan can require multiple scheduler ticks per test, review and delivery.
   const steps = workflow.maxSteps ?? workflow.steps.length;
   const maxTicks = Math.max(200, steps * (policy.repairs + 1) * 20);
-  const result = await runWorkflow({ ...target, maxTicks });
+  const result = await runWorkflow({ ...target, maxTicks, launchOptions: quickLaunchOptions(grant) });
   return { ...result, ...(target.session && { session: target.session }), ...(setup && { setupUsage: setup.setupUsage }) };
 }
